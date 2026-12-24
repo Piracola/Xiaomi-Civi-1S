@@ -11,3 +11,17 @@ ifeq ($(ZIJIN_SLA_CHECK),1)
 obj-m += sla.o
 sla-y := stats.o
 endif
+
+# The MiCode sources are pinned in micode.sha256 and staged only by CI.
+ifeq ($(ZIJIN_MICODE_CHECK),1)
+obj-$(CONFIG_HID_AKSYS_QRD) += hid-aksys.o
+obj-$(CONFIG_USB_F_DTP) += usb_f_dtp.o usbdtp.o
+usb_f_dtp-y := f_dtp.o
+CFLAGS_f_dtp.o += -I$(srctree)/drivers/usb/gadget -I$(srctree)/drivers/usb/gadget/udc
+ifeq ($(CONFIG_POWER_RESET_MSM),y)
+obj-m += bootinfo.o
+CFLAGS_bootinfo.o += -include $(srctree)/drivers/zijin/bootinfoconf.h
+endif
+obj-m += fragmentize.o
+fragmentize-y := fragmentize_main.o
+endif

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Offline checks for the four ARM64 modules. No module is loaded."""
+"""Offline checks for the ARM64 driver candidates. No module is loaded."""
 import json
 import struct
 import sys
@@ -18,6 +18,11 @@ EXPECTED = {
     "cameralog": {"camlog_send_message": 0x0B8A021C},
     "mi_memory": {},
     "sla": {},
+    "hid-aksys": {},
+    "usb_f_dtp": {},
+    "usbdtp": {},
+    "fragmentize": {},
+    "bootinfo": {},
 }
 
 MARKERS = {
@@ -25,6 +30,25 @@ MARKERS = {
     "cameralog": ["camlog"],
     "mi_memory": ["ddr_size", "ddr_id", "ddr_vendor", "mi_memory_device"],
     "sla": ["sla_voip_state", "voip_uid=", "voip_enable="],
+    "hid-aksys": ["aksys_qrd_gamepad"],
+    "usb_f_dtp": ["gadget_dtp"],
+    "usbdtp": ["usb_dtp"],
+    "fragmentize": ["alloc_size_total", "fragmentize"],
+    "bootinfo": ["powerup_reason", "poweroff_reason"],
+}
+
+ALIASES = {
+    "hid-aksys": {"hid:b0003g*v00000A12p00001000", "hid:b0003g*v00001234p00001000",
+                  "hid:b0005g*v00000A12p00000016"},
+    "usb_f_dtp": {"usbfunc:dtp"},
+    "usbdtp": {"usb:v*p*d*dc*dsc*dp*icFFiscFFip*in40*"},
+}
+
+PARAMETERS = {
+    "fragmentize": {"alloc_times:ulong", "real_alloc_times:ulong", "block_order:ulong",
+                    "accupy:ulong", "real_accupy:ulong"},
+    "bootinfo": {"pureason:string", "pdreason:string"},
+    "usb_f_dtp": {"rx_req_len:uint", "tx_req_len:uint", "tx_reqs:uint"},
 }
 
 HARDWARE = (
@@ -70,7 +94,12 @@ def inspect_module(path, release, symbols):
         elf = ELFFile(src)
         require(elf.header.e_machine == "EM_AARCH64" and elf.little_endian, name)
         info = elf.get_section_by_name(".modinfo").data().split(b"\0")
-        require(("name=" + name).encode() in info, (name, "modinfo name"))
+        require(("name=" + name.replace("-", "_")).encode() in info, (name, "modinfo name"))
+        for tag, expected in (("alias", ALIASES), ("parmtype", PARAMETERS)):
+            if name in expected:
+                found = {field.split(b"=", 1)[1].decode() for field in info
+                         if field.startswith((tag + "=").encode())}
+                require(found == expected[name], (name, tag, sorted(found)))
         require(any(i.startswith(("vermagic=" + release + " ").encode())
                     for i in info), (name, "vermagic"))
         data = elf.get_section_by_name("__versions").data()
@@ -95,6 +124,11 @@ def inspect_module(path, release, symbols):
             "mi_cnss_statistic": {"genl_register_family", "genl_unregister_family"},
             "cameralog": {"__register_chrdev", "simple_read_from_buffer"},
             "sla": {"nf_register_net_hooks", "nf_unregister_net_hooks"},
+            "hid-aksys": {"hid_hw_start", "input_ff_create_memless"},
+            "usb_f_dtp": {"usb_function_register", "usb_function_unregister"},
+            "usbdtp": {"usb_register_driver", "usb_deregister"},
+            "fragmentize": {"sysfs_create_group", "__alloc_pages_nodemask"},
+            "bootinfo": {"sysfs_create_group", "sysfs_remove_group"},
         }
         require(expected_imports[name] <= imports.keys(), (name, "required imports"))
         if name == "mi_memory":
@@ -107,6 +141,8 @@ def inspect_module(path, release, symbols):
             suffix = b"" if name == "sla" and marker.endswith("=") else b"\0"
             require(marker.encode() + suffix in rodata, (name, "marker", marker))
     return {"imports_checked": len(imports),
+            "aliases_checked": len(ALIASES.get(name, ())),
+            "parameters_checked": len(PARAMETERS.get(name, ())),
             "exports": {s: f"0x{v:08x}" for s, v in exported.items()}}
 
 

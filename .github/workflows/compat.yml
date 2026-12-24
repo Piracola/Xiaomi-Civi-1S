@@ -28,6 +28,7 @@ jobs:
       TARGET_PRODUCT: zijin
       TARGET_BOARD_PLATFORM: lahaina
       ZIJIN_SLA_CHECK: '1'
+      ZIJIN_MICODE_CHECK: '1'
     steps:
       - name: Check out the overlay using the repository object format
         run: |
@@ -61,6 +62,17 @@ jobs:
           test ! -e kernel/drivers/zijin
           cp -R drivers/zijin kernel/drivers/
           printf '\nobj-y += zijin/\n' >> kernel/drivers/Makefile
+          printf '\nsource "drivers/zijin/Kconfig"\n' >> kernel/drivers/Kconfig
+          base=https://raw.githubusercontent.com/MiCode/Xiaomi_Kernel_OpenSource/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e
+          while read -r digest file; do
+            dest="kernel/drivers/zijin/${file##*/}"
+            if [[ $file == include/* ]]; then
+              dest="kernel/$file"
+            fi
+            test ! -e "$dest"
+            curl -fsSL --retry 3 "$base/$file" -o "$dest"
+            printf '%s  %s\n' "$digest" "$dest" | sha256sum -c -
+          done < drivers/zijin/micode.sha256
           cd kernel/drivers/zijin
           src=https://raw.githubusercontent.com/klarnet2009/dada-closed-modules/3c6328d3485aa7a630fe39af99f5a7d3e6e4f58e/ported/sla
           for f in stats.c sla_stats.h; do
@@ -104,8 +116,13 @@ jobs:
             (cd "$out" && "$src/scripts/kconfig/merge_config.sh" -m -O "$out" .config "$src/arch/arm64/configs/vendor/$frag.config")
             make -C "$src" O="$out" olddefconfig
           done
+          "$src/scripts/config" --file "$out/.config" -m HID_AKSYS_QRD -e AKSYS_QRD_FF -m USB_F_DTP
+          make -C "$src" O="$out" olddefconfig
           grep -Fx "CONFIG_DRM_MSM_LAHAINA_TECHPACK=$linkage" out/.config
-          for opt in ARCH_KEEP_MEMBLOCK QCOM_SMEM MODVERSIONS NETFILTER; do
+          for opt in HID_AKSYS_QRD USB_F_DTP; do
+            grep -Fx "CONFIG_$opt=m" out/.config
+          done
+          for opt in ARCH_KEEP_MEMBLOCK QCOM_SMEM MODVERSIONS NETFILTER POWER_RESET_MSM AKSYS_QRD_FF INPUT_FF_MEMLESS; do
             grep -Fx "CONFIG_$opt=y" out/.config
           done
           cp out/.config report/zijin.config
@@ -115,6 +132,7 @@ jobs:
       - name: Build Image and modules without loading them
         run: |
           set -euo pipefail
+          make -C kernel O="$PWD/out" -j"$(nproc)" drivers/zijin/ 2>&1 | tee report/candidates.log
           make -C kernel O="$PWD/out" -j"$(nproc)" Image modules 2>&1 | tee report/build.log
           cp out/Module.symvers out/modules.builtin out/include/config/kernel.release report/
 

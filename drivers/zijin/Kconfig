@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Only sourced in the isolated kernel tree. These options do not exist at 3ef7949.
+config HID_AKSYS_QRD
+	tristate "AKSys gamepad adapter"
+	depends on HID
+
+config AKSYS_QRD_FF
+	bool "AKSys gamepad force feedback"
+	depends on HID_AKSYS_QRD
+	select INPUT_FF_MEMLESS
+
+config USB_F_DTP
+	tristate "Xiaomi DTP host and gadget drivers"
+	depends on USB && USB_CONFIGFS
