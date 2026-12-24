@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['drivers/**', 'tests/**', '.github/workflows/compat.yml']
+    paths: ['drivers/**', 'tests/**', 'patches/bootinfo-read.patch', '.github/workflows/compat.yml']
 
 permissions:
   contents: read
@@ -73,6 +73,7 @@ jobs:
             curl -fsSL --retry 3 "$base/$file" -o "$dest"
             printf '%s  %s\n' "$digest" "$dest" | sha256sum -c -
           done < drivers/zijin/micode.sha256
+          git -C kernel -c core.autocrlf=false apply --whitespace=error --directory=drivers/zijin ../patches/bootinfo-read.patch
           cd kernel/drivers/zijin
           src=https://raw.githubusercontent.com/klarnet2009/dada-closed-modules/3c6328d3485aa7a630fe39af99f5a7d3e6e4f58e/ported/sla
           for f in stats.c sla_stats.h; do

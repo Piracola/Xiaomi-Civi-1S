@@ -1,0 +1,178 @@
+--- a/bootinfo.c
++++ b/bootinfo.c
+@@ -57,62 +57,65 @@
+ static struct kobject *bootinfo_kobj;
+ static char powerup_reason[MAX_CMDLINE_PARAM_LEN];
+ static char powerdown_reason[MAX_CMDLINE_PARAM_LEN];
+-u32 pu_reason = 0;
+-u32 pd_reason = 0;
+ 
+ #define bootinfo_attr(_name) \
+ static struct kobj_attribute _name##_attr = {	\
+ 	.attr	= {				\
+ 		.name = __stringify(_name),	\
+-		.mode = 0644,			\
++		.mode = 0444,			\
+ 	},					\
+ 	.show	= _name##_show,			\
+ 	.store	= NULL,				\
+ }
+ 
++/* Read both arguments under the lock used for module parameter writes. */
++static int read_reasons(u32 *up, u32 *down)
++{
++	int ret = 0;
++
++	kernel_param_lock(THIS_MODULE);
++	if (up)
++		ret = powerup_reason[0] ?
++			kstrtou32(powerup_reason, 16, up) : -ENODATA;
++	if (!ret && down) {
++		if (powerdown_reason[0])
++			ret = kstrtou32(powerdown_reason, 16, down);
++		else if (up)
++			*down = 0; /* No supplemental power-off flags supplied. */
++		else
++			ret = -ENODATA;
++	}
++	kernel_param_unlock(THIS_MODULE);
++	return ret;
++}
++
+ int is_abnormal_powerup(void)
+ {
++	u32 pu_reason;
++	int ret = read_reasons(&pu_reason, NULL);
++
++	if (ret)
++		return ret;
+ 	return (pu_reason & (RESTART_EVENT_KPANIC | RESTART_EVENT_WDOG)) |
+ 		(pu_reason & BIT(PU_REASON_EVENT_HWRST) & RESTART_EVENT_OTHER);
+ }
+ 
+-static int get_powerup_reason(char *buf)
+-{
+-	if (!buf || !buf[0]) {
+-		pr_err("get_powerup_reason: pu_reason is null, powerup_reason:%s\n",powerup_reason);
+-		return -EINVAL;
+-	}
+-	kstrtou32(buf, 16, &pu_reason);
+-	return 0;
+-}
+-
+-static int get_powerdown_reason(char *buf)
+-{
+-	if (!buf || !buf[0]) {
+-		pr_err("get_powerdown_reason: pd_reason is null, powerdown_reason:%s\n", powerdown_reason);
+-		return -EINVAL;
+-	}
+-	kstrtou32(buf, 16, &pd_reason);
+-	return 0;
+-}
+-
+ static ssize_t powerup_reason_show(struct kobject *kobj,
+ 			struct kobj_attribute *attr, char *buf)
+ {
+ 	char *s = buf;
+ 	int pu_reason_index = PU_REASON_MAX;
+-	u32 reset_reason;
++	u32 reset_reason, pu_reason, pd_reason;
+ 	int reset_reason_index = RS_REASON_MAX;
+-
+-	get_powerup_reason(powerup_reason);
+-	get_powerdown_reason(powerdown_reason);
++	int ret = read_reasons(&pu_reason, &pd_reason);
++
++	if (ret)
++		return ret;
+ 	if (((pu_reason & BIT(PU_REASON_EVENT_HWRST))
+ 		&& (pd_reason & BIT(PD_REASON_EVENT_PS_HOLD))) ||
+ 		(pu_reason & BIT(PU_REASON_EVENT_WARMRST))) {
+ 		reset_reason = pu_reason >> 16;
+-		reset_reason_index =
+-		find_first_bit((unsigned long *)&reset_reason,
+-				sizeof(reset_reason)*BITS_PER_BYTE);
++		reset_reason_index = ffs(reset_reason) - 1;
+ 		if (reset_reason_index < RS_REASON_MAX
+ 			&& reset_reason_index >= 0) {
+ 			if (reset_reason_index == RS_REASON_EVENT_FASTBOOT)
+@@ -148,7 +151,7 @@
+ 			__func__, pu_reason, pu_reason_index);
+ 		goto out;
+ 	}
+-	s += snprintf(s, 15, "unknown reboot\n");
++	return sysfs_emit(buf, "unknown reboot\n");
+ out:
+ 	return (s - buf);
+ }
+@@ -156,8 +159,12 @@
+ static ssize_t powerup_reason_details_show(struct kobject *kobj,
+ 			struct kobj_attribute *attr, char *buf)
+ {
+-	get_powerup_reason(powerup_reason);
+-	return snprintf(buf, 11, "0x%x\n", pu_reason);
++	u32 pu_reason;
++	int ret = read_reasons(&pu_reason, NULL);
++
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "0x%x\n", pu_reason);
+ }
+ 
+ static ssize_t poweroff_reason_show(struct kobject *kobj,
+@@ -165,8 +172,11 @@
+ {
+ 	char *s = buf;
+ 	int pd_reason_index = PD_REASON_MAX;
+-
+-	get_powerdown_reason(powerdown_reason);
++	u32 pd_reason;
++	int ret = read_reasons(NULL, &pd_reason);
++
++	if (ret)
++		return ret;
+ 	if (pd_reason & BIT(PD_REASON_EVENT_SOFT))
+ 		pd_reason_index = PD_REASON_EVENT_SOFT;
+ 	else if (pd_reason & BIT(PD_REASON_EVENT_PS_HOLD))
+@@ -190,7 +200,7 @@
+ 			__func__, pd_reason, pd_reason_index);
+ 		goto out;
+ 	}
+-	s += snprintf(s, 15, "unknown reboot\n");
++	return sysfs_emit(buf, "unknown reboot\n");
+ out:
+ 	return (s - buf);
+ }
+@@ -198,8 +208,12 @@
+ static ssize_t poweroff_reason_details_show(struct kobject *kobj,
+ 			struct kobj_attribute *attr, char *buf)
+ {
+-	get_powerdown_reason(powerdown_reason);
+-	return snprintf(buf, 11, "0x%x\n", pd_reason);
++	u32 pd_reason;
++	int ret = read_reasons(NULL, &pd_reason);
++
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "0x%x\n", pd_reason);
+ }
+ 
+ bootinfo_attr(powerup_reason);
+@@ -239,7 +253,7 @@
+ 	return ret;
+ 
+ sys_fail:
+-	kobject_del(bootinfo_kobj);
++	kobject_put(bootinfo_kobj);
+ fail:
+ 	return ret;
+ 
+@@ -249,7 +263,7 @@
+ {
+ 	if (bootinfo_kobj) {
+ 		sysfs_remove_group(bootinfo_kobj, &attr_group);
+-		kobject_del(bootinfo_kobj);
++		kobject_put(bootinfo_kobj);
+ 	}
+ }
+ 

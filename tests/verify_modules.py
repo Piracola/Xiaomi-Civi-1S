@@ -128,7 +128,8 @@ def inspect_module(path, release, symbols):
             "usb_f_dtp": {"usb_function_register", "usb_function_unregister"},
             "usbdtp": {"usb_register_driver", "usb_deregister"},
             "fragmentize": {"sysfs_create_group", "__alloc_pages_nodemask"},
-            "bootinfo": {"sysfs_create_group", "sysfs_remove_group"},
+            "bootinfo": {"sysfs_create_group", "sysfs_remove_group", "kobject_put",
+                         "kernel_param_lock", "kernel_param_unlock", "sysfs_emit"},
         }
         require(expected_imports[name] <= imports.keys(), (name, "required imports"))
         if name == "mi_memory":

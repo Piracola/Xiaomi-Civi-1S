@@ -20,7 +20,7 @@ usb_f_dtp-y := f_dtp.o
 CFLAGS_f_dtp.o += -I$(srctree)/drivers/usb/gadget -I$(srctree)/drivers/usb/gadget/udc
 ifeq ($(CONFIG_POWER_RESET_MSM),y)
 obj-m += bootinfo.o
-CFLAGS_bootinfo.o += -include $(srctree)/drivers/zijin/bootinfoconf.h
+CFLAGS_bootinfo.o += -include $(srctree)/drivers/zijin/bootinfoconf.h -Werror=unused-result
 endif
 obj-m += fragmentize.o
 fragmentize-y := fragmentize_main.o
