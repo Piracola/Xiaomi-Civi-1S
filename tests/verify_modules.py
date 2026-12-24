@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 """Offline checks for the four ARM64 modules. No module is loaded."""
 import json
 import struct
@@ -26,10 +27,41 @@ MARKERS = {
     "sla": ["sla_voip_state", "voip_uid=", "voip_enable="],
 }
 
+HARDWARE = (
+    "drivers/input/fingerprint/goodix_fod/goodix_fod.ko",
+    "drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_spi.ko",
+    "drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core_module.ko",
+    "drivers/input/touchscreen/xiaomi/xiaomi_touch.ko",
+    "techpack/display/msm/msm_drm.ko",
+)
+
 
 def require(ok, detail):
     if not ok:
         raise ValueError(detail)
+
+
+def check_exports(elf, name, advertised):
+    # This 5.4.302 tree produces absolute __crc_* symbols on arm64.
+    exports = set()
+    values = {}
+    for symbol in elf.get_section_by_name(".symtab").iter_symbols():
+        if symbol.name.startswith("__ksymtab_"):
+            require(symbol["st_shndx"] != "SHN_UNDEF", (name, symbol.name))
+            exports.add(symbol.name[len("__ksymtab_"):])
+        if symbol.name.startswith("__crc_"):
+            require(symbol["st_shndx"] == "SHN_ABS", (name, symbol.name))
+            values[symbol.name[len("__crc_"):]] = symbol["st_value"]
+    require(exports == advertised.keys(), (name, "ELF exports", sorted(exports)))
+    require(values == advertised, (name, "ELF export CRCs", values))
+
+
+def check_hardware(out, profile):
+    require(profile in ("modular", "builtin"), profile)
+    builtin = set((out / "modules.builtin").read_text().splitlines())
+    for path in HARDWARE:
+        require((path in builtin) == (profile == "builtin"), (profile, path))
+        require((out / path).is_file() == (profile == "modular"), (profile, path))
 
 
 def inspect_module(path, release, symbols):
@@ -57,6 +89,7 @@ def inspect_module(path, release, symbols):
             if owner == "drivers/zijin/" + name
         }
         require(exported == EXPECTED[name], (name, "exports", exported))
+        check_exports(elf, name, exported)
         expected_imports = {
             "mi_memory": {"zijin_ram_bytes", "qcom_smem_get"},
             "mi_cnss_statistic": {"genl_register_family", "genl_unregister_family"},
@@ -77,9 +110,10 @@ def inspect_module(path, release, symbols):
             "exports": {s: f"0x{v:08x}" for s, v in exported.items()}}
 
 
-def main(out):
+def main(out, profile):
     release = (out / "include/config/kernel.release").read_text().strip()
     require(release.startswith("5.4.302-"), release)
+    check_hardware(out, profile)
     cfg = (out / ".config").read_text().splitlines()
     require("CONFIG_MODVERSIONS=y" in cfg, "CONFIG_MODVERSIONS")
     require("CONFIG_MODULE_FORCE_LOAD=y" not in cfg, "force loading")
@@ -91,8 +125,9 @@ def main(out):
     for name in EXPECTED:
         results[name] = inspect_module(out / "drivers/zijin" / (name + ".ko"),
                                        release, symbols)
-    print(json.dumps({"release": release, "modules": results}, indent=2))
+    print(json.dumps({"release": release, "profile": profile,
+                      "hardware_checked": len(HARDWARE), "modules": results}, indent=2))
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), sys.argv[2])

@@ -121,7 +121,7 @@ jobs:
       - name: Verify real imports, exports and interface markers
         run: |
           set -euo pipefail
-          /usr/bin/python3 tests/verify_modules.py out | tee report/verification.json
+          /usr/bin/python3 tests/verify_modules.py out "$PROFILE" | tee report/verification.json
           (cd out/drivers/zijin && sha256sum *.ko) > report/modules.sha256
 
       - name: Retain diagnostics only
