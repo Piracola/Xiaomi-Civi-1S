@@ -9,6 +9,7 @@
 #include "ram_capacity.h"
 
 static struct class *memory_class;
+static struct device *memory_device;
 
 static int read_ddr_id(void)
 {
@@ -68,23 +69,21 @@ static const struct attribute_group *memory_groups[] = { &ddr_group, NULL };
 
 static int __init zijin_memory_init(void)
 {
-	struct device *dev;
-
 	memory_class = class_create(THIS_MODULE, "mi_memory");
 	if (IS_ERR(memory_class))
 		return PTR_ERR(memory_class);
-	dev = device_create_with_groups(memory_class, NULL, 0, NULL,
-					memory_groups, "mi_memory_device");
-	if (IS_ERR(dev)) {
+	memory_device = device_create_with_groups(memory_class, NULL, 0, NULL,
+						  memory_groups, "mi_memory_device");
+	if (IS_ERR(memory_device)) {
 		class_destroy(memory_class);
-		return PTR_ERR(dev);
+		return PTR_ERR(memory_device);
 	}
 	return 0;
 }
 
 static void __exit zijin_memory_exit(void)
 {
-	device_destroy(memory_class, 0);
+	device_unregister(memory_device);
 	class_destroy(memory_class);
 }
 

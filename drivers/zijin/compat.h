@@ -2,6 +2,14 @@
 #ifndef ZIJIN_COMPAT_H
 #define ZIJIN_COMPAT_H
 
+#ifdef __KERNEL__
+#include <linux/errno.h>
+#include <linux/string.h>
+#else
+#include <errno.h>
+#include <string.h>
+#endif
+
 #define ZIJIN_SMEM_ITEM 135
 #define ZIJIN_DDR_OFFSET 0x44
 #define CAMLOG_MAX_TEXT 1023

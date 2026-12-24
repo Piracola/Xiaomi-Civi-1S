@@ -29,9 +29,18 @@ jobs:
       TARGET_BOARD_PLATFORM: lahaina
       ZIJIN_SLA_CHECK: '1'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
+      - name: Check out the overlay using the repository object format
+        run: |
+          set -euo pipefail
+          case ${#GITHUB_SHA} in
+            64) format=sha256 ;;
+            40) format=sha1 ;;
+            *) exit 1 ;;
+          esac
+          git init --object-format="$format" .
+          git fetch --no-tags --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Test the portable helpers
         run: |
