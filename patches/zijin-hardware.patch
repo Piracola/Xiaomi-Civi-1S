@@ -1,0 +1,776 @@
+diff --git a/arch/arm64/configs/vendor/zijin_QGKI.config b/arch/arm64/configs/vendor/zijin_QGKI.config
+--- a/arch/arm64/configs/vendor/zijin_QGKI.config
++++ b/arch/arm64/configs/vendor/zijin_QGKI.config
+@@ -18,6 +18,7 @@
+ # Power Supply
+ CONFIG_BQ2597X=y
+ CONFIG_BQ_FUEL_GAUGE=y
++CONFIG_BQ_FG_1S=y
+ 
+ # Proximity
+ CONFIG_MIUS_PROXIMITY=y
+diff --git a/arch/arm64/boot/dts/vendor/qcom/zijin-sm7325.dtsi b/arch/arm64/boot/dts/vendor/qcom/zijin-sm7325.dtsi
+--- a/arch/arm64/boot/dts/vendor/qcom/zijin-sm7325.dtsi
++++ b/arch/arm64/boot/dts/vendor/qcom/zijin-sm7325.dtsi
+@@ -85,10 +85,10 @@
+ 	status = "ok";
+ 	qcom,rt;
+ 	pinctrl-1 = <&qupv3_se13_spi_sleep &qupv3_se13_spi_sleep_cs>;
+-	xiaomi_ts_touch@0 {
+-		compatible = "xiaomi,ts-spi";
++	xiaomi_k9e_touch@0 {
++		compatible = "xiaomi,k9e-spi";
+ 		reg = <0>;
+-		spi-max-frequency = <20000000>;
++		spi-max-frequency = <5000000>;
+ 		interrupt-parent = <&tlmm>;
+ 		interrupts = <81 0x2808>;
+ 		synaptics,avdd-name = "avdd";
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_spi.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_spi.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_spi.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_spi.c
+@@ -58,6 +58,8 @@
+ 		bdata->irq_gpio = of_get_named_gpio_flags(np,
+ 				"synaptics,irq-gpio", 0,
+ 				(enum of_gpio_flags *)&bdata->irq_flags);
++		if (bdata->irq_gpio < 0)
++			return bdata->irq_gpio;
+ 	} else {
+ 		bdata->irq_gpio = -1;
+ 	}
+@@ -84,6 +86,8 @@
+ 	if (prop && prop->length) {
+ 		bdata->power_gpio = of_get_named_gpio_flags(np,
+ 				"synaptics,power-gpio", 0, NULL);
++		if (bdata->power_gpio < 0)
++			return bdata->power_gpio;
+ 	} else {
+ 		bdata->power_gpio = -1;
+ 	}
+@@ -146,6 +150,8 @@
+ 	if (prop && prop->length) {
+ 		bdata->reset_gpio = of_get_named_gpio_flags(np,
+ 				"synaptics,reset-gpio", 0, NULL);
++		if (bdata->reset_gpio < 0)
++			return bdata->reset_gpio;
+ 	} else {
+ 		bdata->reset_gpio = -1;
+ 	}
+@@ -620,13 +626,6 @@
+ 		return -EIO;
+ 	}
+ 
+-	syna_tcm_spi_device = platform_device_alloc(PLATFORM_DRIVER_NAME, 0);
+-	if (!syna_tcm_spi_device) {
+-		LOGE(&spi->dev,
+-				"Failed to allocate platform device\n");
+-		return -ENOMEM;
+-	}
+-
+ #ifdef CONFIG_OF
+ 	hw_if.bdata = devm_kzalloc(&spi->dev, sizeof(*hw_if.bdata), GFP_KERNEL);
+ 	if (!hw_if.bdata) {
+@@ -634,7 +633,12 @@
+ 				"Failed to allocate memory for board data\n");
+ 		return -ENOMEM;
+ 	}
+-	parse_dt(&spi->dev, hw_if.bdata);
++	retval = parse_dt(&spi->dev, hw_if.bdata);
++	if (retval)
++		return retval;
++	if (of_device_is_compatible(spi->dev.of_node, "xiaomi,k9e-spi") &&
++	    !gpio_is_valid(hw_if.bdata->irq_gpio))
++		return -EINVAL;
+ #else
+ 	hw_if.bdata = spi->dev.platform_data;
+ #endif
+@@ -671,6 +675,13 @@
+ 		return retval;
+ 	}
+ 
++	syna_tcm_spi_device = platform_device_alloc(PLATFORM_DRIVER_NAME, 0);
++	if (!syna_tcm_spi_device) {
++		LOGE(&spi->dev,
++				"Failed to allocate platform device\n");
++		return -ENOMEM;
++	}
++
+ 	syna_tcm_spi_device->dev.parent = &spi->dev;
+ 	syna_tcm_spi_device->dev.platform_data = &hw_if;
+ 
+@@ -678,6 +689,9 @@
+ 	if (retval < 0) {
+ 		LOGE(&spi->dev,
+ 				"Failed to add platform device\n");
++		syna_tcm_spi_device->dev.platform_data = NULL;
++		platform_device_put(syna_tcm_spi_device);
++		syna_tcm_spi_device = NULL;
+ 		return retval;
+ 	}
+ 
+@@ -695,6 +709,7 @@
+ 
+ static const struct spi_device_id syna_tcm_id_table[] = {
+ 	{SPI_MODULE_NAME, 0},
++	{"k9e-spi", 0},
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(spi, syna_tcm_id_table);
+@@ -702,6 +717,8 @@
+ #ifdef CONFIG_OF
+ static struct of_device_id syna_tcm_of_match_table[] = {
+ 	{
++		.compatible = "xiaomi,k9e-spi",
++	}, {
+ 		.compatible = "synaptics,tcm-spi",
+ 	},
+ 	{},
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
+@@ -1052,10 +1052,9 @@
+ 	}
+ 
+ exit:
+-	mutex_unlock(&mod_pool.mutex);
+-
+ 	if (mod_pool.queue_work)
+ 		queue_work(mod_pool.workqueue, &mod_pool.work);
++	mutex_unlock(&mod_pool.mutex);
+ 
+ 	return 0;
+ }
+@@ -2348,9 +2347,12 @@
+ {
+ 	int retval;
+ 	const struct syna_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
+-	static bool irq_freed = true;
+ 
+ 	mutex_lock(&tcm_hcd->irq_en_mutex);
++	if (tcm_hcd->irq_stopping) {
++		retval = -ENODEV;
++		goto exit;
++	}
+ 
+ 	if (en) {
+ 		if (tcm_hcd->irq_enabled) {
+@@ -2367,13 +2369,17 @@
+ 			goto queue_polling_work;
+ 		}
+ 
+-		if (irq_freed) {
++		if (!tcm_hcd->irq_requested) {
+ 			retval = request_threaded_irq(tcm_hcd->irq, NULL,
+ 					syna_tcm_isr, bdata->irq_flags,
+ 					PLATFORM_DRIVER_NAME, tcm_hcd);
+ 			if (retval < 0) {
+ 				LOGE(tcm_hcd->pdev->dev.parent,
+ 						"Failed to create interrupt thread\n");
++				if (retval == -EPROBE_DEFER)
++					goto exit;
++			} else {
++				tcm_hcd->irq_requested = true;
+ 			}
+ 		} else {
+ 			enable_irq(tcm_hcd->irq);
+@@ -2403,14 +2409,14 @@
+ 			goto exit;
+ 		}
+ 
+-		if (bdata->irq_gpio >= 0) {
++		if (tcm_hcd->irq_requested) {
+ 			if (ns) {
+ 				disable_irq_nosync(tcm_hcd->irq);
+ 			} else {
+ 				disable_irq(tcm_hcd->irq);
+ 				free_irq(tcm_hcd->irq, tcm_hcd);
++				tcm_hcd->irq_requested = false;
+ 			}
+-			irq_freed = !ns;
+ 		}
+ 
+ 		if (ns) {
+@@ -2432,6 +2438,24 @@
+ 	mutex_unlock(&tcm_hcd->irq_en_mutex);
+ 
+ 	return retval;
++}
++
++/* A masked IRQ is still owned. Drain its handler before freeing touch state. */
++static void syna_tcm_stop_irq(struct syna_tcm_hcd *tcm_hcd)
++{
++	bool requested;
++
++	mutex_lock(&tcm_hcd->irq_en_mutex);
++	tcm_hcd->irq_stopping = true;
++	requested = tcm_hcd->irq_requested;
++	tcm_hcd->irq_requested = false;
++	tcm_hcd->irq_enabled = false;
++	tcm_hcd->do_polling = false;
++	mutex_unlock(&tcm_hcd->irq_en_mutex);
++
++	if (requested)
++		free_irq(tcm_hcd->irq, tcm_hcd);
++	cancel_delayed_work_sync(&tcm_hcd->polling_work);
+ }
+ 
+ static int syna_tcm_set_gpio(struct syna_tcm_hcd *tcm_hcd, int gpio,
+@@ -5370,23 +5394,23 @@
+ static ssize_t tp_irq_debug_write(struct file *file, const char __user *buf,
+ 				size_t count, loff_t *pos)
+ {
+-	int retval = 0;
+-	char tmp[1];
++	struct syna_tcm_hcd *tcm_hcd = PDE_DATA(file_inode(file));
++	bool disable;
+ 	int ret;
+ 
+-	if (copy_from_user(tmp, buf, 1)) {
+-		pr_err("%s: copy_from_user data fail\n", __func__);
+-		retval = -EFAULT;
+-	}
+-	ret = (int)&tmp;
+-	pr_err("%s: ret = %d\n", __func__, ret);
+-	if(ret)
+-		disable_irq(gloab_tcm_hcd->irq);
+-	else
+-		enable_irq(gloab_tcm_hcd->irq);
+-
+-	return retval;
+-
++	if (!count)
++		return 0;
++	ret = kstrtobool_from_user(buf, count, &disable);
++	if (ret)
++		return ret;
++	if (tcm_hcd->in_suspend)
++		return -EBUSY;
++
++	ret = tcm_hcd->enable_irq(tcm_hcd, !disable, true);
++	if (ret < 0)
++		return ret;
++
++	return count;
+ }
+ 
+ static const struct file_operations tp_irq_debug_ops = {
+@@ -5580,48 +5604,55 @@
+ 	.read = syna_tcm_fw_version_read,
+ };
+ 
++/* Module callbacks are published under mod_pool.mutex. Never hold that
++ * mutex while waiting for a hardware reply from the touch controller.
++ */
++static int syna_tcm_get_panel_info(struct syna_tcm_hcd *tcm_hcd)
++{
++	struct module *owner;
++	int (*read_info)(void);
++	int ret;
++
++	mutex_lock(&mod_pool.mutex);
++	owner = tcm_hcd->lockdown_owner;
++	read_info = tcm_hcd->syna_tcm_lockdown_info;
++	if (!read_info || !try_module_get(owner)) {
++		mutex_unlock(&mod_pool.mutex);
++		return -ENODEV;
++	}
++	mutex_unlock(&mod_pool.mutex);
++
++	ret = read_info();
++	module_put(owner);
++	return ret;
++}
++
+ static ssize_t syna_tcm_lockdown_info_read(struct file *file, char __user *buf,
+ 				      size_t count, loff_t *pos)
+ {
+-	int cnt = 0, ret = 0;
+-	char tmp[TP_INFO_MAX_LENGTH];
+ 	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+-
+-	if (!tcm_hcd)
++	char tmp[64];
++	int cnt, ret;
++
++	if (!count || !tcm_hcd || tcm_hcd->in_suspend)
+ 		return 0;
+ 
+-	if (tcm_hcd->in_suspend)
++	ret = syna_tcm_get_panel_info(tcm_hcd);
++	if (ret == -ENODEV)
+ 		return 0;
+-
+-	if (*pos != 0)
+-		return 0;
+-
+-	memset(tmp, 0, TP_INFO_MAX_LENGTH);
+-
+-	if (!tcm_hcd->syna_tcm_lockdown_info)
+-		return 0;
+-
+-	ret = tcm_hcd->syna_tcm_lockdown_info();
+ 	if (ret) {
+ 		LOGE(tcm_hcd->pdev->dev.parent, "get lockdown info error\n");
+-		goto out;
+-	}
+-
+-	cnt =
+-		snprintf(tmp, PAGE_SIZE,
+-			 "OEM_INFO: 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
+-			 tcm_hcd->lockdown_info[0], tcm_hcd->lockdown_info[1],
+-			 tcm_hcd->lockdown_info[2], tcm_hcd->lockdown_info[3],
+-			 tcm_hcd->lockdown_info[4], tcm_hcd->lockdown_info[5],
+-			 tcm_hcd->lockdown_info[6], tcm_hcd->lockdown_info[7]);
+-	ret = copy_to_user(buf, tmp, cnt);
+-
+-out:
+-	*pos += cnt;
+-	if (ret != 0)
+ 		return 0;
+-	else
+-		return cnt;
++	}
++
++	cnt = scnprintf(tmp, sizeof(tmp),
++			"OEM_INFO: 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
++			tcm_hcd->lockdown_info[0], tcm_hcd->lockdown_info[1],
++			tcm_hcd->lockdown_info[2], tcm_hcd->lockdown_info[3],
++			tcm_hcd->lockdown_info[4], tcm_hcd->lockdown_info[5],
++			tcm_hcd->lockdown_info[6], tcm_hcd->lockdown_info[7]);
++
++	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
+ }
+ 
+ static const struct file_operations syna_tcm_lockdown_info_ops = {
+@@ -5818,9 +5849,8 @@
+ 	if (tcm_hcd->in_suspend)
+ 		return 0;
+ 
+-	if (tp_probe_success &&
+-			tcm_hcd->syna_tcm_lockdown_info != NULL) {
+-		ret = tcm_hcd->syna_tcm_lockdown_info();
++	if (tp_probe_success) {
++		ret = syna_tcm_get_panel_info(tcm_hcd);
+ 		if (ret) {
+ 			LOGE(tcm_hcd->pdev->dev.parent,
+ 				"%s: get lockdown info error\n", __func__);
+@@ -5843,9 +5873,8 @@
+ 	if (tcm_hcd->in_suspend)
+ 		return 0;
+ 
+-	if (tp_probe_success &&
+-			tcm_hcd->syna_tcm_lockdown_info != NULL) {
+-		ret = tcm_hcd->syna_tcm_lockdown_info();
++	if (tp_probe_success) {
++		ret = syna_tcm_get_panel_info(tcm_hcd);
+ 		if (ret) {
+ 			LOGE(tcm_hcd->pdev->dev.parent,
+ 				"%s: get lockdown info error\n", __func__);
+@@ -5868,9 +5897,8 @@
+ 	if (tcm_hcd->in_suspend)
+ 		return 0;
+ 
+-	if (tp_probe_success &&
+-			tcm_hcd->syna_tcm_lockdown_info != NULL) {
+-		ret = tcm_hcd->syna_tcm_lockdown_info();
++	if (tp_probe_success) {
++		ret = syna_tcm_get_panel_info(tcm_hcd);
+ 		if (ret) {
+ 			LOGE(tcm_hcd->pdev->dev.parent,
+ 				"%s: get lockdown info error\n", __func__);
+@@ -5890,7 +5918,7 @@
+ 
+ static int syna_tcm_probe(struct platform_device *pdev)
+ {
+-	int retval;
++	int irq, retval;
+ 	int idx;
+ 	struct syna_tcm_hcd *tcm_hcd;
+ 	const struct syna_tcm_board_data *bdata;
+@@ -5910,6 +5938,13 @@
+ 		LOGE(&pdev->dev,
+ 				"Board data not found\n");
+ 		return -ENODEV;
++	}
++
++	irq = bdata->irq_gpio;
++	if (irq >= 0) {
++		irq = gpio_to_irq(irq);
++		if (irq < 0)
++			return irq;
+ 	}
+ 
+ 	tcm_hcd = kzalloc(sizeof(*tcm_hcd), GFP_KERNEL);
+@@ -5955,10 +5990,7 @@
+ 	tcm_hcd->update_watchdog = syna_tcm_update_watchdog;
+ #endif
+ 
+-	if (bdata->irq_gpio >= 0)
+-		tcm_hcd->irq = gpio_to_irq(bdata->irq_gpio);
+-	else
+-		tcm_hcd->irq = bdata->irq_gpio;
++	tcm_hcd->irq = irq;
+ 
+ 	mutex_init(&tcm_hcd->extif_mutex);
+ 	mutex_init(&tcm_hcd->reset_mutex);
+@@ -6092,9 +6124,6 @@
+ 			goto err_sysfs_create_dynamic_config_file;
+ 		}
+ 	}
+-
+-	tcm_hcd->tp_irq_debug =
+-		proc_create("tp_irq_debug", 0664, NULL, &tp_irq_debug_ops);
+ 
+ #ifdef REPORT_NOTIFIER
+ 	tcm_hcd->notifier_thread = kthread_run(syna_tcm_report_notifier,
+@@ -6282,16 +6311,20 @@
+ 	mod_pool.workqueue =
+ 			create_singlethread_workqueue("syna_tcm_module");
+ 	INIT_WORK(&mod_pool.work, syna_tcm_module_work);
++	mutex_lock(&mod_pool.mutex);
+ 	mod_pool.tcm_hcd = tcm_hcd;
+ 	mod_pool.queue_work = true;
+ 	queue_work(mod_pool.workqueue, &mod_pool.work);
++	mutex_unlock(&mod_pool.mutex);
+ 
+ 	tp_probe_success = true;
++	tcm_hcd->tp_irq_debug = proc_create_data("tp_irq_debug", 0664, NULL,
++						&tp_irq_debug_ops, tcm_hcd);
+ 	return 0;
+ 
+ err_enable_irq:
++	syna_tcm_stop_irq(tcm_hcd);
+ 	power_supply_unreg_notifier(&tcm_hcd->power_supply_notifier);
+-	cancel_delayed_work_sync(&tcm_hcd->polling_work);
+ 	flush_workqueue(tcm_hcd->polling_workqueue);
+ 	destroy_workqueue(tcm_hcd->polling_workqueue);
+ 
+@@ -6403,6 +6436,11 @@
+ 	const struct syna_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
+ 
+ 	LOGI(tcm_hcd->pdev->dev.parent, "syna_tcm_remove enter!\n");
++	tp_probe_success = false;
++	proc_remove(tcm_hcd->tp_irq_debug);
++	proc_remove(tcm_hcd->tp_lockdown_info_proc);
++	tcm_hcd->tp_lockdown_info_proc = NULL;
++	syna_tcm_stop_irq(tcm_hcd);
+ 	touch_remove(tcm_hcd);
+ 
+ 	mutex_lock(&mod_pool.mutex);
+@@ -6420,18 +6458,10 @@
+ 	}
+ 
+ 	mod_pool.queue_work = false;
++	mutex_unlock(&mod_pool.mutex);
+ 	cancel_work_sync(&mod_pool.work);
+-	flush_workqueue(mod_pool.workqueue);
+ 	destroy_workqueue(mod_pool.workqueue);
+ 
+-	mutex_unlock(&mod_pool.mutex);
+-
+-	if (tcm_hcd->irq_enabled && bdata->irq_gpio >= 0) {
+-		disable_irq(tcm_hcd->irq);
+-		free_irq(tcm_hcd->irq, tcm_hcd);
+-	}
+-
+-	cancel_delayed_work_sync(&tcm_hcd->polling_work);
+ 	flush_workqueue(tcm_hcd->polling_workqueue);
+ 	destroy_workqueue(tcm_hcd->polling_workqueue);
+ 
+@@ -6582,7 +6612,11 @@
+ 	if (retval < 0)
+ 		return retval;
+ 
+-	return platform_driver_register(&syna_tcm_driver);
++	retval = platform_driver_register(&syna_tcm_driver);
++	if (retval)
++		syna_tcm_bus_exit();
++
++	return retval;
+ }
+ 
+ static void __exit syna_tcm_module_exit(void)
+@@ -6594,7 +6628,8 @@
+ 	return;
+ }
+ 
+-module_init(syna_tcm_module_init);
++/* Let the built-in display and Xiaomi touch services register first. */
++late_initcall(syna_tcm_module_init);
+ module_exit(syna_tcm_module_exit);
+ 
+ MODULE_AUTHOR("Synaptics, Inc.");
+diff --git a/.github/workflows/build-zijin.yml b/.github/workflows/build-zijin.yml
+--- a/.github/workflows/build-zijin.yml
++++ b/.github/workflows/build-zijin.yml
+@@ -11,11 +11,22 @@
+ 
+ jobs:
+   build:
+-    name: zijin (lahaina QGKI, 5.4.302)
++    name: zijin 5.4.302 (${{ matrix.profile }})
++    strategy:
++      fail-fast: false
++      matrix:
++        include:
++          - profile: modular
++            display: m
++          - profile: builtin
++            display: y
++    env:
++      PROFILE: ${{ matrix.profile }}
++      DISPLAY_LINK: ${{ matrix.display }}
+     runs-on: ubuntu-22.04
+     timeout-minutes: 350
+     steps:
+-      - name: Checkout kernel source (fork lineage-24.0)
++      - name: Checkout kernel source
+         uses: actions/checkout@v4
+         with:
+           fetch-depth: 1
+@@ -56,10 +67,20 @@
+           mkdir -p "$OUT"
+           cp "$SRC/arch/arm64/configs/vendor/lahaina-qgki_defconfig" "$OUT/.config"
+           make -C "$SRC" O="$OUT" olddefconfig
+-          for frag in vendor/debugfs.config vendor/xiaomi_QGKI.config vendor/zijin_QGKI.config; do
++          fragments=(vendor/debugfs.config vendor/xiaomi_QGKI.config vendor/zijin_QGKI.config)
++          if [[ $PROFILE == builtin ]]; then
++            fragments+=(vendor/zijin_builtin.config)
++          fi
++          for frag in "${fragments[@]}"; do
+             echo "=== merging $frag ==="
+             ( cd "$OUT" && "$SRC/scripts/kconfig/merge_config.sh" -m -O "$OUT" "$OUT/.config" "$SRC/arch/arm64/configs/$frag" )
+             make -C "$SRC" O="$OUT" olddefconfig
++          done
++          for opt in DRM_MSM_LAHAINA_TECHPACK TOUCHSCREEN_SYNAPTICS_TCM_S3908P{,_SPI,_CORE} TOUCHSCREEN_XIAOMI_TOUCHFEATURE FINGERPRINT_GOODIX_FOD; do
++            grep -Fx "CONFIG_${opt}=$DISPLAY_LINK" "$OUT/.config"
++          done
++          for opt in BQ_FG_1S BQ_FUEL_GAUGE CNSS_QCA6750; do
++            grep -Fx "CONFIG_${opt}=y" "$OUT/.config"
+           done
+           echo "=== key config ==="
+           grep -E 'CONFIG_LOCALVERSION=|CONFIG_FINGERPRINT_GOODIX_FOD|CONFIG_INPUT_AW862XX_HAPTIC|CONFIG_PINCTRL_SM7325|CONFIG_BQ2597X|CONFIG_BQ_FUEL_GAUGE|CONFIG_MIUS_PROXIMITY|CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_S3908P=|CONFIG_TOUCHSCREEN_GOODIX_BRL_9916|CONFIG_CNSS_QCA6750|CONFIG_LTO_CLANG=|CONFIG_CFI_CLANG=' "$OUT/.config" || true
+@@ -106,7 +127,54 @@
+           cp "$OUT/System.map" "$SRC/dist/System.map"
+           cp "$OUT/.config" "$SRC/dist/zijin.config"
+           cp "$OUT/include/config/kernel.release" "$SRC/dist/kernel.release"
+-          strings "$OUT/arch/arm64/boot/Image" | grep -m1 '^Linux version' > "$SRC/dist/linux-version.txt"
++          cp "$OUT/Module.symvers" "$OUT/modules.builtin" "$SRC/dist/"
++          strings "$OUT/arch/arm64/boot/Image" | grep -F "Linux version $(cat "$SRC/dist/kernel.release") " > "$SRC/dist/linux-version.txt"
++          dt="$OUT/arch/arm64/boot/dts/vendor/qcom"
++          cp "$dt/yupik.dtb" "$dt/zijin-sm7325-overlay.dtbo" "$SRC/dist/"
++          dtc -q -I dtb -O dts "$dt/zijin-sm7325-overlay.dtbo" -o "$OUT/zijin.dts"
++          overlay="$dt/zijin-sm7325-overlay.dtbo"
++          matches=0
++          for frag in $(fdtget -l "$overlay" /); do
++            node="/$frag/__overlay__/xiaomi_k9e_touch@0"
++            compatible=$(fdtget -t s "$overlay" "$node" compatible 2>/dev/null) || continue
++            test "$compatible" = xiaomi,k9e-spi
++            test "$(fdtget -t u "$overlay" "$node" spi-max-frequency)" = 5000000
++            test "$(fdtget -t u "$overlay" "$node" interrupts)" = '81 10248'
++            test "$(fdtget -t u "$overlay" "$node" synaptics,irq-gpio | cut -d' ' -f2-)" = '81 10248'
++            test "$(fdtget -t u "$overlay" "$node" synaptics,reset-gpio | cut -d' ' -f2-)" = '105 0'
++            matches=$((matches + 1))
++          done
++          test "$matches" = 1
++          if grep -Fq 'compatible = "xiaomi,ts-spi";' "$OUT/zijin.dts"; then exit 1; fi
++
++          # Inspect the staged ARM64 modules without loading anything.
++          modules=(msm_drm xiaomi_touch synaptics_tcm_spi synaptics_tcm_core_module goodix_fod)
++          for module in "${modules[@]}"; do
++            path=$(find "$SRC/modules_stage" -name "$module.ko" -type f)
++            if [[ $PROFILE == builtin ]]; then
++              test -z "$path"
++              echo "Checking built-in driver $module"
++              grep -F "/$module.ko" "$OUT/modules.builtin"
++            else
++              test -f "$path"
++              modinfo -F vermagic "$path" | grep -F "$(cat "$SRC/dist/kernel.release") "
++            fi
++          done
++          if [[ $PROFILE == modular ]]; then
++            modinfo -F alias "$(find "$SRC/modules_stage" -name synaptics_tcm_spi.ko)" > "$OUT/spi.aliases"
++            for alias in 'spi:k9e-spi' 'spi:synaptics_tcm_spi' 'of:N*T*Cxiaomi,k9e-spi' 'of:N*T*Csynaptics,tcm-spi'; do
++              grep -Fx "$alias" "$OUT/spi.aliases"
++            done
++            modinfo -F depends "$(find "$SRC/modules_stage" -name synaptics_tcm_core_module.ko)" | tr ',' '\n' > "$OUT/core.deps"
++            for dep in synaptics_tcm_spi xiaomi_touch msm_drm; do
++              grep -Fx "$dep" "$OUT/core.deps"
++            done
++          else
++            grep -aFq 'xiaomi,k9e-spi' "$SRC/dist/Image"
++            for sym in mi_disp_register_client get_xiaomi_touch_class syna_tcm_bus_init; do
++              awk -v s="$sym" '$2 == s && $3 == "vmlinux" { found = 1 } END { exit !found }' "$OUT/Module.symvers"
++            done
++          fi
+           echo "=== kernel.release ==="
+           cat "$SRC/dist/kernel.release"
+           echo "=== Linux version in Image ==="
+@@ -118,17 +186,37 @@
+           echo "=== ko count: $KO_COUNT ==="
+           tar -czf "$SRC/dist/modules.tar.gz" -C "$SRC/modules_stage" .
+           find "$OUT/arch/arm64/boot/dts/vendor/qcom" -maxdepth 1 \( -name 'yupik.dtb' -o -name 'zijin-*' \) -printf '%f %s\n' | sort > "$SRC/dist/dts-files.txt" || true
+-          ( cd "$SRC/dist" && sha256sum Image modules.tar.gz System.map > SHA256SUMS )
++          echo "profile=$PROFILE" >> "$SRC/dist/summary.txt"
++          echo "commit=$GITHUB_SHA" >> "$SRC/dist/summary.txt"
++          ( cd "$SRC/dist" && sha256sum * > SHA256SUMS )
+           ls -lh "$SRC/dist"
+           df -h
++
++      - name: Save build diagnostics on failure
++        if: failure()
++        uses: actions/upload-artifact@v4
++        with:
++          name: diagnostics-${{ matrix.profile }}
++          path: |
++            out/modules.builtin
++            out/Module.symvers
++            out/System.map
++            build-*.log
++            modules-install.log
++          if-no-files-found: ignore
++          retention-days: 3
+ 
+       - name: Upload artifacts
+         uses: actions/upload-artifact@v4
+         with:
+-          name: zijin-kernel-5.4.302
++          name: zijin-kernel-5.4.302-${{ matrix.profile }}
+           path: |
+             dist/Image
+             dist/System.map
++            dist/Module.symvers
++            dist/modules.builtin
++            dist/yupik.dtb
++            dist/zijin-sm7325-overlay.dtbo
+             dist/modules.tar.gz
+             dist/zijin.config
+             dist/kernel.release
+diff --git a/arch/arm64/configs/vendor/zijin_builtin.config b/arch/arm64/configs/vendor/zijin_builtin.config
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/configs/vendor/zijin_builtin.config
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: GPL-2.0-only
++# Merge after zijin_QGKI.config. The touch core needs the MI display notifier.
++CONFIG_DRM_MSM_LAHAINA_TECHPACK=y
++CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE=y
++CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_S3908P=y
++CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_S3908P_SPI=y
++CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_S3908P_CORE=y
++CONFIG_FINGERPRINT_GOODIX_FOD=y
+diff --git a/drivers/gpu/drm/msm/Kconfig b/drivers/gpu/drm/msm/Kconfig
+--- a/drivers/gpu/drm/msm/Kconfig
++++ b/drivers/gpu/drm/msm/Kconfig
+@@ -1,4 +1,12 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++
++config DRM_MSM_LAHAINA_TECHPACK
++	tristate "Lahaina QGKI display techpack"
++	depends on ARCH_LAHAINA && QGKI && DRM
++	default m
++	help
++	  Build the Qualcomm display techpack for Lahaina QGKI. Keep it
++	  modular unless built-in clients need the display notifier.
+ 
+ config DRM_MSM
+ 	tristate "MSM DRM"
+diff --git a/techpack/display/config/lahainadisp.conf b/techpack/display/config/lahainadisp.conf
+--- a/techpack/display/config/lahainadisp.conf
++++ b/techpack/display/config/lahainadisp.conf
+@@ -9,5 +9,5 @@
+ export CONFIG_DRM_MSM_REGISTER_LOGGING=y
+ export CONFIG_QCOM_MDSS_PLL=y
+ export CONFIG_DRM_SDE_RSC=y
+-export CONFIG_DISPLAY_BUILD=m
++export CONFIG_DISPLAY_BUILD=$(CONFIG_DRM_MSM_LAHAINA_TECHPACK)
+ export CONFIG_DRM_SDE_VM=y
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
+@@ -580,6 +580,8 @@
+ 	bool in_suspending;
+ 	bool in_suspend;
+ 	bool irq_enabled;
++	bool irq_requested;
++	bool irq_stopping;
+ 	bool in_hdl_mode;
+ 	bool is_detected;
+ 	bool wakeup_gesture_enabled;
+@@ -665,6 +667,7 @@
+ 			unsigned int *length);
+ 	int (*read_flash_data)(enum flash_area area, bool run_app_firmware,
+ 			struct syna_tcm_buffer *output);
++	struct module *lockdown_owner;
+ 	int (*syna_tcm_lockdown_info)(void);
+ 	void (*report_touch)(void);
+ 	void (*update_watchdog)(struct syna_tcm_hcd *tcm_hcd, bool en);
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_reflash.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_reflash.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_reflash.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_reflash.c
+@@ -2521,7 +2521,6 @@
+ 	}
+ 
+ 	reflash_hcd->tcm_hcd = tcm_hcd;
+-	tcm_hcd->syna_tcm_lockdown_info = syna_tcm_lockdown_info;
+ 
+ 	reflash_hcd->force_update = FORCE_REFLASH;
+ 
+@@ -2530,13 +2529,6 @@
+ 	INIT_BUFFER(reflash_hcd->out, false);
+ 	INIT_BUFFER(reflash_hcd->resp, false);
+ 	INIT_BUFFER(reflash_hcd->read, false);
+-
+-#ifdef STARTUP_REFLASH
+-	reflash_hcd->workqueue =
+-			create_singlethread_workqueue("syna_tcm_reflash");
+-	INIT_WORK(&reflash_hcd->work, reflash_startup_work);
+-	queue_work(reflash_hcd->workqueue, &reflash_hcd->work);
+-#endif
+ 
+ 	if (ENABLE_SYS_REFLASH == false)
+ 		goto init_finished;
+@@ -2587,6 +2579,20 @@
+ 	}
+ 
+ init_finished:
++#ifdef STARTUP_REFLASH
++	/* Keep K9E panel metadata available without automatic updates. */
++	if (!of_device_is_compatible(tcm_hcd->pdev->dev.parent->of_node,
++				     "xiaomi,k9e-spi")) {
++		reflash_hcd->workqueue =
++			create_singlethread_workqueue("syna_tcm_reflash");
++		if (reflash_hcd->workqueue) {
++			INIT_WORK(&reflash_hcd->work, reflash_startup_work);
++			queue_work(reflash_hcd->workqueue, &reflash_hcd->work);
++		}
++	}
++#endif
++	tcm_hcd->lockdown_owner = THIS_MODULE;
++	tcm_hcd->syna_tcm_lockdown_info = syna_tcm_lockdown_info;
+ 	tcm_hcd->read_flash_data = reflash_read_data;
+ 	return 0;
+ 
+@@ -2628,6 +2634,8 @@
+ 	if (!reflash_hcd)
+ 		goto exit;
+ 
++	tcm_hcd->syna_tcm_lockdown_info = NULL;
++	tcm_hcd->lockdown_owner = NULL;
+ 	tcm_hcd->read_flash_data = NULL;
+ 
+ 	if (ENABLE_SYS_REFLASH == true) {
+@@ -2648,9 +2656,10 @@
+ 	}
+ 
+ #ifdef STARTUP_REFLASH
+-	cancel_work_sync(&reflash_hcd->work);
+-	flush_workqueue(reflash_hcd->workqueue);
+-	destroy_workqueue(reflash_hcd->workqueue);
++	if (reflash_hcd->workqueue) {
++		cancel_work_sync(&reflash_hcd->work);
++		destroy_workqueue(reflash_hcd->workqueue);
++	}
+ #endif
+ 
+ 	kfree(reflash_hcd->image_buf);

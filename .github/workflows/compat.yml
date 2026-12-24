@@ -1,0 +1,125 @@
+name: Verify zijin driver candidates
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['drivers/**', 'tests/**', '.github/workflows/compat.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  compat:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [builtin, modular]
+    env:
+      PROFILE: ${{ matrix.profile }}
+      ARCH: arm64
+      LLVM: '1'
+      LLVM_IAS: '1'
+      CC: clang
+      LD: ld.lld
+      CLANG_TRIPLE: aarch64-linux-gnu-
+      TARGET_PRODUCT: zijin
+      TARGET_BOARD_PLATFORM: lahaina
+      ZIJIN_SLA_CHECK: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Test the portable helpers
+        run: |
+          gcc -std=gnu11 -Wall -Wextra -Werror tests/compat.c -o "$RUNNER_TEMP/compat"
+          "$RUNNER_TEMP/compat"
+
+      - name: Fetch the exact 5.4.302 baseline
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Piracola/android_kernel_xiaomi_sm8350
+          ref: 3ef794938be970de06b7d8f80e2cc12df53c57fa
+          path: kernel
+          persist-credentials: false
+
+      - name: Prepare the isolated source tree
+        run: |
+          set -euo pipefail
+          test ! -e kernel/drivers/zijin
+          cp -R drivers/zijin kernel/drivers/
+          printf '\nobj-y += zijin/\n' >> kernel/drivers/Makefile
+          cd kernel/drivers/zijin
+          src=https://raw.githubusercontent.com/klarnet2009/dada-closed-modules/3c6328d3485aa7a630fe39af99f5a7d3e6e4f58e/ported/sla
+          for f in stats.c sla_stats.h; do
+            curl -fsSL --retry 3 "$src/$f" -o "$f"
+          done
+          sha256sum -c - <<'SUMS'
+          c2bddf49ea63979813fa4e6e7bae7b0f0f9d5c8f9a8de0ef2e7a68c63b568479  stats.c
+          608a058a4e92ddbef8268a71beda3830fb43368a5c8d29da0c0b3835278d18bb  sla_stats.h
+          SUMS
+
+      - name: Prepare Clang and build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev \
+            lz4 device-tree-compiler dwarves cpio rsync binutils kmod python3-pyelftools
+          mkdir "$RUNNER_TEMP/clang"
+          curl -fsSL --retry 3 \
+            https://codeload.github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b/tar.gz/54220fd601050b350b2af7adc913089ebf0e7aed \
+            | tar -xz -C "$RUNNER_TEMP/clang" --strip-components=1
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          echo "LOCALVERSION=-$PROFILE-${GITHUB_SHA:0:10}" >> "$GITHUB_ENV"
+          df -h .
+
+      - name: Configure the selected hardware profile
+        run: |
+          set -euo pipefail
+          mkdir -p out report
+          src="$PWD/kernel"
+          out="$PWD/out"
+          clang --version
+          cp "$src/arch/arm64/configs/vendor/lahaina-qgki_defconfig" "$out/.config"
+          make -C "$src" O="$out" olddefconfig
+          fragments=(debugfs xiaomi_QGKI zijin_QGKI)
+          linkage=m
+          if [[ $PROFILE == builtin ]]; then
+            fragments+=(zijin_builtin)
+            linkage=y
+          fi
+          for frag in "${fragments[@]}"; do
+            (cd "$out" && "$src/scripts/kconfig/merge_config.sh" -m -O "$out" .config "$src/arch/arm64/configs/vendor/$frag.config")
+            make -C "$src" O="$out" olddefconfig
+          done
+          grep -Fx "CONFIG_DRM_MSM_LAHAINA_TECHPACK=$linkage" out/.config
+          for opt in ARCH_KEEP_MEMBLOCK QCOM_SMEM MODVERSIONS NETFILTER; do
+            grep -Fx "CONFIG_$opt=y" out/.config
+          done
+          cp out/.config report/zijin.config
+          git -C kernel rev-parse HEAD > report/kernel-commit.txt
+          git rev-parse HEAD > report/overlay-commit.txt
+
+      - name: Build Image and modules without loading them
+        run: |
+          set -euo pipefail
+          make -C kernel O="$PWD/out" -j"$(nproc)" Image modules 2>&1 | tee report/build.log
+          cp out/Module.symvers out/modules.builtin out/include/config/kernel.release report/
+
+      - name: Verify real imports, exports and interface markers
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 tests/verify_modules.py out | tee report/verification.json
+          (cd out/drivers/zijin && sha256sum *.ko) > report/modules.sha256
+
+      - name: Retain diagnostics only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: zijin-compat-${{ matrix.profile }}
+          path: report/
+          retention-days: 14
+          if-no-files-found: warn
