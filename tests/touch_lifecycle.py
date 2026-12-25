@@ -74,7 +74,7 @@ def build_test(kernel):
     for fn in ("syna_tcm_enable_irq", "syna_tcm_stop_irq"):
         ordered(function(core, fn), "if (tcm_hcd->irq_wake)", "disable_irq_wake(", "free_irq(")
     ordered(function(device, "device_init"), "cdev_alloc()", "cdev_add(",
-            "device_create(", "smp_store_release(&device_online, true)")
+            "device_create(", "smp_store_release(&syna_tcm_device_online, true)")
     io_guard = ("device_begin_io(filp)", "mutex_lock(&tcm_hcd->extif_mutex)",
                 "mutex_unlock(&device_lifetime_lock)")
     ordered(device, *(io_guard * 3))
@@ -225,25 +225,25 @@ struct file { void *private_data; };
 struct inode { int i_rdev; int *i_cdev; };
 static DEFINE_MUTEX(device_lifetime_lock);
 static struct file *device_owner;
-static bool device_online;
+static bool syna_tcm_device_online;
 static struct device_hcd {
     int *char_dev;
     struct syna_tcm_hcd *tcm_hcd;
 } *device_hcd;
 #define smp_load_acquire(p) (*(p))
 #define WRITE_ONCE(x, v) ((x) = (v))
-#define device_destroy(...) assert(!device_online && !device_owner)
-#define class_destroy(...) assert(!device_online)
-#define cdev_del(c) assert((c) && !device_online)
-#define unregister_chrdev_region(...) assert(!device_online)
+#define device_destroy(...) assert(!syna_tcm_device_online && !device_owner)
+#define class_destroy(...) assert(!syna_tcm_device_online)
+#define cdev_del(c) assert((c) && !syna_tcm_device_online)
+#define unregister_chrdev_region(...) assert(!syna_tcm_device_online)
 #define RELEASE_BUFFER(...) assert(!device_owner)
 static void bind_tcm(struct inode *node)
 {
     device_hcd = calloc(1, sizeof(*device_hcd));
-    assert(device_hcd && !device_online);
+    assert(device_hcd && !syna_tcm_device_online);
     device_hcd->tcm_hcd = &panel;
     device_hcd->char_dev = node->i_cdev;
-    device_online = true;
+    syna_tcm_device_online = true;
 }
 static int report(int type, char *buf) { return -EIO; }
 static int self_test(char *buf) { return -EIO; }

@@ -1768,7 +1768,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_device.c b
 +/* A file can outlive a platform binding, including across another probe. */
 +static DEFINE_MUTEX(device_lifetime_lock);
 +static struct file *device_owner;
-+static bool device_online;
++static bool syna_tcm_device_online;
  
  static int rmidev_major_num;
  
@@ -1984,7 +1984,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_device.c b
 +	int retval = 0;
 +
 +	mutex_lock(&device_lifetime_lock);
-+	if (!smp_load_acquire(&device_online) || inp->i_cdev != device_hcd->char_dev)
++	if (!smp_load_acquire(&syna_tcm_device_online) || inp->i_cdev != device_hcd->char_dev)
 +		retval = -ENODEV;
 +	else if (device_owner)
 +		retval = -EACCES;
@@ -2034,7 +2034,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_device.c b
 +	/* Init runs under the module pool lock. I/O can enter the pool on
 +	 * reset, so publish without taking the I/O lock in reverse order.
 +	 */
-+	smp_store_release(&device_online, true);
++	smp_store_release(&syna_tcm_device_online, true);
  	return 0;
  
  err_create_device:
@@ -2051,7 +2051,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_device.c b
  		goto exit;
  
 +	mutex_lock(&device_lifetime_lock);
-+	WRITE_ONCE(device_online, false);
++	WRITE_ONCE(syna_tcm_device_online, false);
 +	device_owner = NULL;
 +	mutex_unlock(&device_lifetime_lock);
 +

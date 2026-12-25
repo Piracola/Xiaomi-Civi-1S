@@ -61,6 +61,8 @@ jobs:
           persist-credentials: false
 
       - name: Prepare the isolated source tree
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           for change in display-thermal embms-linkage infrared wlan ufs-health touch-fod panel charger media; do
@@ -73,21 +75,30 @@ jobs:
           cp -R drivers/zijin kernel/drivers/
           printf '\nobj-y += zijin/\n' >> kernel/drivers/Makefile
           printf '\nsource "drivers/zijin/Kconfig"\n' >> kernel/drivers/Kconfig
-          base=https://raw.githubusercontent.com/MiCode/Xiaomi_Kernel_OpenSource/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e
+          # Both transports address the same immutable revision. The caller
+          # must verify the pinned SHA-256 before using any downloaded source.
+          fetch_source() {
+            local repo="$1" revision="$2" file="$3" dest="$4"
+            curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 \
+              "https://raw.githubusercontent.com/$repo/$revision/$file" -o "$dest" ||
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$repo/contents/$file?ref=$revision" > "$dest"
+          }
+          micode=0091b8a2fe6600c7056a0c7f93e1e45af7492c3e
           while read -r digest file; do
             dest="kernel/drivers/zijin/${file##*/}"
             if [[ $file == include/* ]]; then
               dest="kernel/$file"
             fi
             test ! -e "$dest"
-            curl -fsSL --retry 3 "$base/$file" -o "$dest"
+            fetch_source MiCode/Xiaomi_Kernel_OpenSource "$micode" "$file" "$dest"
             printf '%s  %s\n' "$digest" "$dest" | sha256sum -c -
           done < drivers/zijin/micode.sha256
           git -C kernel -c core.autocrlf=false apply --whitespace=error --directory=drivers/zijin ../patches/bootinfo-read.patch
           cd kernel/drivers/zijin
-          src=https://raw.githubusercontent.com/klarnet2009/dada-closed-modules/3c6328d3485aa7a630fe39af99f5a7d3e6e4f58e/ported/sla
+          sla=3c6328d3485aa7a630fe39af99f5a7d3e6e4f58e
           for f in stats.c sla_stats.h; do
-            curl -fsSL --retry 3 "$src/$f" -o "$f"
+            fetch_source klarnet2009/dada-closed-modules "$sla" "ported/sla/$f" "$f"
           done
           sha256sum -c - <<'SUMS'
           c2bddf49ea63979813fa4e6e7bae7b0f0f9d5c8f9a8de0ef2e7a68c63b568479  stats.c
@@ -151,13 +162,16 @@ jobs:
         id: build
         run: |
           set -euo pipefail
-          make -C kernel O="$PWD/out" -j"$(nproc)" drivers/zijin/ 2>&1 | tee report/candidates.log
+          make -C kernel O="$PWD/out" -k -j"$(nproc)" drivers/zijin/ \
+            drivers/input/touchscreen/ drivers/input/fingerprint/ drivers/leds/ \
+            drivers/scsi/ufs/ drivers/power/supply/ drivers/soc/qcom/ \
+            techpack/display/ 2>&1 | tee report/candidates.log
           make -C kernel O="$PWD/out" -j"$(nproc)" Image modules 2>&1 | tee report/build.log
           make -C kernel O="$PWD/out" -j"$(nproc)" dtbs 2>&1 | tee report/dtbs.log
           dt=out/arch/arm64/boot/dts/vendor/qcom
           sha256sum "$dt/yupik.dtb" "$dt/zijin-sm7325-overlay.dtbo" > report/trees.sha256
           grep -w embms_tm_multicast_recv out/Module.symvers
-          if grep -E 'embms_tm_multicast_recv.*static EXPORT_SYMBOL|sde_connector.c:.*warning:.*uninitialized|thermal_core.c:.*warning:.*snprintf' report/build.log; then
+          if grep -E 'embms_tm_multicast_recv.*static EXPORT_SYMBOL|sde_connector.c:.*warning:.*uninitialized|thermal_core.c:.*warning:.*snprintf' report/candidates.log report/build.log; then
             exit 1
           fi
           cp out/Module.symvers out/modules.builtin out/include/config/kernel.release report/
