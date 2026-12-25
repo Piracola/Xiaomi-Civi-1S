@@ -1,0 +1,248 @@
+--- a/techpack/display/msm/sde/sde_connector.c
++++ b/techpack/display/msm/sde/sde_connector.c
+@@ -103,8 +103,9 @@
+ 	int rc = 0;
+ 	struct sde_kms *sde_kms;
+ 	struct sde_vm_ops *vm_ops;
+-	u32 bl_max_level = 0;
+-	u32 brightness_max_level = 0;
++	u32 bl_max_level, brightness_max_level;
++	u32 *unset_bl_level;
++	bool allow_bl_update;
+ 
+ 	sde_kms = _sde_connector_get_kms(&c_conn->base);
+ 	if (!sde_kms) {
+@@ -120,7 +121,11 @@
+ 		brightness = 0;
+ 
+ 	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
+-		dsi_display = (struct dsi_display *) c_conn->display;
++		dsi_display = c_conn->display;
++		if (!dsi_display || !dsi_display->panel)
++			return -EINVAL;
++		allow_bl_update = dsi_display->panel->bl_config.allow_bl_update;
++		unset_bl_level = &dsi_display->panel->bl_config.unset_bl_level;
+ 		brightness_max_level =
+ 			dsi_display->panel->bl_config.brightness_max_level;
+ 
+@@ -133,22 +138,27 @@
+ 			int bl_min = dsi_display->panel->bl_config.bl_min_level ? : 1;
+ 			int bl_range = dsi_display->panel->bl_config.bl_max_level - bl_min;
+ 
++			if (brightness_max_level < 2)
++				return -EINVAL;
+ 			/* map UI brightness into driver backlight level rounding it */
+ 			bl_lvl = bl_min + DIV_ROUND_CLOSEST((brightness - 1) * bl_range,
+-				dsi_display->panel->bl_config.brightness_max_level - 1);
++				brightness_max_level - 1);
+ 		} else {
+ 			bl_lvl = 0;
+ 		}
+ 	} else if (c_conn->connector_type == DRM_MODE_CONNECTOR_eDP) {
+-		dp_panel = (struct dp_panel *) c_conn->drv_panel;
+-		if (dp_panel) {
+-			bl_max_level = dp_panel->bl_config.bl_max_level;
+-			brightness_max_level =
+-				dp_panel->bl_config.brightness_max_level;
+-		}
+-
+-		if (brightness > bl_max_level)
+-			brightness = bl_max_level;
++		dp_panel = c_conn->drv_panel;
++		if (!dp_panel)
++			return -ENODEV;
++		bl_max_level = dp_panel->bl_config.bl_max_level;
++		brightness_max_level = dp_panel->bl_config.brightness_max_level;
++		if (!brightness_max_level || !bl_max_level)
++			return -EINVAL;
++		allow_bl_update = c_conn->allow_bl_update;
++		unset_bl_level = &c_conn->unset_bl_level;
++
++		if (brightness > brightness_max_level)
++			brightness = brightness_max_level;
+ 		if (brightness > c_conn->thermal_max_brightness)
+ 			brightness = c_conn->thermal_max_brightness;
+ 
+@@ -157,10 +167,12 @@
+ 
+ 		if (!bl_lvl && brightness)
+ 			bl_lvl = 1;
+-	}
+-
+-	if (!dsi_display->panel->bl_config.allow_bl_update) {
+-		dsi_display->panel->bl_config.unset_bl_level = bl_lvl;
++	} else {
++		return -EINVAL;
++	}
++
++	if (!allow_bl_update) {
++		*unset_bl_level = bl_lvl;
+ 		return 0;
+ 	}
+ 
+@@ -182,7 +194,7 @@
+ 		}
+ 		rc = c_conn->ops.set_backlight(&c_conn->base,
+ 				c_conn->display, bl_lvl);
+-		dsi_display->panel->bl_config.unset_bl_level = 0;
++		*unset_bl_level = 0;
+ 	}
+ 
+ done:
+@@ -234,7 +246,9 @@
+ 	}
+ 
+ 	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
+-		display = (struct dsi_display *) c_conn->display;
++		display = c_conn->display;
++		if (!display || !display->panel)
++			return -EINVAL;
+ 		dsi_bl_config = &display->panel->bl_config;
+ 		brightness_max_level = dsi_bl_config->brightness_max_level;
+ 		if (dsi_bl_config->type != DSI_BACKLIGHT_DCS &&
+@@ -1085,8 +1099,9 @@
+ 
+ 	c_conn = to_sde_connector(connector);
+ 	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
+-		display = (struct dsi_display *) c_conn->display;
+-		poms_pending = display->poms_pending;
++		display = c_conn->display;
++		if (display)
++			poms_pending = display->poms_pending;
+ 	}
+ 
+ 	if (!poms_pending) {
+@@ -1108,6 +1123,8 @@
+ 
+ 	if (display && display->panel)
+ 		display->panel->bl_config.allow_bl_update = false;
++	else if (c_conn->connector_type == DRM_MODE_CONNECTOR_eDP)
++		c_conn->allow_bl_update = false;
+ }
+ 
+ void sde_connector_helper_bridge_enable(struct drm_connector *connector)
+@@ -1125,7 +1142,9 @@
+ 	c_conn = to_sde_connector(connector);
+ 
+ 	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI) {
+-		display = (struct dsi_display *) c_conn->display;
++		display = c_conn->display;
++		if (!display || !display->panel)
++			return;
+ 
+ 		/*
+ 		 * Special handling for some panels which need atleast
+@@ -1138,9 +1157,10 @@
+ 					BL_UPDATE_DELAY_UNTIL_FIRST_FRAME)
+ 			sde_encoder_wait_for_event(c_conn->encoder,
+ 					MSM_ENC_TX_COMPLETE);
+-	}
+-
+-	display->panel->bl_config.allow_bl_update = true;
++		display->panel->bl_config.allow_bl_update = true;
++	} else if (c_conn->connector_type == DRM_MODE_CONNECTOR_eDP) {
++		c_conn->allow_bl_update = true;
++	}
+ 
+ 	if (!sde_in_trusted_vm(sde_kms) && c_conn->bl_device) {
+ 		c_conn->bl_device->props.power = FB_BLANK_UNBLANK;
+--- a/drivers/thermal/thermal_core.c
++++ b/drivers/thermal/thermal_core.c
+@@ -66,6 +66,7 @@
+ static atomic_t flash_state = ATOMIC_INIT(0);
+ static atomic_t wifi_limit = ATOMIC_INIT(0);
+ static atomic_t poor_modem_limit = ATOMIC_INIT(0);
++static DEFINE_MUTEX(thermal_message_lock);
+ static char boost_buf[128];
+ const char *board_sensor;
+ static char board_sensor_temp[128];
+@@ -1880,20 +1881,41 @@
+ static DEVICE_ATTR(balance_mode, 0664,
+ 		   thermal_balance_mode_show, thermal_balance_mode_store);
+ 
++static ssize_t thermal_message_show(char *buf, const char *message)
++{
++	ssize_t ret;
++
++	mutex_lock(&thermal_message_lock);
++	ret = sysfs_emit(buf, "%s", message);
++	mutex_unlock(&thermal_message_lock);
++	return ret;
++}
++
++static ssize_t thermal_message_store(char *message, size_t size,
++				      const char *buf, size_t len)
++{
++	if (len >= size)
++		return -E2BIG;
++
++	mutex_lock(&thermal_message_lock);
++	memcpy(message, buf, len);
++	message[len] = '\0';
++	mutex_unlock(&thermal_message_lock);
++	return len;
++}
++
+ static ssize_t
+ thermal_boost_show(struct device *dev,
+-				      struct device_attribute *attr, char *buf)
+-{
+-	return snprintf(buf, PAGE_SIZE, boost_buf);
++		   struct device_attribute *attr, char *buf)
++{
++	return thermal_message_show(buf, boost_buf);
+ }
+ 
+ static ssize_t
+ thermal_boost_store(struct device *dev,
+-				      struct device_attribute *attr, const char *buf, size_t len)
+-{
+-	int ret;
+-	ret = snprintf(boost_buf, PAGE_SIZE, buf);
+-	return len;
++		    struct device_attribute *attr, const char *buf, size_t len)
++{
++	return thermal_message_store(boost_buf, sizeof(boost_buf), buf, len);
+ }
+ 
+ static DEVICE_ATTR(boost, 0644,
+@@ -1966,16 +1988,15 @@
+ thermal_board_sensor_temp_show(struct device *dev,
+ 		struct device_attribute *attr, char *buf)
+ {
+-	return snprintf(buf, PAGE_SIZE, board_sensor_temp);
++	return thermal_message_show(buf, board_sensor_temp);
+ }
+ 
+ static ssize_t
+ thermal_board_sensor_temp_store(struct device *dev,
+ 		struct device_attribute *attr, const char *buf, size_t len)
+ {
+-	snprintf(board_sensor_temp, PAGE_SIZE, buf);
+-
+-	return len;
++	return thermal_message_store(board_sensor_temp,
++			sizeof(board_sensor_temp), buf, len);
+ }
+ 
+ static DEVICE_ATTR(board_sensor_temp, 0664,
+@@ -1985,16 +2006,15 @@
+ thermal_board_sensor_second_temp_show(struct device *dev,
+ 		struct device_attribute *attr, char *buf)
+ {
+-	return snprintf(buf, PAGE_SIZE, board_sensor_second_temp);
++	return thermal_message_show(buf, board_sensor_second_temp);
+ }
+ 
+ static ssize_t
+ thermal_board_sensor_second_temp_store(struct device *dev,
+ 		struct device_attribute *attr, const char *buf, size_t len)
+ {
+-	snprintf(board_sensor_second_temp, PAGE_SIZE, buf);
+-
+-	return len;
++	return thermal_message_store(board_sensor_second_temp,
++			sizeof(board_sensor_second_temp), buf, len);
+ }
+ 
+ static DEVICE_ATTR(board_sensor_second_temp, 0664,

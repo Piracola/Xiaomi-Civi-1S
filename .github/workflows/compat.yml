@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['drivers/**', 'tests/**', 'patches/bootinfo-read.patch', '.github/workflows/compat.yml']
+    paths: ['drivers/**', 'tests/**', 'patches/**', 'docs/stock-manifest.csv', '.github/workflows/compat.yml']
 
 permissions:
   contents: read
@@ -59,6 +59,10 @@ jobs:
       - name: Prepare the isolated source tree
         run: |
           set -euo pipefail
+          for change in display-thermal embms-linkage; do
+            git -C kernel apply --whitespace=error "../patches/$change.patch"
+          done
+          python3 tests/display_thermal.py kernel
           test ! -e kernel/drivers/zijin
           cp -R drivers/zijin kernel/drivers/
           printf '\nobj-y += zijin/\n' >> kernel/drivers/Makefile
@@ -135,6 +139,13 @@ jobs:
           set -euo pipefail
           make -C kernel O="$PWD/out" -j"$(nproc)" drivers/zijin/ 2>&1 | tee report/candidates.log
           make -C kernel O="$PWD/out" -j"$(nproc)" Image modules 2>&1 | tee report/build.log
+          make -C kernel O="$PWD/out" -j"$(nproc)" dtbs 2>&1 | tee report/dtbs.log
+          dt=out/arch/arm64/boot/dts/vendor/qcom
+          sha256sum "$dt/yupik.dtb" "$dt/zijin-sm7325-overlay.dtbo" > report/trees.sha256
+          grep -w embms_tm_multicast_recv out/Module.symvers
+          if grep -E 'embms_tm_multicast_recv.*static EXPORT_SYMBOL|sde_connector.c:.*warning:.*uninitialized|thermal_core.c:.*warning:.*snprintf' report/build.log; then
+            exit 1
+          fi
           cp out/Module.symvers out/modules.builtin out/include/config/kernel.release report/
 
       - name: Verify real imports, exports and interface markers
