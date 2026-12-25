@@ -1,0 +1,888 @@
+--- a/arch/arm64/configs/vendor/zijin_QGKI.config
++++ b/arch/arm64/configs/vendor/zijin_QGKI.config
+@@ -19,6 +19,7 @@
+ CONFIG_BQ2597X=y
+ CONFIG_BQ_FUEL_GAUGE=y
+ CONFIG_BQ_FG_1S=y
++CONFIG_ZIJIN_K8_CHARGER=y
+ 
+ # Proximity
+ CONFIG_MIUS_PROXIMITY=y
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -478,6 +478,15 @@
+ 	help
+ 	  Say Y here to enable venus build debug
+ 
++config ZIJIN_K8_CHARGER
++	bool "Xiaomi Civi 1S (K9E) K8 charger property layout"
++	depends on QTI_BATTERY_CHARGER && BQ2597X && BQ_FG_1S && BQ_FUEL_GAUGE
++	depends on !DUAL_FUEL_GAUGE && !MI_WIRELESS && !AI_RSOC_M20
++	depends on !REDWOOD_FOR_BUILD && !RENOIR_FOR_BUILD && !VENUS_FOR_BUILD
++	help
++	  Select the K8 PMIC GLINK scalar IDs used by the Civi 1S.
++	  This is specific to the zijin firmware. Leave off for other boards.
++
+ config CHARGER_88PM860X
+ 	tristate "Marvell 88PM860x Charger driver"
+ 	depends on MFD_88PM860X && BATTERY_88PM860X
+--- a/drivers/power/supply/qti_battery_charger.h
++++ b/drivers/power/supply/qti_battery_charger.h
+@@ -258,7 +258,8 @@
+ 	XM_PROP_PD_VERIFED,
+ 	XM_PROP_PDO2,
+ 	XM_PROP_UVDM_STATE,
+-#if !defined(CONFIG_VENUS_FOR_BUILD) && !defined(CONFIG_REDWOOD_FOR_BUILD)
++#if !defined(CONFIG_VENUS_FOR_BUILD) && !defined(CONFIG_REDWOOD_FOR_BUILD) && \
++	!defined(CONFIG_ZIJIN_K8_CHARGER)
+ 	/* use for MI SMART INTERCHG */
+ 	XM_PROP_VDM_CMD_SINK_SOC,
+ #endif
+@@ -294,7 +295,7 @@
+ 	XM_PROP_FG1_TAMBIENT,
+ 	XM_PROP_FG1_TREMQ,
+ 	XM_PROP_FG1_TFULLQ,
+-#if !defined(CONFIG_REDWOOD_FOR_BUILD)
++#if !defined(CONFIG_REDWOOD_FOR_BUILD) && !defined(CONFIG_ZIJIN_K8_CHARGER)
+ 	XM_PROP_FG_UPDATE_TIME,
+ #endif
+ #if defined(CONFIG_REDWOOD_FOR_BUILD)
+@@ -316,7 +317,15 @@
+ 	XM_PROP_SERVER_RESULT,
+ 	XM_PROP_ADSP_RESULT,
+ #endif
+-#if defined(CONFIG_REDWOOD_FOR_BUILD)
++#if defined(CONFIG_ZIJIN_K8_CHARGER)
++	/* IDs 91..93 are reserved even without the optional cloud service. */
++	XM_PROP_SHIPMODE_COUNT_RESET = 94,
++	XM_PROP_SPORT_MODE,
++	XM_PROP_CELL1_VOLT,
++	XM_PROP_CELL2_VOLT,
++	XM_PROP_FG_VENDOR_ID,
++	XM_PROP_LAST_NODE,
++#elif defined(CONFIG_REDWOOD_FOR_BUILD)
+ 	XM_PROP_SHIPMODE_COUNT_RESET,
+ 	XM_PROP_SPORT_MODE,
+ 	XM_PROP_CELL1_VOLT,
+@@ -458,12 +467,28 @@
+ 	u32			opcode_set;
+ };
+ 
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++struct k8_pending_reply {
++	spinlock_t lock;
++	struct completion done;
++	u32 opcode;
++	u32 property_id;
++	int status;
++	int requested_level;
++	bool level_valid;
++	DECLARE_BITMAP(stale, 4 * XM_PROP_MAX);
++};
++#endif
++
+ struct battery_chg_dev {
+ 	struct device			*dev;
+ 	struct class			battery_class;
+ 	struct pmic_glink_client	*client;
+ 	struct mutex			rw_lock;
+ 	struct completion		ack;
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	struct k8_pending_reply		k8;
++#endif
+ 	struct completion		fw_buf_ack;
+ 	struct completion		fw_update_ack;
+ 	struct psy_state		psy_list[PSY_TYPE_MAX];
+@@ -505,4 +530,7 @@
+ 	struct delayed_work		charger_debug_info_print_work;
+ 	/* To track the driver initialization status */
+ 	bool				initialized;
+-};
++	bool				published;
++	ktime_t				last_temp_time;
++	int				last_temp;
++};
+--- a/drivers/power/supply/qti_battery_charger_xiaomi.c
++++ b/drivers/power/supply/qti_battery_charger_xiaomi.c
+@@ -324,19 +324,17 @@
+ 	struct battery_chg_dev *bcdev =
+ 		container_of(c, struct battery_chg_dev, battery_class);
+ 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
++	u32 type;
+ 	int rc;
+ 
+ 	rc = read_property_id(bcdev, pst, XM_PROP_REAL_TYPE);
+ 	if (rc < 0)
+ 		return rc;
+ 
+-	/* sanity check to avoid real_type value above maxium 13(USB_FLOAT) to cause kernel crash */
+-	if (pst->prop[XM_PROP_REAL_TYPE] > 13)
+-		pst->prop[XM_PROP_REAL_TYPE] = 0;
+-
+-	return scnprintf(
+-		buf, PAGE_SIZE, "%s\n",
+-		power_supply_usb_type_text[pst->prop[XM_PROP_REAL_TYPE]]);
++	type = READ_ONCE(pst->prop[XM_PROP_REAL_TYPE]);
++	if (type > 13)
++		type = 0;
++	return sysfs_emit(buf, "%s\n", power_supply_usb_type_text[type]);
+ }
+ static CLASS_ATTR_RO(real_type);
+ 
+@@ -3182,7 +3180,9 @@
+ 
+ 	return count;
+ }
+-
++#endif
++
++#if defined(CONFIG_REDWOOD_FOR_BUILD) || defined(CONFIG_ZIJIN_K8_CHARGER)
+ static ssize_t shipmode_count_reset_show(struct class *c,
+ 					struct class_attribute *attr, char *buf)
+ {
+@@ -3197,6 +3197,9 @@
+ 
+ 	return scnprintf(buf, PAGE_SIZE, "%u\n", pst->prop[XM_PROP_SHIPMODE_COUNT_RESET]);
+ }
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++static CLASS_ATTR_RO(shipmode_count_reset);
++#else
+ static CLASS_ATTR_RW(shipmode_count_reset);
+ 
+ static ssize_t sport_mode_store(struct class *c,
+@@ -3219,6 +3222,8 @@
+ 	return count;
+ }
+ 
++#endif
++
+ static ssize_t sport_mode_show(struct class *c,
+ 					struct class_attribute *attr, char *buf)
+ {
+@@ -3233,7 +3238,11 @@
+ 
+ 	return scnprintf(buf, PAGE_SIZE, "%u\n", pst->prop[XM_PROP_SPORT_MODE]);
+ }
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++static CLASS_ATTR_RO(sport_mode);
++#else
+ static CLASS_ATTR_RW(sport_mode);
++#endif
+ 
+ static ssize_t cell1_volt_show(struct class *c,
+ 					struct class_attribute *attr, char *buf)
+@@ -3282,6 +3291,24 @@
+ 	return scnprintf(buf, PAGE_SIZE, "%d\n", pst->prop[XM_PROP_FG_VENDOR_ID]);
+ }
+ static CLASS_ATTR_RO(fg_vendor);
++
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++static ssize_t last_node_show(struct class *c, struct class_attribute *attr,
++			      char *buf)
++{
++	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
++						     battery_class);
++	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
++	int rc;
++
++	rc = read_property_id(bcdev, pst, XM_PROP_LAST_NODE);
++	if (rc < 0)
++		return rc;
++
++	return sysfs_emit(buf, "%u\n", pst->prop[XM_PROP_LAST_NODE]);
++}
++static CLASS_ATTR_RO(last_node);
++#endif
+ #endif
+ 
+ #if defined(CONFIG_AI_RSOC_M20)
+@@ -3466,12 +3493,15 @@
+ 	&class_attr_server_result.attr,
+ 	&class_attr_adsp_result.attr,
+ #endif
+-#if defined(CONFIG_REDWOOD_FOR_BUILD)
++#if defined(CONFIG_REDWOOD_FOR_BUILD) || defined(CONFIG_ZIJIN_K8_CHARGER)
+ 	&class_attr_shipmode_count_reset.attr,
+ 	&class_attr_sport_mode.attr,
+ 	&class_attr_cell1_volt.attr,
+ 	&class_attr_cell2_volt.attr,
+ 	&class_attr_fg_vendor.attr,
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	&class_attr_last_node.attr,
++#endif
+ #endif
+ #endif
+ 	&class_attr_power_max.attr,
+@@ -3634,6 +3664,8 @@
+ 		interval = DISCHARGE_PERIOD_S;
+ 	}
+ 
++	if (!READ_ONCE(bcdev->published))
++		return;
+ 	schedule_delayed_work(&bcdev->charger_debug_info_print_work,
+ 			      interval * HZ);
+ }
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -16,6 +16,8 @@
+ #include <linux/reboot.h>
+ #include <linux/rpmsg.h>
+ #include <linux/mutex.h>
++#include <linux/spinlock.h>
++#include <linux/bitmap.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/power_supply.h>
+ #include <linux/soc/qcom/pmic_glink.h>
+@@ -99,8 +101,14 @@
+ 		return -ENOTCONN;
+ 	}
+ 
++	mutex_lock(&bcdev->rw_lock);
+ 	reinit_completion(&bcdev->fw_buf_ack);
++	if (!READ_ONCE(bcdev->initialized)) {
++		mutex_unlock(&bcdev->rw_lock);
++		return -ESHUTDOWN;
++	}
+ 	rc = pmic_glink_write(bcdev->client, data, len);
++	mutex_unlock(&bcdev->rw_lock);
+ 	if (!rc) {
+ 		rc = wait_for_completion_timeout(&bcdev->fw_buf_ack,
+ 					msecs_to_jiffies(WLS_FW_WAIT_TIME_MS));
+@@ -135,26 +143,182 @@
+ 
+ 	mutex_lock(&bcdev->rw_lock);
+ 	reinit_completion(&bcdev->ack);
++	if (!READ_ONCE(bcdev->initialized)) {
++		mutex_unlock(&bcdev->rw_lock);
++		return -ESHUTDOWN;
++	}
+ 	rc = pmic_glink_write(bcdev->client, data, len);
+ 	if (!rc) {
+ 		rc = wait_for_completion_timeout(&bcdev->ack,
+ 					msecs_to_jiffies(BC_WAIT_TIME_MS));
+ 		if (!rc) {
+ 			pr_err("Error, timed out sending message\n");
+-			mutex_unlock(&bcdev->rw_lock);
++			rc = -ETIMEDOUT;
++		} else {
++			rc = 0;
+ 		}
+-
+-		rc = 0;
+-	}
++	}
++	if (!READ_ONCE(bcdev->initialized))
++		rc = -ESHUTDOWN;
+ 	mutex_unlock(&bcdev->rw_lock);
+ 
+-	return 0;
+-}
+-
+-int write_property_id(struct battery_chg_dev *bcdev,
+-			struct psy_state *pst, u32 prop_id, u32 val)
+-{
+-	struct battery_charger_req_msg req_msg = { { 0 } };
++	return rc;
++}
++
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++/* The K8 scalar replies must not be completed by a different GLINK ACK. */
++static bool k8_scalar_id(u32 opcode, u32 id)
++{
++	if (opcode == BC_BATTERY_STATUS_GET)
++		return id == BATT_RESISTANCE;
++	if (opcode == BC_BATTERY_STATUS_SET)
++		return id == BATT_CHG_CTRL_LIM;
++	if (opcode != BC_XM_STATUS_GET && opcode != BC_XM_STATUS_SET)
++		return false;
++	return (id >= XM_PROP_FASTCHGMODE && id <= XM_PROP_FG1_TFULLQ) ||
++		(id >= XM_PROP_SHIPMODE_COUNT_RESET && id < XM_PROP_MAX);
++}
++
++/* GET and SET are consecutive for both power supplies. */
++static unsigned int k8_key(u32 opcode, u32 id)
++{
++	u32 lane = opcode >= BC_XM_STATUS_GET ?
++		   2 + opcode - BC_XM_STATUS_GET : opcode - BC_BATTERY_STATUS_GET;
++
++	return lane * XM_PROP_MAX + id;
++}
++
++static void k8_abort(struct battery_chg_dev *bcdev, int error)
++{
++	struct k8_pending_reply *k8 = &bcdev->k8;
++	unsigned long flags;
++
++	spin_lock_irqsave(&k8->lock, flags);
++	k8->level_valid = false;
++	if (k8->opcode) {
++		k8->opcode = 0;
++		k8->status = error;
++		complete(&k8->done);
++	}
++	spin_unlock_irqrestore(&k8->lock, flags);
++}
++
++static int k8_transfer(struct battery_chg_dev *bcdev,
++		       struct battery_charger_req_msg *req, bool level)
++{
++	struct k8_pending_reply *k8 = &bcdev->k8;
++	unsigned long flags;
++	int rc;
++
++	mutex_lock(&bcdev->rw_lock);
++	if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP) {
++		rc = -ENOTCONN;
++		goto out;
++	}
++	if (bcdev->debug_battery_detected && bcdev->block_tx) {
++		rc = -EBUSY;
++		goto out;
++	}
++
++	/* No transaction number on the wire. Do not reuse a timed-out key
++	 * until its late response is consumed or the link is rebuilt.
++	 */
++	spin_lock_irqsave(&k8->lock, flags);
++	if (!READ_ONCE(bcdev->initialized) ||
++	    atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP) {
++		rc = -ENOTCONN;
++		spin_unlock_irqrestore(&k8->lock, flags);
++		goto out;
++	}
++	if (test_bit(k8_key(req->hdr.opcode, req->property_id), k8->stale)) {
++		rc = -EAGAIN;
++		spin_unlock_irqrestore(&k8->lock, flags);
++		goto out;
++	}
++	/* The same property carries either a level or a current in uA. */
++	if (req->hdr.opcode == BC_BATTERY_STATUS_SET &&
++	    req->property_id == BATT_CHG_CTRL_LIM) {
++		if (level && k8->level_valid &&
++		    req->value == (u32)READ_ONCE(bcdev->curr_thermal_level)) {
++			rc = 0;
++			spin_unlock_irqrestore(&k8->lock, flags);
++			goto out;
++		}
++		k8->level_valid = false;
++	}
++	k8->requested_level = level ? (int)req->value : -1;
++	reinit_completion(&k8->done);
++	k8->opcode = req->hdr.opcode;
++	k8->property_id = req->property_id;
++	k8->status = -ETIMEDOUT;
++	spin_unlock_irqrestore(&k8->lock, flags);
++
++	rc = pmic_glink_write(bcdev->client, req, sizeof(*req));
++	if (!rc && !wait_for_completion_timeout(&k8->done,
++					msecs_to_jiffies(BC_WAIT_TIME_MS)))
++		rc = -ETIMEDOUT;
++
++	spin_lock_irqsave(&k8->lock, flags);
++	if (rc == -ETIMEDOUT && k8->opcode)
++		__set_bit(k8_key(k8->opcode, k8->property_id), k8->stale);
++	k8->opcode = 0;
++	if (!rc)
++		rc = k8->status;
++	spin_unlock_irqrestore(&k8->lock, flags);
++out:
++	mutex_unlock(&bcdev->rw_lock);
++	return rc;
++}
++
++static bool k8_handle_reply(struct battery_chg_dev *bcdev,
++			    struct battery_charger_resp_msg *msg, size_t len)
++{
++	struct k8_pending_reply *k8 = &bcdev->k8;
++	struct psy_state *pst;
++	unsigned long flags;
++	u32 opcode = msg->hdr.opcode;
++	u32 id;
++
++	if (len < offsetof(struct battery_charger_resp_msg, value))
++		return false;
++	id = msg->property_id;
++	if (!k8_scalar_id(opcode, id))
++		return false;
++	if (len != sizeof(*msg) || msg->hdr.owner != MSG_OWNER_BC ||
++	    msg->hdr.type != MSG_TYPE_REQ_RESP)
++		return true;
++
++	pst = &bcdev->psy_list[opcode >= BC_XM_STATUS_GET ?
++			       PSY_TYPE_XM : PSY_TYPE_BATTERY];
++	spin_lock_irqsave(&k8->lock, flags);
++	if (test_bit(k8_key(opcode, id), k8->stale)) {
++		__clear_bit(k8_key(opcode, id), k8->stale);
++	} else if (opcode == k8->opcode && id == k8->property_id) {
++		if (id >= pst->prop_count || msg->ret_code)
++			k8->status = -EREMOTEIO;
++		else if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
++			k8->status = -ENOTCONN;
++		else {
++			if (opcode == BC_XM_STATUS_GET || opcode == BC_BATTERY_STATUS_GET)
++				pst->prop[id] = msg->value;
++			if (k8->requested_level >= 0) {
++				WRITE_ONCE(bcdev->curr_thermal_level, k8->requested_level);
++				k8->level_valid = true;
++			}
++			k8->status = 0;
++		}
++		k8->opcode = 0;
++		complete(&k8->done);
++	}
++	spin_unlock_irqrestore(&k8->lock, flags);
++	return true;
++}
++#endif
++
++static int send_property_id(struct battery_chg_dev *bcdev,
++			    struct psy_state *pst, u32 prop_id, u32 val, bool level)
++{
++	struct battery_charger_req_msg req_msg = { 0 };
+ 
+ 	req_msg.property_id = prop_id;
+ 	req_msg.battery_id = 0;
+@@ -163,6 +327,15 @@
+ 	req_msg.hdr.type = MSG_TYPE_REQ_RESP;
+ 	req_msg.hdr.opcode = pst->opcode_set;
+ 
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	if (prop_id >= pst->prop_count)
++		return -EINVAL;
++	if (pst->opcode_set == BC_XM_STATUS_SET &&
++	    prop_id >= XM_PROP_SHIPMODE_COUNT_RESET)
++		return -EOPNOTSUPP;
++	if (k8_scalar_id(pst->opcode_set, prop_id))
++		return k8_transfer(bcdev, &req_msg, level);
++#endif
+ 	if (pst->psy)
+ 		pr_debug("psy: %s prop_id: %u val: %u\n", pst->psy->desc->name,
+ 			req_msg.property_id, val);
+@@ -170,10 +343,16 @@
+ 	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
+ }
+ 
++int write_property_id(struct battery_chg_dev *bcdev,
++		      struct psy_state *pst, u32 prop_id, u32 val)
++{
++	return send_property_id(bcdev, pst, prop_id, val, false);
++}
++
+ int read_property_id(struct battery_chg_dev *bcdev,
+ 			struct psy_state *pst, u32 prop_id)
+ {
+-	struct battery_charger_req_msg req_msg = { { 0 } };
++	struct battery_charger_req_msg req_msg = { 0 };
+ 
+ 	req_msg.property_id = prop_id;
+ 	req_msg.battery_id = 0;
+@@ -182,6 +361,12 @@
+ 	req_msg.hdr.type = MSG_TYPE_REQ_RESP;
+ 	req_msg.hdr.opcode = pst->opcode_get;
+ 
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	if (prop_id >= pst->prop_count)
++		return -EINVAL;
++	if (k8_scalar_id(pst->opcode_get, prop_id))
++		return k8_transfer(bcdev, &req_msg, false);
++#endif
+ 	if (pst->psy)
+ 		pr_debug("psy: %s prop_id: %u\n", pst->psy->desc->name,
+ 			req_msg.property_id);
+@@ -224,10 +409,30 @@
+ {
+ 	struct battery_chg_dev *bcdev = priv;
+ 
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	struct k8_pending_reply *k8 = &bcdev->k8;
++	unsigned long flags;
++#endif
++
+ 	pr_debug("state: %d\n", state);
+-
++	if (state != PMIC_GLINK_STATE_UP) {
++		atomic_set(&bcdev->state, state);
++		WRITE_ONCE(bcdev->last_temp_time, 0);
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++		k8_abort(bcdev, -ENOTCONN);
++#endif
++		return;
++	}
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	spin_lock_irqsave(&k8->lock, flags);
++	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN)
++		bitmap_zero(k8->stale, 4 * XM_PROP_MAX);
+ 	atomic_set(&bcdev->state, state);
+-	if (state == PMIC_GLINK_STATE_UP)
++	spin_unlock_irqrestore(&k8->lock, flags);
++#else
++	atomic_set(&bcdev->state, state);
++#endif
++	if (READ_ONCE(bcdev->published))
+ 		schedule_work(&bcdev->subsys_up_work);
+ }
+ 
+@@ -248,7 +453,7 @@
+ 	struct psy_state *pst;
+ 	int rc = 0;
+ 
+-	if (prop_id >= BATTERY_CHARGER_PROP_MAX)
++	if (!name || !val || prop_id != BATTERY_RESISTANCE)
+ 		return -EINVAL;
+ 
+ 	if (strcmp(name, "battery") && strcmp(name, "usb") &&
+@@ -260,22 +465,17 @@
+ 		return -ENODEV;
+ 
+ 	bcdev = power_supply_get_drvdata(psy);
+-	if (!bcdev)
+-		return -ENODEV;
+-
++	if (!bcdev) {
++		rc = -ENODEV;
++		goto put;
++	}
++
++	pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
++	rc = read_property_id(bcdev, pst, BATT_RESISTANCE);
++	if (!rc)
++		*val = pst->prop[BATT_RESISTANCE];
++put:
+ 	power_supply_put(psy);
+-
+-	switch (prop_id) {
+-	case BATTERY_RESISTANCE:
+-		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+-		rc = read_property_id(bcdev, pst, BATT_RESISTANCE);
+-		if (!rc)
+-			*val = pst->prop[BATT_RESISTANCE];
+-		break;
+-	default:
+-		break;
+-	}
+-
+ 	return rc;
+ }
+ EXPORT_SYMBOL(qti_battery_charger_get_prop);
+@@ -324,6 +524,10 @@
+ 	struct psy_state *pst;
+ 	bool ack_set = false;
+ 
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	if (k8_handle_reply(bcdev, resp_msg, len))
++		return;
++#endif
+ 	switch (resp_msg->hdr.opcode) {
+ 	case BC_BATTERY_STATUS_GET:
+ 		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+@@ -589,19 +793,25 @@
+ 	struct pmic_glink_hdr *hdr = data;
+ 	struct battery_chg_dev *bcdev = priv;
+ 
++	if (!data || len < sizeof(*hdr))
++		return -EINVAL;
++
+ 	pr_debug("owner: %u type: %u opcode: %#x len: %zu\n", hdr->owner,
+ 		hdr->type, hdr->opcode, len);
+ 
+-	if (!bcdev->initialized) {
++	if (!READ_ONCE(bcdev->initialized)) {
+ 		pr_debug("Driver initialization failed: Dropping glink callback message: state %d\n",
+ 			 bcdev->state);
+ 		return 0;
+ 	}
+ 
+-	if (hdr->opcode == BC_NOTIFY_IND)
+-		handle_notification(bcdev, data, len);
+-	else
++	if (hdr->opcode == BC_NOTIFY_IND) {
++		if (READ_ONCE(bcdev->published) &&
++		    len >= sizeof(struct battery_charger_notify_msg))
++			handle_notification(bcdev, data, len);
++	} else {
+ 		handle_message(bcdev, data, len);
++	}
+ 
+ 	return 0;
+ }
+@@ -975,8 +1185,10 @@
+ 	int rc;
+ 	//u32 fcc_ua, prev_fcc_ua;
+ 
+-	if(val == bcdev->curr_thermal_level)
+-	      return 0;
++#ifndef CONFIG_ZIJIN_K8_CHARGER
++	if (val == READ_ONCE(bcdev->curr_thermal_level))
++		return 0;
++#endif
+ 	pr_err("set thermal-level: %d num_thermal_levels: %d \n", val, bcdev->num_thermal_levels);
+ 
+ 	if (!bcdev->num_thermal_levels)
+@@ -990,12 +1202,16 @@
+ 	if (val < 0 || val >= bcdev->num_thermal_levels)
+ 		return -EINVAL;
+ 
+-	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
+-				BATT_CHG_CTRL_LIM, val);
+-	if (rc < 0)
++	rc = send_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
++			      BATT_CHG_CTRL_LIM, val, true);
++	if (rc < 0) {
+ 		pr_err("Failed to set ccl:%d, rc=%d\n", val, rc);
+-
+-	bcdev->curr_thermal_level = val;
++		return rc;
++	}
++
++#ifndef CONFIG_ZIJIN_K8_CHARGER
++	WRITE_ONCE(bcdev->curr_thermal_level, val);
++#endif
+ 
+ #if 0
+ 	fcc_ua = bcdev->thermal_levels[val];
+@@ -1051,7 +1267,7 @@
+ 		pval->intval = DIV_ROUND_CLOSEST((int)pst->prop[prop_id], 10);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+-		pval->intval = bcdev->curr_thermal_level;
++		pval->intval = READ_ONCE(bcdev->curr_thermal_level);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
+ 		pval->intval = bcdev->num_thermal_levels;
+@@ -1162,9 +1378,7 @@
+ 	struct battery_chg_dev *bcdev = NULL;
+ 	struct psy_state *pst = NULL;
+ 	int rc = 0, batt_temp;
+-	static int last_temp;
+-	ktime_t time_now;
+-	static ktime_t last_read_time;
++	ktime_t time_now, last_read_time;
+ 	s64 delta;
+ 
+ 	WARN_ON(tzd == NULL);
+@@ -1173,19 +1387,22 @@
+ 	pst = &bcdev->psy_list[PSY_TYPE_XM];
+ 
+ 	time_now = ktime_get();
++	last_read_time = READ_ONCE(bcdev->last_temp_time);
+ 	delta = ktime_ms_delta(time_now, last_read_time);
+-	if(delta < 5000){
+-		batt_temp = last_temp;
++	if (last_read_time && delta >= 0 && delta < 5000) {
++		batt_temp = READ_ONCE(bcdev->last_temp);
+ 	} else {
+ 		rc = read_property_id(bcdev, pst, XM_PROP_THERMAL_TEMP);
++		if (rc < 0)
++			return rc;
+ 		batt_temp = pst->prop[XM_PROP_THERMAL_TEMP];
+-		last_temp = batt_temp;
+-		last_read_time = time_now;
++		WRITE_ONCE(bcdev->last_temp, batt_temp);
++		WRITE_ONCE(bcdev->last_temp_time, time_now);
+ 	}
+ 
+ 	*temp = batt_temp * 1000;
+ 	pr_err("batt_thermal temp:%d ,delta:%ld blank_state=%d chg_type=%s tl:=%d  ffc:=%d, pd_verifed:=%d\n",
+-		batt_temp,delta, bcdev->blank_state, power_supply_usb_type_text[pst->prop[XM_PROP_REAL_TYPE]],
++		batt_temp,delta, bcdev->blank_state, get_usb_type_name(pst->prop[XM_PROP_REAL_TYPE]),
+ 		bcdev->curr_thermal_level, pst->prop[XM_PROP_FASTCHGMODE], pst->prop[XM_PROP_PD_VERIFED]);
+ 	return 0;
+ }
+@@ -1199,7 +1416,10 @@
+ {
+ 	struct power_supply_config psy_cfg = {};
+ 	int rc;
++#ifdef CONFIG_BQ_FUEL_GAUGE
++	struct thermal_zone_device *tzd;
+ 	struct power_supply *psy;
++#endif
+ 
+ 	psy_cfg.drv_data = bcdev;
+ 	psy_cfg.of_node = bcdev->dev->of_node;
+@@ -1211,10 +1431,13 @@
+ 		pr_err("Failed to register battery power supply, rc=%d\n", rc);
+ 		return rc;
+ 	}
++#ifdef CONFIG_BQ_FUEL_GAUGE
+ 	psy = bcdev->psy_list[PSY_TYPE_BATTERY].psy;
+-#if defined(CONFIG_BQ_FUEL_GAUGE)
+-	psy->tzd = thermal_zone_device_register(psy->desc->name,
+-					0, 0, psy, &psy_tzd_ops, NULL, 0, 0);
++	tzd = thermal_zone_device_register(psy->desc->name, 0, 0, psy,
++					   &psy_tzd_ops, NULL, 0, 0);
++	if (IS_ERR(tzd))
++		return PTR_ERR(tzd);
++	psy->tzd = tzd;
+ #endif
+ 
+ 	bcdev->psy_list[PSY_TYPE_USB].psy =
+@@ -2055,13 +2278,39 @@
+ 		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
+ 				XM_PROP_FB_BLANK_STATE, bcdev->blank_state);
+ 		if (rc < 0)
+-			return rc;
++			pr_err_ratelimited("Display state notification failed: %d\n", rc);
+ 	}
+ 	return NOTIFY_OK;
+ }
+ 
+ extern void generate_xm_charge_uvent(struct work_struct *work);
+ extern void xm_charger_debug_info_print_work(struct work_struct *work);
++
++static void battery_chg_quiesce(struct battery_chg_dev *bcdev)
++{
++	WRITE_ONCE(bcdev->published, false);
++	WRITE_ONCE(bcdev->initialized, false);
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	k8_abort(bcdev, -ESHUTDOWN);
++#endif
++	complete_all(&bcdev->ack);
++}
++
++static int battery_chg_disconnect(struct battery_chg_dev *bcdev)
++{
++	int rc;
++
++	/* Drain senders before unregister. RX drains without rw_lock held. */
++	mutex_lock(&bcdev->rw_lock);
++	mutex_unlock(&bcdev->rw_lock);
++	rc = pmic_glink_unregister_client(bcdev->client);
++	cancel_work_sync(&bcdev->subsys_up_work);
++	cancel_work_sync(&bcdev->usb_type_work);
++	cancel_work_sync(&bcdev->fb_notifier_work);
++	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
++	cancel_delayed_work_sync(&bcdev->charger_debug_info_print_work);
++	return rc;
++}
+ 
+ static int battery_chg_probe(struct platform_device *pdev)
+ {
+@@ -2120,11 +2369,21 @@
+ 
+ 	mutex_init(&bcdev->rw_lock);
+ 	init_completion(&bcdev->ack);
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	BUILD_BUG_ON(XM_PROP_FASTCHGMODE != 62);
++	BUILD_BUG_ON(XM_PROP_FG1_TFULLQ != 90);
++	BUILD_BUG_ON(XM_PROP_MAX != 100);
++	spin_lock_init(&bcdev->k8.lock);
++	init_completion(&bcdev->k8.done);
++#endif
+ 	init_completion(&bcdev->fw_buf_ack);
+ 	init_completion(&bcdev->fw_update_ack);
+ 	INIT_WORK(&bcdev->subsys_up_work, battery_chg_subsys_up_work);
+ 	INIT_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
+ 	INIT_WORK(&bcdev->fb_notifier_work, battery_chg_fb_notifier_work);
++	INIT_DELAYED_WORK(&bcdev->xm_prop_change_work, generate_xm_charge_uvent);
++	INIT_DELAYED_WORK(&bcdev->charger_debug_info_print_work,
++			  xm_charger_debug_info_print_work);
+ 
+ 	atomic_set(&bcdev->state, PMIC_GLINK_STATE_UP);
+ 	bcdev->dev = dev;
+@@ -2144,15 +2403,19 @@
+ 		return rc;
+ 	}
+ 
+-	bcdev->initialized = true;
++	WRITE_ONCE(bcdev->initialized, true);
+ 	bcdev->reboot_notifier.notifier_call = battery_chg_ship_mode;
+ 	bcdev->reboot_notifier.priority = 255;
+-	register_reboot_notifier(&bcdev->reboot_notifier);
++	rc = register_reboot_notifier(&bcdev->reboot_notifier);
++	if (rc)
++		goto unregister_client;
+ 
+ 	/* register shutdown notifier to do something before shutdown */
+ 	bcdev->shutdown_notifier.notifier_call = battery_chg_shutdown;
+ 	bcdev->shutdown_notifier.priority = 255;
+-	register_reboot_notifier(&bcdev->shutdown_notifier);
++	rc = register_reboot_notifier(&bcdev->shutdown_notifier);
++	if (rc)
++		goto unregister_reboot;
+ 
+ 	bcdev->fb_notifier.notifier_call = fb_notifier_callback;
+ #if !defined(CONFIG_RENOIR_FOR_BUILD)
+@@ -2162,7 +2425,7 @@
+ #endif
+ 	if (rc < 0) {
+ 		dev_err(dev, "Failed to register disp notifier rc=%d\n", rc);
+-		goto error;
++		goto unregister_shutdown;
+ 	}
+ 
+ 	rc = battery_chg_parse_dt(bcdev);
+@@ -2187,12 +2450,11 @@
+ 	}
+ 
+ 	battery_chg_add_debugfs(bcdev);
++	WRITE_ONCE(bcdev->published, true);
+ 	battery_chg_notify_enable(bcdev);
+ 	device_init_wakeup(bcdev->dev, true);
+ 	schedule_work(&bcdev->usb_type_work);
+ 
+-	INIT_DELAYED_WORK( &bcdev->xm_prop_change_work, generate_xm_charge_uvent);
+-	INIT_DELAYED_WORK( &bcdev->charger_debug_info_print_work, xm_charger_debug_info_print_work);
+ 	schedule_delayed_work(&bcdev->charger_debug_info_print_work, 5 * HZ);
+ 
+ 	bcdev->slave_fg_verify_flag = false;
+@@ -2207,13 +2469,16 @@
+ 	dev_err(dev, "battery_chg_probe done\n");
+ 	return 0;
+ error:
+-	bcdev->initialized = false;
+-	complete(&bcdev->ack);
+-	pmic_glink_unregister_client(bcdev->client);
+ #if !defined(CONFIG_RENOIR_FOR_BUILD)
+ 	mi_disp_unregister_client(&bcdev->fb_notifier);
+ #endif
++unregister_shutdown:
++	unregister_reboot_notifier(&bcdev->shutdown_notifier);
++unregister_reboot:
+ 	unregister_reboot_notifier(&bcdev->reboot_notifier);
++unregister_client:
++	battery_chg_quiesce(bcdev);
++	battery_chg_disconnect(bcdev);
+ 	return rc;
+ }
+ 
+@@ -2222,14 +2487,16 @@
+ 	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
+ 	int rc;
+ 
++	battery_chg_quiesce(bcdev);
+ 	device_init_wakeup(bcdev->dev, false);
+ 	debugfs_remove_recursive(bcdev->debugfs_dir);
+-	class_unregister(&bcdev->battery_class);
+ #if !defined(CONFIG_RENOIR_FOR_BUILD)
+ 	mi_disp_unregister_client(&bcdev->fb_notifier);
+ #endif
++	unregister_reboot_notifier(&bcdev->shutdown_notifier);
+ 	unregister_reboot_notifier(&bcdev->reboot_notifier);
+-	rc = pmic_glink_unregister_client(bcdev->client);
++	rc = battery_chg_disconnect(bcdev);
++	class_unregister(&bcdev->battery_class);
+ 	if (rc < 0) {
+ 		pr_err("Error unregistering from pmic_glink, rc=%d\n", rc);
+ 		return rc;
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -427,6 +427,10 @@
+ 	idr_remove(&client->pgdev->client_idr, client->id);
+ 	mutex_unlock(&client->pgdev->client_lock);
+ 
++	/* The RX worker dereferences the client after dropping client_lock. */
++	if (current_work() != &client->pgdev->rx_work)
++		flush_work(&client->pgdev->rx_work);
++
+ 	kfree(client->name);
+ 	kfree(client);
+ 	return 0;
+@@ -604,6 +608,8 @@
+ 	if (atomic_read(&pgdev->pdr_state) ==
+ 	    SERVREG_NOTIF_SERVICE_STATE_DOWN_V01 ||
+ 	    atomic_read(&pgdev->prev_state) == SUBSYS_BEFORE_SHUTDOWN) {
++		/* Drain replies queued before reusing a previous request ID. */
++		flush_work(&pgdev->rx_work);
+ 		pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_UP);
+ 		atomic_set(&pgdev->pdr_state,
+ 				SERVREG_NOTIF_SERVICE_STATE_UP_V01);

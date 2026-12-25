@@ -1,0 +1,792 @@
+--- a/drivers/leds/leds-qti-flash.c
++++ b/drivers/leds/leds-qti-flash.c
+@@ -12,12 +12,14 @@
+ #include <linux/led-class-flash.h>
+ #include <linux/leds-qti-flash.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of_device.h>
+ #include <linux/of_gpio.h>
+ #include <linux/of_irq.h>
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
++#include <linux/srcu.h>
+ #include <linux/soc/qcom/battery_charger.h>
+ 
+ #include "leds.h"
+@@ -138,6 +140,7 @@
+ struct flash_switch_data {
+ 	struct qti_flash_led		*led;
+ 	struct led_classdev		cdev;
++	enum led_brightness		applied;
+ 	struct hrtimer			on_timer;
+ 	struct hrtimer			off_timer;
+ 	u64				on_time_ms;
+@@ -155,6 +158,13 @@
+  * @snode:			Pointer for array of child switch devices
+  * @batt_psy:			Pointer for battery power supply
+  * @lock:			Spinlock to be used for critical section
++ * @users:			Physical operations in flight, -1 for the flashlight
++ * @torch_lock:		Serializes blocking virtual flashlight requests
++ * @flashlight:		Virtual torch endpoint, never a physical channel
++ * @torch:			Physical torch selected by the dedicated switch
++ * @torch_switch:		One-channel switch for the virtual flashlight
++ * @torch_ma:			Applied virtual torch current
++ * @torch_owned:		Keep the reservation until shutdown succeeds
+  * @num_fnodes:			Number of flash/torch nodes defined in device
+  *				tree
+  * @num_snodes:			Number of switch nodes defined in device tree
+@@ -181,6 +191,13 @@
+ 	struct flash_switch_data	*snode;
+ 	struct power_supply		*batt_psy;
+ 	spinlock_t			lock;
++	atomic_t			users;
++	struct mutex			torch_lock;
++	struct led_classdev		flashlight;
++	struct flash_node_data		*torch;
++	struct flash_switch_data	*torch_switch;
++	u32				torch_ma;
++	bool				torch_owned;
+ 	u32				num_fnodes;
+ 	u32				num_snodes;
+ 	int				*hw_strobe_gpio;
+@@ -406,7 +423,7 @@
+ 	return rc;
+ }
+ 
+-static int qti_flash_led_enable(struct flash_node_data *fnode)
++static int qti_flash_led_enable(struct flash_node_data *fnode, u32 target_ma)
+ {
+ 	struct qti_flash_led *led = fnode->led;
+ 	int rc;
+@@ -423,7 +440,7 @@
+ 
+ 	rc = qti_flash_led_masked_write(led,
+ 		FLASH_LED_ITARGET(addr_offset), FLASH_LED_ITARGET_MASK,
+-		current_to_code(fnode->current_ma, fnode->ires_ua));
++		current_to_code(target_ma, fnode->ires_ua));
+ 	if (rc < 0)
+ 		goto out;
+ 
+@@ -431,10 +448,8 @@
+ 	 * For dynamic brightness control of Torch LEDs,
+ 	 * just configure the target current.
+ 	 */
+-	if (fnode->type == FLASH_LED_TYPE_TORCH && fnode->enabled) {
+-		spin_unlock(&led->lock);
+-		return 0;
+-	}
++	if (fnode->type == FLASH_LED_TYPE_TORCH && fnode->enabled)
++		goto out;
+ 
+ 	if (fnode->type == FLASH_LED_TYPE_FLASH) {
+ 		val = fnode->duration | FLASH_LED_SAFETY_TIMER_EN;
+@@ -451,6 +466,8 @@
+ 		gpio_set_value(led->hw_strobe_gpio[fnode->id], 1);
+ 
+ out:
++	if (!rc)
++		WRITE_ONCE(fnode->current_ma, target_ma);
+ 	spin_unlock(&led->lock);
+ 	return rc;
+ }
+@@ -482,7 +499,7 @@
+ 		goto out;
+ 
+ 	fnode->configured = false;
+-	fnode->current_ma = 0;
++	WRITE_ONCE(fnode->current_ma, 0);
+ 	fnode->user_current_ma = 0;
+ 
+ out:
+@@ -493,7 +510,20 @@
+ static enum led_brightness qti_flash_led_brightness_get(
+ 						struct led_classdev *led_cdev)
+ {
+-	return led_cdev->brightness;
++	struct flash_node_data *node = container_of(led_cdev,
++						struct flash_node_data, fdev.led_cdev);
++
++	/* LED core caches requested values before the driver can reject them. */
++	return READ_ONCE(node->current_ma);
++}
++
++static enum led_brightness qti_flash_switch_brightness_get(
++						struct led_classdev *led_cdev)
++{
++	struct flash_switch_data *sw = container_of(led_cdev,
++						struct flash_switch_data, cdev);
++
++	return READ_ONCE(sw->enabled) ? READ_ONCE(sw->applied) : LED_OFF;
+ }
+ 
+ static int __qti_flash_led_brightness_set(struct led_classdev *led_cdev,
+@@ -541,10 +571,9 @@
+ 		fnode->ires_idx = get_ires_idx(fnode->ires_ua);
+ 	}
+ 
+-	fnode->current_ma = current_ma;
+-	led_cdev->brightness = current_ma;
+-
+-	rc = qti_flash_led_enable(fnode);
++	rc = qti_flash_led_enable(fnode, current_ma);
++	if (!rc)
++		led_cdev->brightness = current_ma;
+ 	if (rc < 0)
+ 		pr_err("Failed to set brightness %d to LED\n", brightness);
+ 
+@@ -628,7 +657,7 @@
+ 	return rc;
+ }
+ 
+-static void qti_flash_led_brightness_set(struct led_classdev *led_cdev,
++static int qti_set_physical_brightness(struct led_classdev *led_cdev,
+ 					enum led_brightness brightness)
+ {
+ 	struct led_classdev_flash *fdev;
+@@ -640,21 +669,35 @@
+ 	fnode = container_of(fdev, struct flash_node_data, fdev);
+ 	led = fnode->led;
+ 
++	if (!atomic_inc_unless_negative(&led->users))
++		return -EBUSY;
+ 	rc = __qti_flash_led_brightness_set(led_cdev, brightness);
+ 	if (!rc)
+ 		fnode->user_current_ma = brightness;
+ 	else
+-		return;
++		goto out;
+ 
+ 	for (i = 0; i < led->num_snodes; i++) {
+ 		pr_debug("snode[%d] symm %d, enabled %d\n", i,
+ 				led->snode[i].symmetry_en,
+ 				led->snode[i].enabled);
+ 		if (led->snode[i].symmetry_en && led->snode[i].enabled) {
+-			qti_flash_led_symmetry_config(&led->snode[i]);
++			rc = qti_flash_led_symmetry_config(&led->snode[i]);
+ 			break;
+ 		}
+ 	}
++out:
++	atomic_dec_return(&led->users);
++	return rc;
++}
++
++static void qti_flash_led_brightness_set(struct led_classdev *cdev,
++					 enum led_brightness value)
++{
++	int rc = qti_set_physical_brightness(cdev, value);
++
++	if (rc)
++		pr_err_ratelimited("Cannot set %s, rc=%d\n", cdev->name, rc);
+ }
+ 
+ static int qti_flash_switch_enable(struct flash_switch_data *snode)
+@@ -743,10 +786,13 @@
+ 
+ 	snode = container_of(led_cdev, struct flash_switch_data, cdev);
+ 
++	if (!atomic_inc_unless_negative(&snode->led->users))
++		return;
++
+ 	if (snode->enabled == state) {
+ 		pr_debug("Switch  is already %s!\n",
+ 			state ? "enabled" : "disabled");
+-		return;
++		goto out;
+ 	}
+ 
+ 	if (state) {
+@@ -756,8 +802,8 @@
+ 			hrtimer_start(&snode->on_timer,
+ 					ms_to_ktime(snode->on_time_ms),
+ 					HRTIMER_MODE_REL);
+-			snode->enabled = state;
+-			return;
++			WRITE_ONCE(snode->enabled, state);
++			goto out;
+ 		}
+ 
+ 		rc = qti_flash_switch_enable(snode);
+@@ -769,8 +815,15 @@
+ 		pr_err("Failed to %s switch, rc=%d\n",
+ 			state ? "enable" : "disable", rc);
+ 	else
+-		snode->enabled = state;
+-}
++		WRITE_ONCE(snode->enabled, state);
++out:
++	if (!rc)
++		WRITE_ONCE(snode->applied, value);
++	atomic_dec_return(&snode->led->users);
++}
++
++/* Trigger lookup drops its list lock before potentially sleeping I/O. */
++DEFINE_STATIC_SRCU(qti_flash_srcu);
+ 
+ static struct led_classdev *trigger_to_lcdev(struct led_trigger *trig)
+ {
+@@ -778,7 +831,9 @@
+ 
+ 	read_lock(&trig->leddev_list_lock);
+ 	list_for_each_entry(led_cdev, &trig->led_cdevs, trig_list) {
+-		if (!strcmp(led_cdev->default_trigger, trig->name)) {
++		if (led_cdev->brightness_set == qti_flash_led_switch_brightness_set &&
++		    led_cdev->default_trigger &&
++		    !strcmp(led_cdev->default_trigger, trig->name)) {
+ 			read_unlock(&trig->leddev_list_lock);
+ 			return led_cdev;
+ 		}
+@@ -798,6 +853,8 @@
+ 	if (rc < 0)
+ 		pr_err("Failed to disable flash LED switch %s, rc=%d\n",
+ 			snode->cdev.name, rc);
++	else
++		WRITE_ONCE(snode->enabled, false);
+ 
+ 	return HRTIMER_NORESTART;
+ }
+@@ -810,7 +867,7 @@
+ 
+ 	rc = qti_flash_switch_enable(snode);
+ 	if (rc < 0) {
+-		snode->enabled = false;
++		WRITE_ONCE(snode->enabled, false);
+ 		pr_err("Failed to enable flash LED switch %s, rc=%d\n",
+ 			snode->cdev.name, rc);
+ 	}
+@@ -818,7 +875,7 @@
+ 	return HRTIMER_NORESTART;
+ }
+ 
+-int qti_flash_led_set_param(struct led_trigger *trig,
++static int __qti_flash_led_set_param(struct led_trigger *trig,
+ 					struct flash_led_param param)
+ {
+ 	struct led_classdev *led_cdev = trigger_to_lcdev(trig);
+@@ -835,10 +892,26 @@
+ 	}
+ 
+ 	snode = container_of(led_cdev, struct flash_switch_data, cdev);
++	if (!atomic_inc_unless_negative(&snode->led->users))
++		return -EBUSY;
+ 	snode->on_time_ms = param.on_time_ms;
+ 	snode->off_time_ms = param.off_time_ms;
++	atomic_dec_return(&snode->led->users);
+ 
+ 	return 0;
++}
++
++int qti_flash_led_set_param(struct led_trigger *trig,
++					struct flash_led_param param)
++{
++	int idx, rc;
++
++	if (!trig)
++		return -EINVAL;
++	idx = srcu_read_lock(&qti_flash_srcu);
++	rc = __qti_flash_led_set_param(trig, param);
++	srcu_read_unlock(&qti_flash_srcu, idx);
++	return rc;
+ }
+ EXPORT_SYMBOL(qti_flash_led_set_param);
+ 
+@@ -1018,7 +1091,7 @@
+ 	return 0;
+ }
+ 
+-static int qti_flash_led_get_max_avail_current(
++static int __qti_flash_led_get_max_avail_current(
+ 				struct qti_flash_led *led, int *max_current_ma)
+ {
+ 	int thermal_current_limit = 0, rc;
+@@ -1048,7 +1121,19 @@
+ 	return 0;
+ }
+ 
+-int qti_flash_led_prepare(struct led_trigger *trig, int options,
++static int qti_flash_led_get_max_avail_current(struct qti_flash_led *led,
++					       int *current_ma)
++{
++	int rc;
++
++	if (!atomic_inc_unless_negative(&led->users))
++		return -EBUSY;
++	rc = __qti_flash_led_get_max_avail_current(led, current_ma);
++	atomic_dec_return(&led->users);
++	return rc;
++}
++
++static int __qti_flash_led_prepare(struct led_trigger *trig, int options,
+ 				int *max_current)
+ {
+ 	struct led_classdev *led_cdev;
+@@ -1085,6 +1170,19 @@
+ 
+ 	return 0;
+ }
++
++int qti_flash_led_prepare(struct led_trigger *trig, int options,
++				int *max_current)
++{
++	int idx, rc;
++
++	if (!trig)
++		return -EINVAL;
++	idx = srcu_read_lock(&qti_flash_srcu);
++	rc = __qti_flash_led_prepare(trig, options, max_current);
++	srcu_read_unlock(&qti_flash_srcu, idx);
++	return rc;
++}
+ EXPORT_SYMBOL(qti_flash_led_prepare);
+ 
+ static ssize_t qti_flash_led_max_current_show(struct device *dev,
+@@ -1121,7 +1219,10 @@
+ 		return -EINVAL;
+ 
+ 	snode = container_of(led_cdev, struct flash_switch_data, cdev);
++	if (!atomic_inc_unless_negative(&snode->led->users))
++		return -EBUSY;
+ 	snode->on_time_ms = val;
++	atomic_dec_return(&snode->led->users);
+ 
+ 	return count;
+ }
+@@ -1152,7 +1253,10 @@
+ 	val = min_t(u64, val, SAFETY_TIMER_MAX_TIMEOUT_MS);
+ 
+ 	snode = container_of(led_cdev, struct flash_switch_data, cdev);
++	if (!atomic_inc_unless_negative(&snode->led->users))
++		return -EBUSY;
+ 	snode->off_time_ms = val;
++	atomic_dec_return(&snode->led->users);
+ 
+ 	return count;
+ }
+@@ -1179,17 +1283,13 @@
+ static int qti_flash_brightness_set_blocking(
+ 		struct led_classdev *led_cdev, enum led_brightness value)
+ {
+-	qti_flash_led_brightness_set(led_cdev, value);
+-
+-	return 0;
++	return qti_set_physical_brightness(led_cdev, value);
+ }
+ 
+ static int qti_flash_brightness_set(
+ 		struct led_classdev_flash *fdev, u32 brightness)
+ {
+-	qti_flash_led_brightness_set(&fdev->led_cdev, brightness);
+-
+-	return 0;
++	return qti_set_physical_brightness(&fdev->led_cdev, brightness);
+ }
+ 
+ static int qti_flash_brightness_get(
+@@ -1200,7 +1300,7 @@
+ 	return 0;
+ }
+ 
+-static int qti_flash_strobe_set(struct led_classdev_flash *fdev,
++static int __qti_flash_strobe_set(struct led_classdev_flash *fdev,
+ 				bool state)
+ {
+ 	struct flash_node_data *fnode;
+@@ -1240,6 +1340,19 @@
+ 	return rc;
+ }
+ 
++static int qti_flash_strobe_set(struct led_classdev_flash *fdev, bool state)
++{
++	struct flash_node_data *node = container_of(fdev, struct flash_node_data,
++						    fdev);
++	int rc;
++
++	if (!atomic_inc_unless_negative(&node->led->users))
++		return -EBUSY;
++	rc = __qti_flash_strobe_set(fdev, state);
++	atomic_dec_return(&node->led->users);
++	return rc;
++}
++
+ static int qti_flash_strobe_get(struct led_classdev_flash *fdev,
+ 				bool *state)
+ {
+@@ -1251,7 +1364,7 @@
+ 	return 0;
+ }
+ 
+-static int qti_flash_timeout_set(struct led_classdev_flash *fdev,
++static int __qti_flash_timeout_set(struct led_classdev_flash *fdev,
+ 				u32 timeout)
+ {
+ 	struct qti_flash_led *led;
+@@ -1277,6 +1390,19 @@
+ 	rc = qti_flash_led_write(led,
+ 			FLASH_LED_SAFETY_TIMER(fnode->id), &val, 1);
+ 
++	return rc;
++}
++
++static int qti_flash_timeout_set(struct led_classdev_flash *fdev, u32 timeout)
++{
++	struct flash_node_data *node = container_of(fdev, struct flash_node_data,
++						    fdev);
++	int rc;
++
++	if (!atomic_inc_unless_negative(&node->led->users))
++		return -EBUSY;
++	rc = __qti_flash_timeout_set(fdev, timeout);
++	atomic_dec_return(&node->led->users);
+ 	return rc;
+ }
+ 
+@@ -1451,7 +1577,7 @@
+ 
+ 	snode->led = led;
+ 	snode->cdev.brightness_set = qti_flash_led_switch_brightness_set;
+-	snode->cdev.brightness_get = qti_flash_led_brightness_get;
++	snode->cdev.brightness_get = qti_flash_switch_brightness_get;
+ 
+ 	rc = devm_led_classdev_register(&led->pdev->dev, &snode->cdev);
+ 	if (rc < 0) {
+@@ -1472,9 +1598,12 @@
+ 	return 0;
+ 
+ sysfs_fail:
+-	while (i >= 0)
++	while (i)
+ 		sysfs_remove_file(&snode->cdev.dev->kobj,
+-			&qti_flash_led_attrs[i--].attr);
++				  &qti_flash_led_attrs[--i].attr);
++	devm_led_classdev_unregister(&led->pdev->dev, &snode->cdev);
++	hrtimer_cancel(&snode->on_timer);
++	hrtimer_cancel(&snode->off_timer);
+ 	return rc;
+ }
+ 
+@@ -1513,6 +1642,8 @@
+ 		pr_err("Failed to read flash LED ID\n");
+ 		return rc;
+ 	}
++	if (val >= led->max_channels)
++		return -EINVAL;
+ 	fnode->id = (u8)val;
+ 
+ 	rc = of_property_read_string(node, "qcom,default-led-trigger",
+@@ -1625,6 +1756,189 @@
+ 	return 0;
+ }
+ 
++/*
++ * Xiaomi's zijin DT describes "flashlight" as a fifth LED on a four-
++ * channel PM8350C. The matching Xiaomi source selects switch 2. Resolve
++ * that switch by name and check its physical route, never its array index.
++ */
++static int qti_claim_torch(struct qti_flash_led *led)
++{
++	int i;
++
++	if (atomic_cmpxchg(&led->users, 0, -1))
++		return -EBUSY;
++
++	/* No new switch timer can start. Include running callbacks. */
++	for (i = 0; i < led->num_snodes; i++) {
++		struct flash_switch_data *sw = &led->snode[i];
++
++		if (hrtimer_active(&sw->on_timer) ||
++		    hrtimer_active(&sw->off_timer) || sw->enabled)
++			goto busy;
++	}
++	if (led->chan_en_map || led->module_en ||
++	    led->torch_switch->on_time_ms || led->torch_switch->off_time_ms)
++		goto busy;
++	for (i = 0; i < led->num_fnodes; i++)
++		if (led->fnode[i].configured || led->fnode[i].enabled)
++			goto busy;
++
++	led->torch_owned = true;
++	return 0;
++busy:
++	atomic_xchg(&led->users, 0);
++	return -EBUSY;
++}
++
++static int qti_release_torch(struct qti_flash_led *led)
++{
++	int rc;
++
++	if (!led->torch_owned)
++		return 0;
++	rc = __qti_flash_led_brightness_set(&led->torch->fdev.led_cdev, 0);
++	if (rc < 0)
++		return rc;
++
++	WRITE_ONCE(led->torch_ma, 0);
++	led->torch_owned = false;
++	atomic_xchg(&led->users, 0);
++	return 0;
++}
++
++static int qti_flashlight_set(struct led_classdev *cdev,
++			      enum led_brightness brightness)
++{
++	struct qti_flash_led *led = container_of(cdev, struct qti_flash_led,
++						 flashlight);
++	struct flash_node_data *torch = led->torch;
++	u32 step_ua = torch->default_ires_ua;
++	u32 limit, steps, target;
++	int rc, cleanup_rc, available = 0;
++
++	mutex_lock(&led->torch_lock);
++	rc = qti_release_torch(led);
++	if (rc || !brightness)
++		goto out;
++	rc = qti_claim_torch(led);
++	if (rc)
++		goto out;
++
++	rc = __qti_flash_led_get_max_avail_current(led, &available);
++	if (rc < 0)
++		goto rollback;
++	if (available <= 0) {
++		rc = -ERANGE;
++		goto rollback;
++	}
++	limit = min_t(u32, cdev->max_brightness, available);
++	/* Round the ceiling down to a representable PMIC step. */
++	target = clamp_t(u32, brightness, 1, limit);
++	steps = max_t(u32, target * 1000 / step_ua, 1);
++	if (steps * step_ua > limit * 1000) {
++		rc = -ERANGE;
++		goto rollback;
++	}
++	target = DIV_ROUND_CLOSEST(steps * step_ua, 1000);
++	rc = __qti_flash_led_brightness_set(&torch->fdev.led_cdev, target);
++	if (rc)
++		goto rollback;
++	torch->user_current_ma = target;
++	rc = qti_flash_switch_enable(led->torch_switch);
++	if (rc)
++		goto rollback;
++	WRITE_ONCE(led->torch_ma, target);
++	goto out;
++rollback:
++	cleanup_rc = qti_release_torch(led);
++	if (cleanup_rc)
++		dev_err(&led->pdev->dev, "Flashlight shutdown failed: %d\n",
++			cleanup_rc);
++out:
++	mutex_unlock(&led->torch_lock);
++	return rc;
++}
++
++static enum led_brightness qti_flashlight_get(struct led_classdev *cdev)
++{
++	struct qti_flash_led *led = container_of(cdev, struct qti_flash_led,
++						 flashlight);
++
++	return READ_ONCE(led->torch_ma);
++}
++
++static int register_flashlight(struct qti_flash_led *led,
++			       struct device_node *node)
++{
++	struct led_classdev *cdev = &led->flashlight;
++	u32 id, limit, max_ma;
++	int i;
++
++	if (led->max_channels != 4 || led->subtype != FLASH_LED_4_CHAN ||
++	    of_property_read_u32(node, "qcom,id", &id) || id != 4 ||
++	    of_property_read_string(node, "qcom,led-name", &cdev->name) ||
++	    strcmp(cdev->name, "flashlight") ||
++	    of_property_read_string(node, "qcom,default-led-trigger",
++				    &cdev->default_trigger) ||
++	    strcmp(cdev->default_trigger, "flashlight_trigger") ||
++	    of_property_read_u32(node, "qcom,flashlight-current-ma", &limit) ||
++	    of_property_read_u32(node, "qcom,max-current-ma", &max_ma) ||
++	    !max_ma || !limit)
++		return -EINVAL;
++
++	for (i = 0; i < led->num_snodes; i++)
++		if (!strcmp(led->snode[i].cdev.name, "led:switch_2"))
++			led->torch_switch = &led->snode[i];
++	if (!led->torch_switch || led->torch_switch->led_mask != BIT(1))
++		return -EINVAL;
++	for (i = 0; i < led->num_fnodes; i++) {
++		struct flash_node_data *f = &led->fnode[i];
++
++		if (f->type == FLASH_LED_TYPE_TORCH && f->id == 1 &&
++		    !strcmp(f->fdev.led_cdev.name, "led:torch_1"))
++			led->torch = f;
++	}
++	if (!led->torch || led->torch->strobe_sel != SW_STROBE ||
++	    !led->torch->max_current || !led->torch->default_ires_ua)
++		return -EINVAL;
++
++	cdev->max_brightness = min(limit, min(max_ma, led->torch->max_current));
++	cdev->brightness_get = qti_flashlight_get;
++	cdev->brightness_set_blocking = qti_flashlight_set;
++	return devm_led_classdev_register(&led->pdev->dev, cdev);
++}
++
++static void qti_unregister_channels(struct qti_flash_led *led, int ns, int nf)
++{
++	int i;
++
++	while (ns) {
++		struct flash_switch_data *sw = &led->snode[--ns];
++
++		for (i = 0; i < ARRAY_SIZE(qti_flash_led_attrs); i++)
++			sysfs_remove_file(&sw->cdev.dev->kobj,
++					  &qti_flash_led_attrs[i].attr);
++		devm_led_classdev_unregister(&led->pdev->dev, &sw->cdev);
++		hrtimer_cancel(&sw->on_timer);
++		hrtimer_cancel(&sw->off_timer);
++	}
++	/* All switch triggers are detached. Drain old lookups before release. */
++	synchronize_srcu(&qti_flash_srcu);
++	while (nf)
++		led_classdev_flash_unregister(&led->fnode[--nf].fdev);
++	if (led->batt_psy)
++		power_supply_put(led->batt_psy);
++}
++
++static bool qti_virtual_flashlight(struct device_node *node)
++{
++	const char *name;
++
++	return of_find_property(node, "qcom,flashlight-current-ma", NULL) &&
++		!of_property_read_string(node, "qcom,led-name", &name) &&
++		!strcmp(name, "flashlight");
++}
++
+ static int qti_flash_led_register_device(struct qti_flash_led *led,
+ 				struct device_node *node)
+ {
+@@ -1699,6 +2013,8 @@
+ 			return rc;
+ 		}
+ 
++		if (qti_virtual_flashlight(temp))
++			continue;
+ 		if (!strcmp("flash", label) || !strcmp("torch", label)) {
+ 			led->num_fnodes++;
+ 		} else if (!strcmp("switch", label)) {
+@@ -1734,9 +2050,11 @@
+ 		if (rc < 0) {
+ 			pr_err("Failed to parse label, rc=%d\n", rc);
+ 			of_node_put(temp);
+-			return rc;
+-		}
+-
++			goto unreg_led;
++		}
++
++		if (qti_virtual_flashlight(temp))
++			continue;
+ 		if (!strcmp("flash", label) || !strcmp("torch", label)) {
+ 			rc = register_flash_device(led, &led->fnode[i], temp);
+ 			if (rc < 0) {
+@@ -1751,7 +2069,6 @@
+ 			if (rc < 0) {
+ 				pr_err("Failed to register switch device %s rc=%d\n",
+ 					led->snode[j].cdev.name, rc);
+-				i--;
+ 				of_node_put(temp);
+ 				goto unreg_led;
+ 			}
+@@ -1762,15 +2079,14 @@
+ 	return 0;
+ 
+ unreg_led:
+-	while (i >= 0)
+-		led_classdev_flash_unregister(&led->fnode[i--].fdev);
++	qti_unregister_channels(led, j, i);
+ 
+ 	return rc;
+ }
+ 
+ static int qti_flash_led_probe(struct platform_device *pdev)
+ {
+-	struct device_node *node = pdev->dev.of_node;
++	struct device_node *node = pdev->dev.of_node, *child;
+ 	struct qti_flash_led *led;
+ 	int rc;
+ 
+@@ -1792,6 +2108,8 @@
+ 
+ 	led->pdev = pdev;
+ 	spin_lock_init(&led->lock);
++	atomic_set(&led->users, 0);
++	mutex_init(&led->torch_lock);
+ 
+ 	rc = qti_flash_led_register_device(led, node);
+ 	if (rc < 0) {
+@@ -1802,39 +2120,45 @@
+ 	rc = qti_flash_led_setup(led);
+ 	if (rc < 0) {
+ 		pr_err("Failed to initialize flash LED, rc=%d\n", rc);
+-		return rc;
++		goto unregister;
+ 	}
+ 
+ 	rc = qti_flash_led_register_interrupts(led);
+ 	if (rc < 0) {
+ 		pr_err("Failed to register LED interrupts rc=%d\n", rc);
+-		return rc;
+-	}
+-
++		goto unregister;
++	}
++
++	for_each_available_child_of_node(node, child) {
++		if (!qti_virtual_flashlight(child))
++			continue;
++		rc = register_flashlight(led, child);
++		of_node_put(child);
++		if (rc) {
++			led->flashlight.dev = NULL;
++			dev_warn(&pdev->dev, "Virtual flashlight unavailable: %d\n",
++				 rc);
++		}
++		break;
++	}
+ 	dev_set_drvdata(&pdev->dev, led);
+ 
+ 	return 0;
++unregister:
++	qti_unregister_channels(led, led->num_snodes, led->num_fnodes);
++	return rc;
+ }
+ 
+ static int qti_flash_led_remove(struct platform_device *pdev)
+ {
+ 	struct qti_flash_led *led = dev_get_drvdata(&pdev->dev);
+-	int i, j;
+-
+-	if (led->batt_psy)
+-		power_supply_put(led->batt_psy);
+-
+-	for (i = 0; (i < led->num_snodes); i++) {
+-		for (j = 0; j < ARRAY_SIZE(qti_flash_led_attrs); j++)
+-			sysfs_remove_file(&led->snode[i].cdev.dev->kobj,
+-				&qti_flash_led_attrs[j].attr);
+-
+-		led_classdev_unregister(&led->snode[i].cdev);
+-	}
+-
+-	for (i = 0; (i < led->num_fnodes); i++)
+-		led_classdev_flash_unregister(&led->fnode[i].fdev);
+-
++
++	if (!IS_ERR_OR_NULL(led->flashlight.dev)) {
++		devm_led_classdev_unregister(&pdev->dev, &led->flashlight);
++		if (qti_release_torch(led))
++			dev_err(&pdev->dev, "Flashlight shutdown failed on remove\n");
++	}
++	qti_unregister_channels(led, led->num_snodes, led->num_fnodes);
+ 	return 0;
+ }
+ 

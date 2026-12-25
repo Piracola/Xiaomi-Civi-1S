@@ -1,0 +1,2839 @@
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
+@@ -39,6 +39,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/power_supply.h>
++#include <linux/seq_file.h>
++#include <linux/vmalloc.h>
+ #include "synaptics_tcm_core.h"
+ 
+ /* #define RESET_ON_RESUME */
+@@ -113,7 +115,6 @@
+ };
+ 
+ static struct syna_tcm_hcd *gloab_tcm_hcd;
+-static bool tp_probe_success;
+ static void syna_tcm_reinit_mode(void);
+ static int syna_tcm_palm_area_change_setting(int value);
+ 
+@@ -278,7 +279,14 @@
+ 
+ static struct kobject *sysfs_dir;
+ 
+-static struct syna_tcm_module_pool mod_pool;
++/* Registration, device lifetime and panel reads share this outer lock.
++ * Report dispatch takes only mod_pool.mutex so IRQ replies can still arrive.
++ */
++static DEFINE_MUTEX(module_lifecycle_lock);
++static struct syna_tcm_module_pool mod_pool = {
++	.mutex = __MUTEX_INITIALIZER(mod_pool.mutex),
++	.list = LIST_HEAD_INIT(mod_pool.list),
++};
+ 
+ #if (USE_KOBJ_SYSFS)
+ KOBJ_SHOW_PROTOTYPE(syna_tcm, info)
+@@ -1019,78 +1027,91 @@
+ 
+ int syna_tcm_add_module(struct syna_tcm_module_cb *mod_cb, bool insert)
+ {
+-	struct syna_tcm_module_handler *mod_handler;
+-
+-	if (!mod_pool.initialized) {
+-		mutex_init(&mod_pool.mutex);
+-		INIT_LIST_HEAD(&mod_pool.list);
+-		mod_pool.initialized = true;
+-	}
+-
+-	mutex_lock(&mod_pool.mutex);
+-
+-	if (insert) {
+-		mod_handler = kzalloc(sizeof(*mod_handler), GFP_KERNEL);
+-		if (!mod_handler) {
+-			pr_err("%s: Failed to allocate memory for mod_handler\n",
+-					__func__);
+-			mutex_unlock(&mod_pool.mutex);
+-			return -ENOMEM;
+-		}
+-		mod_handler->mod_cb = mod_cb;
+-		mod_handler->insert = true;
+-		mod_handler->detach = false;
+-		list_add_tail(&mod_handler->link, &mod_pool.list);
+-	} else if (!list_empty(&mod_pool.list)) {
+-		list_for_each_entry(mod_handler, &mod_pool.list, link) {
+-			if (mod_handler->mod_cb->type == mod_cb->type) {
+-				mod_handler->insert = false;
+-				mod_handler->detach = true;
+-				goto exit;
+-			}
+-		}
+-	}
+-
+-exit:
+-	if (mod_pool.queue_work)
+-		queue_work(mod_pool.workqueue, &mod_pool.work);
+-	mutex_unlock(&mod_pool.mutex);
+-
+-	return 0;
+-}
+-EXPORT_SYMBOL(syna_tcm_add_module);
+-
+-static void syna_tcm_module_work(struct work_struct *work)
+-{
+-	struct syna_tcm_module_handler *mod_handler;
+-	struct syna_tcm_module_handler *tmp_handler;
+-	struct syna_tcm_hcd *tcm_hcd = mod_pool.tcm_hcd;
+-
+-	mutex_lock(&mod_pool.mutex);
+-
+-	if (!list_empty(&mod_pool.list)) {
+-		list_for_each_entry_safe(mod_handler,
+-				tmp_handler,
+-				&mod_pool.list,
+-				link) {
+-			if (mod_handler->insert) {
+-				if (mod_handler->mod_cb->init)
+-					mod_handler->mod_cb->init(tcm_hcd);
+-				mod_handler->insert = false;
+-			}
+-			if (mod_handler->detach) {
+-				if (mod_handler->mod_cb->remove)
+-					mod_handler->mod_cb->remove(tcm_hcd);
+-				list_del(&mod_handler->link);
+-				kfree(mod_handler);
+-			}
+-		}
+-	}
+-
+-	mutex_unlock(&mod_pool.mutex);
+-
+-	return;
+-}
++	struct syna_tcm_module_handler *handler, *removed = NULL;
++	int ret = 0;
++
++	mutex_lock(&module_lifecycle_lock);
++	mutex_lock(&mod_pool.mutex);
++	if (insert) {
++		handler = kzalloc(sizeof(*handler), GFP_KERNEL);
++		if (!handler) {
++			ret = -ENOMEM;
++			goto out;
++		}
++		handler->mod_cb = mod_cb;
++		handler->insert = true;
++		list_add_tail(&handler->link, &mod_pool.list);
++		if (mod_pool.queue_work)
++			queue_work(mod_pool.workqueue, &mod_pool.work);
++	} else {
++		list_for_each_entry(handler, &mod_pool.list, link) {
++			if (handler->mod_cb == mod_cb) {
++				list_del(&handler->link);
++				removed = handler;
++				break;
++			}
++		}
++	}
++out:
++	mutex_unlock(&mod_pool.mutex);
++	/* Finish detach before the client module can leave its exit routine.
++	 * A client registered before probe has nothing to tear down.
++	 */
++	if (removed) {
++		if (!removed->insert && mod_cb->remove)
++			mod_cb->remove(mod_pool.tcm_hcd);
++		kfree(removed);
++	}
++	mutex_unlock(&module_lifecycle_lock);
++	return ret;
++}
++EXPORT_SYMBOL(syna_tcm_add_module);
++
++static void syna_tcm_module_work(struct work_struct *work)
++{
++	struct syna_tcm_module_handler *handler;
++
++	mutex_lock(&mod_pool.mutex);
++	if (mod_pool.queue_work) {
++		list_for_each_entry(handler, &mod_pool.list, link) {
++			if (!handler->insert)
++				continue;
++			if (handler->mod_cb->init &&
++			    handler->mod_cb->init(mod_pool.tcm_hcd) < 0)
++				continue;
++			handler->insert = false;
++		}
++	}
++	mutex_unlock(&mod_pool.mutex);
++}
++
++/* Keep loaded drivers registered for the next successful device probe. */
++static void syna_tcm_disconnect_modules(struct syna_tcm_hcd *tcm_hcd)
++{
++	struct syna_tcm_module_handler *handler;
++
++	mutex_lock(&module_lifecycle_lock);
++	mutex_lock(&mod_pool.mutex);
++	mod_pool.queue_work = false;
++	mod_pool.tcm_hcd = NULL;
++	mutex_unlock(&mod_pool.mutex);
++	cancel_work_sync(&mod_pool.work);
++	destroy_workqueue(mod_pool.workqueue);
++	mod_pool.workqueue = NULL;
++
++	mutex_lock(&mod_pool.mutex);
++	list_for_each_entry(handler, &mod_pool.list, link) {
++		if (handler->insert)
++			continue;
++		handler->insert = true;
++		mutex_unlock(&mod_pool.mutex);
++		if (handler->mod_cb->remove)
++			handler->mod_cb->remove(tcm_hcd);
++		mutex_lock(&mod_pool.mutex);
++	}
++	mutex_unlock(&mod_pool.mutex);
++	mutex_unlock(&module_lifecycle_lock);
++}
+ 
+ 
+ #ifdef REPORT_NOTIFIER
+@@ -1125,7 +1146,6 @@
+ 		if (!list_empty(&mod_pool.list)) {
+ 			list_for_each_entry(mod_handler, &mod_pool.list, link) {
+ 				if (!mod_handler->insert &&
+-						!mod_handler->detach &&
+ 						(mod_handler->mod_cb->asyncbox))
+ 					mod_handler->mod_cb->asyncbox(tcm_hcd);
+ 			}
+@@ -1192,7 +1212,6 @@
+ 		if (!list_empty(&mod_pool.list)) {
+ 			list_for_each_entry(mod_handler, &mod_pool.list, link) {
+ 				if (!mod_handler->insert &&
+-						!mod_handler->detach &&
+ 						(mod_handler->mod_cb->syncbox))
+ 					mod_handler->mod_cb->syncbox(tcm_hcd);
+ 			}
+@@ -2204,7 +2223,6 @@
+ 	if (!list_empty(&mod_pool.list)) {
+ 		list_for_each_entry(mod_handler, &mod_pool.list, link) {
+ 			if (!mod_handler->insert &&
+-					!mod_handler->detach &&
+ 					(mod_handler->mod_cb->syncbox))
+ 				mod_handler->mod_cb->syncbox(tcm_hcd);
+ 		}
+@@ -2413,6 +2431,10 @@
+ 			if (ns) {
+ 				disable_irq_nosync(tcm_hcd->irq);
+ 			} else {
++				if (tcm_hcd->irq_wake) {
++					disable_irq_wake(tcm_hcd->irq);
++					tcm_hcd->irq_wake = false;
++				}
+ 				disable_irq(tcm_hcd->irq);
+ 				free_irq(tcm_hcd->irq, tcm_hcd);
+ 				tcm_hcd->irq_requested = false;
+@@ -2448,6 +2470,10 @@
+ 	mutex_lock(&tcm_hcd->irq_en_mutex);
+ 	tcm_hcd->irq_stopping = true;
+ 	requested = tcm_hcd->irq_requested;
++	if (tcm_hcd->irq_wake) {
++		disable_irq_wake(tcm_hcd->irq);
++		tcm_hcd->irq_wake = false;
++	}
+ 	tcm_hcd->irq_requested = false;
+ 	tcm_hcd->irq_enabled = false;
+ 	tcm_hcd->do_polling = false;
+@@ -2490,7 +2516,8 @@
+ 			LOGE(tcm_hcd->pdev->dev.parent,
+ 					"Failed to set GPIO %d direction\n",
+ 					gpio);
+-			return retval;
++			gpio_free(gpio);
++			return retval;
+ 		}
+ 	} else {
+ 		gpio_free(gpio);
+@@ -2605,7 +2632,7 @@
+ 
+ 
+ 	LOGN(tcm_hcd->pdev->dev.parent, "Power init");
+-	if (strlen(bdata->avdd_name)) {
++	if (bdata->avdd_name[0]) {
+ 		tcm_hcd->avdd = devm_regulator_get(dev,
+ 				bdata->avdd_name);
+ 		if (IS_ERR_OR_NULL(tcm_hcd->avdd)) {
+@@ -2616,6 +2643,7 @@
+ 		}
+ 	} else {
+ 		LOGE(tcm_hcd->pdev->dev.parent, "Avdd name is NULL");
++		return -EINVAL;
+ 	}
+ 	ret = regulator_set_voltage(tcm_hcd->avdd, 3200000, 3200000);
+ 	if (ret) {
+@@ -2623,16 +2651,18 @@
+ 		return ret;
+ 	}
+ 
+-	if (strlen(bdata->iovdd_name)) {
++	if (bdata->iovdd_name[0]) {
+ 		tcm_hcd->iovdd = devm_regulator_get(dev,
+ 				bdata->iovdd_name);
+ 		if (IS_ERR_OR_NULL(tcm_hcd->iovdd)) {
+ 			ret = PTR_ERR(tcm_hcd->iovdd);
+ 			LOGE(tcm_hcd->pdev->dev.parent, "Failed to get regulator iovdd:%d", ret);
+ 			tcm_hcd->iovdd = NULL;
++			return ret;
+ 		}
+ 	} else {
+ 		LOGE(tcm_hcd->pdev->dev.parent, "iovdd name is NULL");
++		return -EINVAL;
+ 	}
+ 	ret = regulator_set_voltage(tcm_hcd->iovdd, 1800000, 1800000);
+ 	if (ret) {
+@@ -3558,7 +3588,6 @@
+ 	if (!list_empty(&mod_pool.list)) {
+ 		list_for_each_entry(mod_handler, &mod_pool.list, link) {
+ 			if (!mod_handler->insert &&
+-					!mod_handler->detach &&
+ 					(mod_handler->mod_cb->reinit))
+ 				mod_handler->mod_cb->reinit(tcm_hcd);
+ 		}
+@@ -3667,6 +3696,7 @@
+ 		if (retval < 0) {
+ 			LOGE(tcm_hcd->pdev->dev.parent,
+ 					"Failed to initialze touch reporting\n");
++			mutex_unlock(&tcm_hcd->reset_mutex);
+ 			break;
+ 		}
+ 
+@@ -3674,7 +3704,6 @@
+ 		if (!list_empty(&mod_pool.list)) {
+ 			list_for_each_entry(mod_handler, &mod_pool.list, link) {
+ 				if (!mod_handler->insert &&
+-						!mod_handler->detach &&
+ 						(mod_handler->mod_cb->reinit))
+ 					mod_handler->mod_cb->reinit(tcm_hcd);
+ 			}
+@@ -3808,7 +3837,6 @@
+ 	if (!list_empty(&mod_pool.list)) {
+ 		list_for_each_entry(mod_handler, &mod_pool.list, link) {
+ 			if (!mod_handler->insert &&
+-					!mod_handler->detach &&
+ 					(mod_handler->mod_cb->resume))
+ 				mod_handler->mod_cb->resume(tcm_hcd);
+ 		}
+@@ -3843,7 +3871,6 @@
+ 	if (!list_empty(&mod_pool.list)) {
+ 		list_for_each_entry(mod_handler, &mod_pool.list, link) {
+ 			if (!mod_handler->insert &&
+-					!mod_handler->detach &&
+ 					(mod_handler->mod_cb->suspend))
+ 				mod_handler->mod_cb->suspend(tcm_hcd);
+ 		}
+@@ -3926,7 +3953,6 @@
+ 	if (!list_empty(&mod_pool.list)) {
+ 		list_for_each_entry(mod_handler, &mod_pool.list, link) {
+ 			if (!mod_handler->insert &&
+-					!mod_handler->detach &&
+ 					(mod_handler->mod_cb->early_suspend)) {
+ 				LOGE(tcm_hcd->pdev->dev.parent,"enter:syna_tcm_early_suspend------3\n");
+ 				mod_handler->mod_cb->early_suspend(tcm_hcd);
+@@ -3996,7 +4022,8 @@
+ 	int retval;
+ 	int transition;
+ 	struct mi_disp_notifier *evdata = data;
+-	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
++	struct syna_tcm_hcd *tcm_hcd =
++		container_of(nb, struct syna_tcm_hcd, fb_notifier);
+ 
+ 	LOGD(tcm_hcd->pdev->dev.parent,
+ 			"enter: syna_tcm_fb_notifier_cb, tcm_hcd = %p\n", tcm_hcd);
+@@ -5442,20 +5469,7 @@
+ 	\necho \"tp-suspend-en\" or \"tp-suspend-off\" to ctrl panel in or off suspend status\n \
+ 	\necho \"tp-sd-en\" or \"tp-sd-off\" to ctrl panel in or off sleep status\n";
+ 
+-	loff_t pos = *ppos;
+-	int len = strlen(str);
+-
+-	if (pos < 0)
+-		return -EINVAL;
+-	if (pos >= len)
+-		return 0;
+-
+-	if (copy_to_user(buf, str, len))
+-		return -EFAULT;
+-
+-	*ppos = pos + len;
+-
+-	return len;
++	return simple_read_from_buffer(buf, size, ppos, str, strlen(str));
+ }
+ 
+ static ssize_t syna_tcm_dbg_write(struct file *file, const char __user *buf,
+@@ -5535,35 +5549,31 @@
+ 
+ static void syna_tcm_power_supply_work(struct work_struct *work)
+ {
+-	int charging_status;
+-
+-	LOGI(gloab_tcm_hcd->pdev->dev.parent, "%s enter!\n", __func__);
+-	if (!gloab_tcm_hcd || !tp_probe_success) {
+-		LOGE(gloab_tcm_hcd->pdev->dev.parent,
+-			"%s touch is not inited\n", __func__);
+-		return;
+-	}
+-
++	struct syna_tcm_hcd *tcm_hcd =
++		container_of(to_delayed_work(work), struct syna_tcm_hcd,
++			     power_supply_work);
++	int charging_status;
++
+ 	charging_status = syna_tcm_get_charging_status();
+ 
+-	if (charging_status != gloab_tcm_hcd->charging_status || gloab_tcm_hcd->charging_status < 0) {
+-		gloab_tcm_hcd->charging_status = charging_status;
+-		gloab_tcm_hcd->charger_connected = (charging_status == CHARGING) ? 1 : 0;
+-		if (gloab_tcm_hcd->in_suspend) {
+-			LOGI(gloab_tcm_hcd->pdev->dev.parent,
+-				"%s Can't write charge status\n", __func__);
+-			return;
+-		}
+-		syna_tcm_set_charge_status();
+-	}
++	if (charging_status != tcm_hcd->charging_status || tcm_hcd->charging_status < 0) {
++		tcm_hcd->charging_status = charging_status;
++		tcm_hcd->charger_connected = (charging_status == CHARGING) ? 1 : 0;
++		if (tcm_hcd->in_suspend) {
++			LOGI(tcm_hcd->pdev->dev.parent,
++				"%s Can't write charge status\n", __func__);
++			return;
++		}
++		syna_tcm_set_charge_status();
++	}
+ }
+ 
+ static int syna_tcm_power_supply_event(struct notifier_block *nb, unsigned long event, void *ptr)
+ {
+-	if (!gloab_tcm_hcd)
+-		return 0;
+-
+-	schedule_delayed_work(&gloab_tcm_hcd->power_supply_work, msecs_to_jiffies(500));
++	struct syna_tcm_hcd *tcm_hcd =
++		container_of(nb, struct syna_tcm_hcd, power_supply_notifier);
++
++	schedule_delayed_work(&tcm_hcd->power_supply_work, msecs_to_jiffies(500));
+ 	return 0;
+ }
+ #endif
+@@ -5604,53 +5614,56 @@
+ 	.read = syna_tcm_fw_version_read,
+ };
+ 
+-/* Module callbacks are published under mod_pool.mutex. Never hold that
+- * mutex while waiting for a hardware reply from the touch controller.
+- */
+-static int syna_tcm_get_panel_info(struct syna_tcm_hcd *tcm_hcd)
+-{
+-	struct module *owner;
+-	int (*read_info)(void);
+-	int ret;
+-
+-	mutex_lock(&mod_pool.mutex);
+-	owner = tcm_hcd->lockdown_owner;
+-	read_info = tcm_hcd->syna_tcm_lockdown_info;
+-	if (!read_info || !try_module_get(owner)) {
+-		mutex_unlock(&mod_pool.mutex);
+-		return -ENODEV;
+-	}
+-	mutex_unlock(&mod_pool.mutex);
+-
+-	ret = read_info();
+-	module_put(owner);
+-	return ret;
+-}
++/* Copy a complete snapshot while the controller and its reader are live. */
++static int syna_tcm_get_panel_info(u8 info[8])
++{
++	struct syna_tcm_hcd *tcm_hcd;
++	struct module *owner;
++	int (*read_info)(void);
++	int ret = -ENODEV;
++
++	mutex_lock(&module_lifecycle_lock);
++	tcm_hcd = mod_pool.tcm_hcd;
++	if (!tcm_hcd || READ_ONCE(tcm_hcd->in_suspend))
++		goto out;
++
++	mutex_lock(&mod_pool.mutex);
++	owner = tcm_hcd->lockdown_owner;
++	read_info = tcm_hcd->syna_tcm_lockdown_info;
++	if (!read_info || !try_module_get(owner)) {
++		mutex_unlock(&mod_pool.mutex);
++		goto out;
++	}
++	mutex_unlock(&mod_pool.mutex);
++
++	ret = read_info();
++	if (!ret) {
++		BUILD_BUG_ON(sizeof(tcm_hcd->lockdown_info) != 8);
++		memcpy(info, tcm_hcd->lockdown_info, 8);
++	}
++	module_put(owner);
++out:
++	mutex_unlock(&module_lifecycle_lock);
++	return ret;
++}
+ 
+ static ssize_t syna_tcm_lockdown_info_read(struct file *file, char __user *buf,
+ 				      size_t count, loff_t *pos)
+ {
+-	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+-	char tmp[64];
+-	int cnt, ret;
+-
+-	if (!count || !tcm_hcd || tcm_hcd->in_suspend)
+-		return 0;
+-
+-	ret = syna_tcm_get_panel_info(tcm_hcd);
+-	if (ret == -ENODEV)
+-		return 0;
+-	if (ret) {
+-		LOGE(tcm_hcd->pdev->dev.parent, "get lockdown info error\n");
+-		return 0;
+-	}
+-
+-	cnt = scnprintf(tmp, sizeof(tmp),
+-			"OEM_INFO: 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
+-			tcm_hcd->lockdown_info[0], tcm_hcd->lockdown_info[1],
+-			tcm_hcd->lockdown_info[2], tcm_hcd->lockdown_info[3],
+-			tcm_hcd->lockdown_info[4], tcm_hcd->lockdown_info[5],
+-			tcm_hcd->lockdown_info[6], tcm_hcd->lockdown_info[7]);
++	u8 info[8];
++	char tmp[64];
++	int cnt, ret;
++
++	if (!count)
++		return 0;
++	ret = syna_tcm_get_panel_info(info);
++	if (ret)
++		return ret == -ENODEV ? 0 : ret;
++
++	cnt = scnprintf(tmp, sizeof(tmp),
++			"OEM_INFO: 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
++			info[0], info[1], info[2], info[3],
++			info[4], info[5], info[6], info[7]);
+ 
+ 	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
+ }
+@@ -5659,256 +5672,160 @@
+ 	.read = syna_tcm_lockdown_info_read,
+ };
+ 
+-static int sum_size;
+-static int left_size;
+-static int transfer_size;
+-static char *tmp;
+-static ssize_t syna_tcm_datadump_read(struct file *file, char __user *buf,
+-				 size_t count, loff_t *pos)
+-{
+-	int ret = 0, cnt1 = 0, cnt2 = 0;
+-	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+-
+-	if (!tcm_hcd)
+-		return 0;
+-
+-	if (tcm_hcd->in_suspend)
+-		return 0;
+-
+-	LOGD(tcm_hcd->pdev->dev.parent, "Before: transfer_size = %d, left_size = %d, pos = %d\n", transfer_size, left_size, *pos);
+-
+-	if (*pos == 0) {
+-		tmp = vmalloc(PAGE_SIZE * 2);
+-		if (tmp == NULL)
+-			return 0;
+-		else
+-			memset(tmp, 0, PAGE_SIZE * 2);
+-
+-		if (!tcm_hcd->testing_xiaomi_report_data) {
+-			LOGE(tcm_hcd->pdev->dev.parent, "tcm_hcd->testing_xiaomi_report_data = NULL\n");
+-			ret = -EINVAL;
+-			goto err_out;
+-		}
+-
+-		cnt1 = tcm_hcd->testing_xiaomi_report_data(REPORT_DELTA, tmp); /* REPORT_DELTA = 0x12 */
+-		LOGD(tcm_hcd->pdev->dev.parent, "cnt1 = %d\n", cnt1);
+-		if (cnt1 <= 0) {
+-			LOGE(tcm_hcd->pdev->dev.parent, "REPORT_DELTA failed\n");
+-			ret = cnt1;
+-			goto err_out;
+-		}
+-
+-		cnt2 = tcm_hcd->testing_xiaomi_report_data(REPORT_RID161, tmp + cnt1); /* REPORT_RID161 = 0xA1 */
+-		LOGD(tcm_hcd->pdev->dev.parent, "cnt2 = %d\n", cnt2);
+-		if (cnt2 <= 0) {
+-			LOGE(tcm_hcd->pdev->dev.parent, "REPORT_RID161 failed\n");
+-			ret = cnt2;
+-			goto err_out;
+-		}
+-		sum_size = cnt1 + cnt2;
+-		left_size = sum_size;
+-	} else {
+-		if (tmp && (*pos >= sum_size)) {
+-			vfree(tmp);
+-			tmp = NULL;
+-			return 0;
+-		}
+-	}
+-
+-	if (left_size < PAGE_SIZE)
+-		transfer_size = left_size;
+-	else {
+-		transfer_size = PAGE_SIZE;
+-	}
+-	left_size -= transfer_size;
+-
+-	LOGD(tcm_hcd->pdev->dev.parent, "1: sum_size = %d, left_size = %d, transfer_size = %d\n", sum_size, left_size, transfer_size);
+-
+-	if (access_ok(buf, sum_size)) {
+-		ret = copy_to_user(buf, (tmp + *pos), transfer_size);
+-		if (ret != 0) {
+-			LOGE(tcm_hcd->pdev->dev.parent, "copy to user failed, ret = %d\n", ret);
+-			ret = -EFAULT;
+-			goto err_out;
+-		} else {
+-			LOGD(tcm_hcd->pdev->dev.parent, "copy to user success, ret = %d\n", ret);
+-		}
+-	}
+-
+-	*pos += transfer_size;
+-	LOGD(tcm_hcd->pdev->dev.parent, "After: transfer_size = %d, left_size = %d, pos = %d\n", transfer_size, left_size, *pos);
+-	return transfer_size;
+-err_out:
+-	if (tmp) {
+-		vfree(tmp);
+-		tmp = NULL;
+-	}
+-	return ret;
+-}
+-
+-static const struct file_operations syna_tcm_datadump_ops = {
+-	.read = syna_tcm_datadump_read,
+-};
+-
+-static ssize_t syna_tcm_selftest_read(struct file *file, char __user *buf,
+-				 size_t count, loff_t *pos)
+-{
+-	char tmp[5] = { 0 };
+-	int cnt;
+-	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+-
+-	if (!tcm_hcd)
+-		return 0;
+-
+-	if (*pos != 0)
+-		return 0;
+-
+-	cnt =
+-	    snprintf(tmp, sizeof(tcm_hcd->maintenance_result), "%d\n",
+-		     tcm_hcd->maintenance_result);
+-	if (copy_to_user(buf, tmp, strlen(tmp))) {
+-		return -EFAULT;
+-	}
+-	*pos += cnt;
+-	return cnt;
+-}
+-
+-static ssize_t syna_tcm_selftest_write(struct file *file, const char __user *buf,
+-				  size_t count, loff_t *pos)
+-{
+-	int retval = 0;
+-	char *self_test_data = NULL;
+-	char tmp[6];
+-	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+-
+-	if (!tcm_hcd)
+-		return 0;
+-
+-	if (copy_from_user(tmp, buf, count)) {
+-		retval = -EFAULT;
+-		goto out;
+-	}
+-
+-	if (!strncmp("short", tmp, 5) || !strncmp("open", tmp, 4)) {
+-		if (!tcm_hcd && !tcm_hcd->testing_xiaomi_self_test) {
+-			LOGE(tcm_hcd->pdev->dev.parent, "NULL Pointer!\n");
+-			retval = 1;
+-			goto out;
+-		}
+-
+-		self_test_data = vmalloc(PAGE_SIZE * 3);
+-		if (self_test_data == NULL) {
+-			retval = 1;
+-			goto out;
+-		}
+-
+-		retval = tcm_hcd->testing_xiaomi_self_test(self_test_data);
+-		if (!retval) {
+-			LOGE(tcm_hcd->pdev->dev.parent,
+-				"self test failed, retval = %d\n", retval);
+-			retval = 1;
+-			goto out;
+-		}
+-		retval = 2;
+-	} else if (!strncmp("i2c", tmp, 3)) {
+-		if (!tcm_hcd->testing_xiaomi_chip_id_read) {
+-			retval = 1;
+-			goto out;
+-		}
+-
+-		retval = tcm_hcd->testing_xiaomi_chip_id_read();
+-		/* (retval == 2) passed  (retval == 1) failed */
+-	}
+-out:
+-	tcm_hcd->maintenance_result = retval;
+-
+-	if (self_test_data) {
+-		vfree(self_test_data);
+-		self_test_data = NULL;
+-	}
+-
+-	if (retval >= 0)
+-		retval = count;
+-
+-	return retval;
+-}
++/* The testing module also publishes callbacks directly to procfs. */
++static struct syna_tcm_hcd *syna_tcm_lock_testing(void)
++{
++	struct syna_tcm_hcd *tcm_hcd;
++
++	mutex_lock(&module_lifecycle_lock);
++	mutex_lock(&mod_pool.mutex);
++	tcm_hcd = mod_pool.tcm_hcd;
++	if (!tcm_hcd || !tcm_hcd->testing_xiaomi_report_data ||
++	    !tcm_hcd->testing_xiaomi_self_test ||
++	    !tcm_hcd->testing_xiaomi_chip_id_read ||
++	    !try_module_get(tcm_hcd->testing_owner)) {
++		mutex_unlock(&mod_pool.mutex);
++		mutex_unlock(&module_lifecycle_lock);
++		return NULL;
++	}
++	mutex_unlock(&mod_pool.mutex);
++	return tcm_hcd;
++}
++
++static void syna_tcm_unlock_testing(struct syna_tcm_hcd *tcm_hcd)
++{
++	module_put(tcm_hcd->testing_owner);
++	mutex_unlock(&module_lifecycle_lock);
++}
++
++static int syna_tcm_datadump_show(struct seq_file *seq, void *unused)
++{
++	struct syna_tcm_hcd *tcm_hcd;
++	char *data;
++	int first, second, ret = 0;
++
++	tcm_hcd = syna_tcm_lock_testing();
++	if (!tcm_hcd)
++		return -ENODEV;
++	if (READ_ONCE(tcm_hcd->in_suspend))
++		goto out;
++
++	data = vzalloc(2 * PAGE_SIZE);
++	if (!data) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	first = tcm_hcd->testing_xiaomi_report_data(REPORT_DELTA, data);
++	if (first <= 0 || first > PAGE_SIZE) {
++		ret = first < 0 ? first : -EIO;
++		goto free_data;
++	}
++	second = tcm_hcd->testing_xiaomi_report_data(REPORT_RID161, data + first);
++	if (second <= 0 || second > PAGE_SIZE) {
++		ret = second < 0 ? second : -EIO;
++		goto free_data;
++	}
++	ret = seq_write(seq, data, first + second);
++free_data:
++	vfree(data);
++out:
++	syna_tcm_unlock_testing(tcm_hcd);
++	return ret;
++}
++
++static int syna_tcm_datadump_open(struct inode *inode, struct file *file)
++{
++	return single_open_size(file, syna_tcm_datadump_show, NULL, 2 * PAGE_SIZE + 1);
++}
++
++static const struct file_operations syna_tcm_datadump_ops = {
++	.open = syna_tcm_datadump_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static ssize_t syna_tcm_selftest_read(struct file *file, char __user *buf,
++				 size_t count, loff_t *pos)
++{
++	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
++	char tmp[16];
++	int cnt;
++
++	if (!tcm_hcd)
++		return -ENODEV;
++	cnt = scnprintf(tmp, sizeof(tmp), "%d\n",
++			READ_ONCE(tcm_hcd->maintenance_result));
++	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
++}
++
++static ssize_t syna_tcm_selftest_write(struct file *file, const char __user *buf,
++				  size_t count, loff_t *pos)
++{
++	struct syna_tcm_hcd *tcm_hcd;
++	char tmp[7] = { 0 };
++	char *data;
++	int result;
++
++	if (!count)
++		return 0;
++	if (count >= sizeof(tmp))
++		return -EINVAL;
++	if (copy_from_user(tmp, buf, count))
++		return -EFAULT;
++
++	tcm_hcd = syna_tcm_lock_testing();
++	if (!tcm_hcd)
++		return -ENODEV;
++	if (sysfs_streq(tmp, "short") || sysfs_streq(tmp, "open")) {
++		data = vzalloc(PAGE_SIZE * 3);
++		if (!data) {
++			result = -ENOMEM;
++			goto out;
++		}
++		result = tcm_hcd->testing_xiaomi_self_test(data);
++		vfree(data);
++		if (result >= 0)
++			result = result ? 2 : 1;
++	} else if (sysfs_streq(tmp, "i2c")) {
++		result = tcm_hcd->testing_xiaomi_chip_id_read();
++	} else {
++		result = -EINVAL;
++	}
++out:
++	WRITE_ONCE(tcm_hcd->maintenance_result, result);
++	syna_tcm_unlock_testing(tcm_hcd);
++	if (result < 0)
++		return result;
++	return count;
++}
+ 
+ static const struct file_operations syna_tcm_selftest_ops = {
+ 	.read = syna_tcm_selftest_read,
+ 	.write = syna_tcm_selftest_write,
+ };
+ 
+-static u8 syna_tcm_panel_vendor_read(void)
+-{
+-	int ret = 0;
+-	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+-
+-	if (!tcm_hcd)
+-		return 0;
+-
+-	if (tcm_hcd->in_suspend)
+-		return 0;
+-
+-	if (tp_probe_success) {
+-		ret = syna_tcm_get_panel_info(tcm_hcd);
+-		if (ret) {
+-			LOGE(tcm_hcd->pdev->dev.parent,
+-				"%s: get lockdown info error\n", __func__);
+-			return 0;
+-		}
+-		return tcm_hcd->lockdown_info[0];
+-	}
+-
+-	return 0;
+-}
+-
+-static u8 syna_tcm_panel_color_read(void)
+-{
+-	int ret = 0;
+-	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+-
+-	if (!tcm_hcd)
+-		return 0;
+-
+-	if (tcm_hcd->in_suspend)
+-		return 0;
+-
+-	if (tp_probe_success) {
+-		ret = syna_tcm_get_panel_info(tcm_hcd);
+-		if (ret) {
+-			LOGE(tcm_hcd->pdev->dev.parent,
+-				"%s: get lockdown info error\n", __func__);
+-			return 0;
+-		}
+-		return tcm_hcd->lockdown_info[2];
+-	}
+-
+-	return 0;
+-}
+-
+-static u8 syna_tcm_panel_display_read(void)
+-{
+-	int ret = 0;
+-	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+-
+-	if (!tcm_hcd)
+-		return 0;
+-
+-	if (tcm_hcd->in_suspend)
+-		return 0;
+-
+-	if (tp_probe_success) {
+-		ret = syna_tcm_get_panel_info(tcm_hcd);
+-		if (ret) {
+-			LOGE(tcm_hcd->pdev->dev.parent,
+-				"%s: get lockdown info error\n", __func__);
+-			return 0;
+-		}
+-		return tcm_hcd->lockdown_info[1];
+-	}
+-
+-	return 0;
+-}
++static u8 syna_tcm_panel_vendor_read(void)
++{
++	u8 info[8];
++
++	return syna_tcm_get_panel_info(info) ? 0 : info[0];
++}
++
++static u8 syna_tcm_panel_color_read(void)
++{
++	u8 info[8];
++
++	return syna_tcm_get_panel_info(info) ? 0 : info[2];
++}
++
++static u8 syna_tcm_panel_display_read(void)
++{
++	u8 info[8];
++
++	return syna_tcm_get_panel_info(info) ? 0 : info[1];
++}
+ 
+ static char syna_tcm_touch_vendor_read(void)
+ {
+@@ -6033,12 +5950,6 @@
+ 	init_waitqueue_head(&tcm_hcd->reflash_wq);
+ 	atomic_set(&tcm_hcd->firmware_flashing, 0);
+ 
+-	if (!mod_pool.initialized) {
+-		mutex_init(&mod_pool.mutex);
+-		INIT_LIST_HEAD(&mod_pool.list);
+-		mod_pool.initialized = true;
+-	}
+-
+ 	spi = to_spi_device(tcm_hcd->pdev->dev.parent);
+ 	tcm_hcd->pinctrl = devm_pinctrl_get(&spi->dev);
+ 	if (IS_ERR(tcm_hcd->pinctrl)) {
+@@ -6136,19 +6047,31 @@
+ 	}
+ #endif
+ 
+-	tcm_hcd->helper.workqueue =
+-			create_singlethread_workqueue("syna_tcm_helper");
+-	INIT_WORK(&tcm_hcd->helper.work, syna_tcm_helper_work);
+-
+-#ifdef WATCHDOG_SW
+-	tcm_hcd->watchdog.workqueue =
+-			create_singlethread_workqueue("syna_tcm_watchdog");
+-	INIT_DELAYED_WORK(&tcm_hcd->watchdog.work, syna_tcm_watchdog_work);
+-#endif
+-
+-	tcm_hcd->polling_workqueue =
+-			create_singlethread_workqueue("syna_tcm_polling");
+-	INIT_DELAYED_WORK(&tcm_hcd->polling_work, syna_tcm_polling_work);
++	tcm_hcd->helper.workqueue =
++			create_singlethread_workqueue("syna_tcm_helper");
++	if (!tcm_hcd->helper.workqueue) {
++		retval = -ENOMEM;
++		goto err_helper_wq;
++	}
++	INIT_WORK(&tcm_hcd->helper.work, syna_tcm_helper_work);
++
++#ifdef WATCHDOG_SW
++	tcm_hcd->watchdog.workqueue =
++			create_singlethread_workqueue("syna_tcm_watchdog");
++	if (!tcm_hcd->watchdog.workqueue) {
++		retval = -ENOMEM;
++		goto err_watchdog_wq;
++	}
++	INIT_DELAYED_WORK(&tcm_hcd->watchdog.work, syna_tcm_watchdog_work);
++#endif
++
++	tcm_hcd->polling_workqueue =
++			create_singlethread_workqueue("syna_tcm_polling");
++	if (!tcm_hcd->polling_workqueue) {
++		retval = -ENOMEM;
++		goto err_polling_wq;
++	}
++	INIT_DELAYED_WORK(&tcm_hcd->polling_work, syna_tcm_polling_work);
+ 
+ 	tcm_hcd->event_wq = alloc_workqueue("syna_tcm_event_queue",
+ 					WQ_UNBOUND | WQ_HIGHPRI | WQ_CPU_INTENSIVE, 1);
+@@ -6165,12 +6088,6 @@
+ 	INIT_WORK(&tcm_hcd->fod_work, syna_tcm_fod_work);
+ 	INIT_WORK(&tcm_hcd->set_report_rate_work, syna_tcm_set_report_rate_work);
+ 
+-	tcm_hcd->fb_notifier = syna_tcm_noti_block;
+-	if (mi_disp_register_client(&tcm_hcd->fb_notifier) < 0) {
+-		LOGE(tcm_hcd->pdev->dev.parent,
+-			"ERROR: register notifier failed!\n");
+-	}
+-
+ #ifdef SYNA_TCM_XIAOMI_TOUCHFEATURE
+ 	tcm_hcd->game_wq = alloc_workqueue("syna_tcm_game_queue",
+ 					WQ_UNBOUND | WQ_HIGHPRI | WQ_CPU_INTENSIVE, 1);
+@@ -6178,7 +6095,7 @@
+ 		LOGE(tcm_hcd->pdev->dev.parent,
+ 				"Failed to create game_wq\n");
+ 		retval = -ENOMEM;
+-		goto err_xiaomi_touchfeature;
++		goto err_game_wq;
+ 	}
+ 
+ 	INIT_WORK(&tcm_hcd->cmd_update_work, syna_tcm_cmd_update_work);
+@@ -6236,35 +6153,7 @@
+ 			"Failed to create fod_test sysfs group!\n");
+ 	}*/
+ 
+-#ifdef SYNAPTICS_POWERSUPPLY_CB
+-	INIT_DELAYED_WORK(&tcm_hcd->power_supply_work, syna_tcm_power_supply_work);
+-	tcm_hcd->charging_status = -1;
+-	tcm_hcd->power_supply_notifier.notifier_call = syna_tcm_power_supply_event;
+-	retval = power_supply_reg_notifier(&tcm_hcd->power_supply_notifier);
+-	if (retval < 0) {
+-		LOGE(tcm_hcd->pdev->dev.parent,
+-			"usb online notifier registration error. err:%d\n", retval);
+-	}
+-#endif
+-
+-#ifdef SYNAPTICS_DEBUGFS_ENABLE
+-	tcm_hcd->debugfs = debugfs_create_dir("tp_debug", NULL);
+-	if (tcm_hcd->debugfs) {
+-		debugfs_create_file("switch_state", 0660, tcm_hcd->debugfs, tcm_hcd,
+-					&tpdbg_operations);
+-	}
+-#endif
+-
+ 	init_completion(&tcm_hcd->pm_resume_completion);
+-	tcm_hcd->tp_lockdown_info_proc =
+-	    proc_create("tp_lockdown_info", 0444, NULL, &syna_tcm_lockdown_info_ops);
+-	tcm_hcd->tp_fw_version_proc =
+-	    proc_create("tp_fw_version", 0444, NULL, &syna_tcm_fw_version_ops);
+-	tcm_hcd->tp_data_dump_proc =
+-	    proc_create("tp_data_dump", 0444, NULL, &syna_tcm_datadump_ops);
+-	tcm_hcd->tp_selftest_proc =
+-	    proc_create("tp_selftest", 0644, NULL, &syna_tcm_selftest_ops);
+-
+ 	/* since the fw is not ready for hdl devices */
+ 	if (tcm_hcd->in_hdl_mode)
+ 		goto prepare_modules;
+@@ -6310,70 +6199,84 @@
+ 	/* prepare to add other modules */
+ 	mod_pool.workqueue =
+ 			create_singlethread_workqueue("syna_tcm_module");
+-	INIT_WORK(&mod_pool.work, syna_tcm_module_work);
+-	mutex_lock(&mod_pool.mutex);
+-	mod_pool.tcm_hcd = tcm_hcd;
+-	mod_pool.queue_work = true;
+-	queue_work(mod_pool.workqueue, &mod_pool.work);
+-	mutex_unlock(&mod_pool.mutex);
+-
+-	tp_probe_success = true;
++	if (!mod_pool.workqueue) {
++		retval = -ENOMEM;
++		goto err_enable_irq;
++	}
++	INIT_WORK(&mod_pool.work, syna_tcm_module_work);
++
++#ifdef SYNAPTICS_POWERSUPPLY_CB
++	INIT_DELAYED_WORK(&tcm_hcd->power_supply_work, syna_tcm_power_supply_work);
++	tcm_hcd->charging_status = -1;
++	tcm_hcd->power_supply_notifier.notifier_call = syna_tcm_power_supply_event;
++	retval = power_supply_reg_notifier(&tcm_hcd->power_supply_notifier);
++	if (retval < 0)
++		goto err_module_wq;
++#endif
++	tcm_hcd->fb_notifier = syna_tcm_noti_block;
++	retval = mi_disp_register_client(&tcm_hcd->fb_notifier);
++	if (retval < 0)
++		goto err_display_client;
++
++	mutex_lock(&module_lifecycle_lock);
++	mutex_lock(&mod_pool.mutex);
++	mod_pool.tcm_hcd = tcm_hcd;
++	mod_pool.queue_work = true;
++	queue_work(mod_pool.workqueue, &mod_pool.work);
++	mutex_unlock(&mod_pool.mutex);
++	mutex_unlock(&module_lifecycle_lock);
++
++#ifdef SYNAPTICS_DEBUGFS_ENABLE
++	tcm_hcd->debugfs = debugfs_create_dir("tp_debug", NULL);
++	if (!IS_ERR_OR_NULL(tcm_hcd->debugfs)) {
++		debugfs_create_file("switch_state", 0660, tcm_hcd->debugfs, tcm_hcd,
++					&tpdbg_operations);
++	}
++#endif
++	tcm_hcd->tp_lockdown_info_proc =
++	    proc_create("tp_lockdown_info", 0444, NULL, &syna_tcm_lockdown_info_ops);
++	tcm_hcd->tp_fw_version_proc =
++	    proc_create("tp_fw_version", 0444, NULL, &syna_tcm_fw_version_ops);
++	tcm_hcd->tp_data_dump_proc =
++	    proc_create("tp_data_dump", 0444, NULL, &syna_tcm_datadump_ops);
++	tcm_hcd->tp_selftest_proc =
++	    proc_create("tp_selftest", 0644, NULL, &syna_tcm_selftest_ops);
+ 	tcm_hcd->tp_irq_debug = proc_create_data("tp_irq_debug", 0664, NULL,
+ 						&tp_irq_debug_ops, tcm_hcd);
+ 	return 0;
+ 
+-err_enable_irq:
+-	syna_tcm_stop_irq(tcm_hcd);
+-	power_supply_unreg_notifier(&tcm_hcd->power_supply_notifier);
+-	flush_workqueue(tcm_hcd->polling_workqueue);
+-	destroy_workqueue(tcm_hcd->polling_workqueue);
+-
+-#ifdef WATCHDOG_SW
+-	cancel_delayed_work_sync(&tcm_hcd->watchdog.work);
+-	flush_workqueue(tcm_hcd->watchdog.workqueue);
+-	destroy_workqueue(tcm_hcd->watchdog.workqueue);
+-#endif
+-
+-	cancel_work_sync(&tcm_hcd->helper.work);
+-	flush_workqueue(tcm_hcd->helper.workqueue);
+-	destroy_workqueue(tcm_hcd->helper.workqueue);
+-
+-#ifdef SYNA_TCM_XIAOMI_TOUCHFEATURE
+-err_xiaomi_touchfeature:
+-	syna_tcm_xiaomi_touchfeature_exit(tcm_hcd);
+-#endif
+-
+-	if (tcm_hcd->tp_lockdown_info_proc)
+-		remove_proc_entry("tp_lockdown_info", NULL);
+-	if (tcm_hcd->tp_fw_version_proc)
+-		remove_proc_entry("tp_fw_version", NULL);
+-	if (tcm_hcd->tp_data_dump_proc)
+-		remove_proc_entry("tp_data_dump", NULL);
+-	if (tcm_hcd->tp_selftest_proc)
+-		remove_proc_entry("tp_selftest", NULL);
+-	tcm_hcd->tp_lockdown_info_proc = NULL;
+-	tcm_hcd->tp_fw_version_proc = NULL;
+-	tcm_hcd->tp_data_dump_proc = NULL;
+-	tcm_hcd->tp_selftest_proc = NULL;
+-
+-#ifdef SYNAPTICS_DEBUGFS_ENABLE
+-	syna_tcm_debugfs_exit();
+-#endif
+-
+-err_pm_event_wq:
+-	/* cancel_work_sync(&tcm_hcd->early_suspend_work);
+-	cancel_work_sync(&tcm_hcd->suspend_work);
+-	cancel_work_sync(&tcm_hcd->resume_work);
+-	flush_workqueue(tcm_hcd->event_wq); */
+-	destroy_workqueue(tcm_hcd->event_wq);
+-
+-#ifdef REPORT_NOTIFIER
+-	kthread_stop(tcm_hcd->notifier_thread);
+-err_create_run_kthread:
+-#endif
+-
+-	mi_disp_unregister_client(&tcm_hcd->fb_notifier);
+-
++err_display_client:
++#ifdef SYNAPTICS_POWERSUPPLY_CB
++	power_supply_unreg_notifier(&tcm_hcd->power_supply_notifier);
++	cancel_delayed_work_sync(&tcm_hcd->power_supply_work);
++err_module_wq:
++#endif
++	destroy_workqueue(mod_pool.workqueue);
++	mod_pool.workqueue = NULL;
++err_enable_irq:
++	syna_tcm_stop_irq(tcm_hcd);
++	cancel_work_sync(&tcm_hcd->helper.work);
++	touch_remove(tcm_hcd);
++#ifdef SYNA_TCM_XIAOMI_TOUCHFEATURE
++err_xiaomi_touchfeature:
++	syna_tcm_xiaomi_touchfeature_exit(tcm_hcd);
++err_game_wq:
++#endif
++	destroy_workqueue(tcm_hcd->event_wq);
++err_pm_event_wq:
++	destroy_workqueue(tcm_hcd->polling_workqueue);
++err_polling_wq:
++#ifdef WATCHDOG_SW
++	cancel_delayed_work_sync(&tcm_hcd->watchdog.work);
++	destroy_workqueue(tcm_hcd->watchdog.workqueue);
++err_watchdog_wq:
++#endif
++	destroy_workqueue(tcm_hcd->helper.workqueue);
++err_helper_wq:
++#ifdef REPORT_NOTIFIER
++	kthread_stop(tcm_hcd->notifier_thread);
++err_create_run_kthread:
++#endif
+ err_sysfs_create_dynamic_config_file:
+ 	for (idx--; idx >= 0; idx--) {
+ 		sysfs_remove_file(tcm_hcd->dynamnic_config_sysfs_dir,
+@@ -6401,16 +6304,16 @@
+ 	if (bdata->reset_gpio >= 0)
+ 		syna_tcm_set_gpio(tcm_hcd, bdata->reset_gpio, false, 0, 0);
+ 
+-	syna_tcm_enable_regulator(tcm_hcd, false);
+-
+-err_config_gpio:
+-err_enable_regulator:
+-	devm_regulator_put(tcm_hcd->avdd);
+-	devm_regulator_put(tcm_hcd->iovdd);
+-	tcm_hcd->avdd = NULL;
+-	tcm_hcd->iovdd = NULL;
+-
+-err_regulator_init:
++err_config_gpio:
++	syna_tcm_enable_regulator(tcm_hcd, false);
++err_enable_regulator:
++err_regulator_init:
++	if (tcm_hcd->iovdd)
++		devm_regulator_put(tcm_hcd->iovdd);
++	if (tcm_hcd->avdd)
++		devm_regulator_put(tcm_hcd->avdd);
++	if (!IS_ERR_OR_NULL(tcm_hcd->pinctrl))
++		devm_pinctrl_put(tcm_hcd->pinctrl);
+ 	device_init_wakeup(&pdev->dev, 0);
+ 
+ err_alloc_mem:
+@@ -6420,9 +6323,9 @@
+ 	RELEASE_BUFFER(tcm_hcd->resp);
+ 	RELEASE_BUFFER(tcm_hcd->out);
+ 	RELEASE_BUFFER(tcm_hcd->in);
+-	kfree(tcm_hcd);
+-	tcm_hcd = NULL;
+-	gloab_tcm_hcd = NULL;
++	platform_set_drvdata(pdev, NULL);
++	gloab_tcm_hcd = NULL;
++	kfree(tcm_hcd);
+ 
+ 	return retval;
+ }
+@@ -6430,83 +6333,40 @@
+ static int syna_tcm_remove(struct platform_device *pdev)
+ {
+ 	int idx;
+-	struct syna_tcm_module_handler *mod_handler;
+-	struct syna_tcm_module_handler *tmp_handler;
+-	struct syna_tcm_hcd *tcm_hcd = platform_get_drvdata(pdev);
+-	const struct syna_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
+-
+-	LOGI(tcm_hcd->pdev->dev.parent, "syna_tcm_remove enter!\n");
+-	tp_probe_success = false;
+-	proc_remove(tcm_hcd->tp_irq_debug);
+-	proc_remove(tcm_hcd->tp_lockdown_info_proc);
+-	tcm_hcd->tp_lockdown_info_proc = NULL;
+-	syna_tcm_stop_irq(tcm_hcd);
+-	touch_remove(tcm_hcd);
+-
+-	mutex_lock(&mod_pool.mutex);
+-
+-	if (!list_empty(&mod_pool.list)) {
+-		list_for_each_entry_safe(mod_handler,
+-				tmp_handler,
+-				&mod_pool.list,
+-				link) {
+-			if (mod_handler->mod_cb->remove)
+-				mod_handler->mod_cb->remove(tcm_hcd);
+-			list_del(&mod_handler->link);
+-			kfree(mod_handler);
+-		}
+-	}
+-
+-	mod_pool.queue_work = false;
+-	mutex_unlock(&mod_pool.mutex);
+-	cancel_work_sync(&mod_pool.work);
+-	destroy_workqueue(mod_pool.workqueue);
+-
+-	flush_workqueue(tcm_hcd->polling_workqueue);
+-	destroy_workqueue(tcm_hcd->polling_workqueue);
+-
+-#ifdef WATCHDOG_SW
+-	cancel_delayed_work_sync(&tcm_hcd->watchdog.work);
+-	flush_workqueue(tcm_hcd->watchdog.workqueue);
+-	destroy_workqueue(tcm_hcd->watchdog.workqueue);
+-#endif
+-
+-	cancel_work_sync(&tcm_hcd->helper.work);
+-	flush_workqueue(tcm_hcd->helper.workqueue);
+-	destroy_workqueue(tcm_hcd->helper.workqueue);
+-
+-	cancel_work_sync(&tcm_hcd->early_suspend_work);
+-	cancel_work_sync(&tcm_hcd->suspend_work);
+-	cancel_work_sync(&tcm_hcd->resume_work);
+-	cancel_work_sync(&tcm_hcd->set_report_rate_work);
+-	flush_workqueue(tcm_hcd->event_wq);
+-	destroy_workqueue(tcm_hcd->event_wq);
+-
+-#ifdef SYNA_TCM_XIAOMI_TOUCHFEATURE
+-	syna_tcm_xiaomi_touchfeature_exit(tcm_hcd);
+-#endif
+-
+-	power_supply_unreg_notifier(&tcm_hcd->power_supply_notifier);
+-
+-#ifdef REPORT_NOTIFIER
+-	kthread_stop(tcm_hcd->notifier_thread);
+-#endif
+-
+-	mi_disp_unregister_client(&tcm_hcd->fb_notifier);
+-
+-	if (tcm_hcd->tp_lockdown_info_proc)
+-		remove_proc_entry("tp_lockdown_info", NULL);
+-	if (tcm_hcd->tp_fw_version_proc)
+-		remove_proc_entry("tp_fw_version", NULL);
+-	if (tcm_hcd->tp_data_dump_proc)
+-		remove_proc_entry("tp_data_dump", NULL);
+-	if (tcm_hcd->tp_selftest_proc)
+-		remove_proc_entry("tp_selftest", NULL);
+-	tcm_hcd->tp_lockdown_info_proc = NULL;
+-	tcm_hcd->tp_fw_version_proc = NULL;
+-	tcm_hcd->tp_data_dump_proc = NULL;
+-	tcm_hcd->tp_selftest_proc = NULL;
+-
++	struct syna_tcm_hcd *tcm_hcd = platform_get_drvdata(pdev);
++	const struct syna_tcm_board_data *bdata;
++
++	if (!tcm_hcd)
++		return 0;
++	bdata = tcm_hcd->hw_if->bdata;
++
++	/* Stop producers first. In particular, the display notifier queues
++	 * resume/suspend work, and the charger notifier uses system_wq.
++	 */
++	mi_disp_unregister_client(&tcm_hcd->fb_notifier);
++#ifdef SYNAPTICS_POWERSUPPLY_CB
++	power_supply_unreg_notifier(&tcm_hcd->power_supply_notifier);
++	cancel_delayed_work_sync(&tcm_hcd->power_supply_work);
++#endif
++#ifdef SYNAPTICS_DEBUGFS_ENABLE
++	syna_tcm_debugfs_exit();
++#endif
++	proc_remove(tcm_hcd->tp_irq_debug);
++	proc_remove(tcm_hcd->tp_lockdown_info_proc);
++	proc_remove(tcm_hcd->tp_fw_version_proc);
++	proc_remove(tcm_hcd->tp_data_dump_proc);
++	proc_remove(tcm_hcd->tp_selftest_proc);
++
++	cancel_work_sync(&tcm_hcd->early_suspend_work);
++	cancel_work_sync(&tcm_hcd->suspend_work);
++	cancel_work_sync(&tcm_hcd->resume_work);
++	cancel_work_sync(&tcm_hcd->fod_work);
++	cancel_work_sync(&tcm_hcd->set_report_rate_work);
++	flush_workqueue(tcm_hcd->event_wq);
++
++	/* Drain module readers while their IRQ and command paths still work. */
++	syna_tcm_disconnect_modules(tcm_hcd);
++
+ 	for (idx = 0; idx < ARRAY_SIZE(dynamic_config_attrs); idx++) {
+ 		sysfs_remove_file(tcm_hcd->dynamnic_config_sysfs_dir,
+ 				&(*dynamic_config_attrs[idx]).attr);
+@@ -6519,6 +6379,23 @@
+ 
+ 	kobject_put(tcm_hcd->sysfs_dir);
+ 
++	syna_tcm_stop_irq(tcm_hcd);
++#ifdef WATCHDOG_SW
++	cancel_delayed_work_sync(&tcm_hcd->watchdog.work);
++	destroy_workqueue(tcm_hcd->watchdog.workqueue);
++#endif
++	cancel_work_sync(&tcm_hcd->helper.work);
++	destroy_workqueue(tcm_hcd->helper.workqueue);
++	destroy_workqueue(tcm_hcd->polling_workqueue);
++#ifdef REPORT_NOTIFIER
++	kthread_stop(tcm_hcd->notifier_thread);
++#endif
++#ifdef SYNA_TCM_XIAOMI_TOUCHFEATURE
++	syna_tcm_xiaomi_touchfeature_exit(tcm_hcd);
++#endif
++	destroy_workqueue(tcm_hcd->event_wq);
++	touch_remove(tcm_hcd);
++
+ 	if (bdata->irq_gpio >= 0)
+ 		syna_tcm_set_gpio(tcm_hcd, bdata->irq_gpio, false, 0, 0);
+ 
+@@ -6529,7 +6406,11 @@
+ 		syna_tcm_set_gpio(tcm_hcd, bdata->reset_gpio, false, 0, 0);
+ 
+ 	syna_tcm_enable_regulator(tcm_hcd, false);
++	devm_regulator_put(tcm_hcd->iovdd);
++	devm_regulator_put(tcm_hcd->avdd);
+ 
++	if (!IS_ERR_OR_NULL(tcm_hcd->pinctrl))
++		devm_pinctrl_put(tcm_hcd->pinctrl);
+ 	device_init_wakeup(&pdev->dev, 0);
+ 
+ 	RELEASE_BUFFER(tcm_hcd->report.buffer);
+@@ -6539,18 +6420,16 @@
+ 	RELEASE_BUFFER(tcm_hcd->out);
+ 	RELEASE_BUFFER(tcm_hcd->in);
+ 
+-	kfree(tcm_hcd);
+-	tcm_hcd = NULL;
+-	gloab_tcm_hcd = NULL;
++	platform_set_drvdata(pdev, NULL);
++	gloab_tcm_hcd = NULL;
++	kfree(tcm_hcd);
+ 
+ 	return 0;
+ }
+ 
+ static void syna_tcm_shutdown(struct platform_device *pdev)
+ {
+-	int retval;
+-
+-	retval = syna_tcm_remove(pdev);
++	syna_tcm_remove(pdev);
+ }
+ 
+ #ifdef CONFIG_PM
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
+@@ -581,6 +581,7 @@
+ 	bool in_suspend;
+ 	bool irq_enabled;
+ 	bool irq_requested;
++	bool irq_wake;
+ 	bool irq_stopping;
+ 	bool in_hdl_mode;
+ 	bool is_detected;
+@@ -714,6 +715,7 @@
+ 	struct proc_dir_entry *tp_data_dump_proc;
+ 	struct proc_dir_entry *tp_fw_version_proc;
+ 	struct proc_dir_entry *tp_lockdown_info_proc;
++	struct module *testing_owner;
+ 	int (*testing_xiaomi_report_data)(int report_type, char *buf);
+ 	int (*testing_xiaomi_self_test)(char *buf);
+ 	int (*testing_xiaomi_chip_id_read)(void);
+@@ -739,13 +741,11 @@
+ 
+ struct syna_tcm_module_handler {
+ 	bool insert;
+-	bool detach;
+ 	struct list_head link;
+ 	struct syna_tcm_module_cb *mod_cb;
+ };
+ 
+ struct syna_tcm_module_pool {
+-	bool initialized;
+ 	bool queue_work;
+ 	struct mutex mutex;
+ 	struct list_head list;
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c
+@@ -152,8 +152,6 @@
+ 
+ DECLARE_COMPLETION(report_complete);
+ 
+-DECLARE_COMPLETION(testing_remove_complete);
+-
+ static struct testing_hcd *testing_hcd;
+ 
+ 
+@@ -1207,8 +1205,6 @@
+ 	char *strptr = NULL;
+ 	int retval;
+ 
+-	mutex_lock(&tcm_hcd->extif_mutex);
+-
+ 	LOGN(tcm_hcd->pdev->dev.parent,
+ 			"Start testing\n");
+ 	testing_hcd->result = false;
+@@ -1240,9 +1236,19 @@
+ 	retval = (testing_hcd->result) ? 2 : 1; // 1-failed 2-passed
+ 
+ exit:
+-	mutex_unlock(&tcm_hcd->extif_mutex);
+-	return retval;
+-
++	return retval;
++}
++
++/* The sysfs wrapper already holds extif_mutex. Procfs calls us directly. */
++static int testing_xiaomi_chip_id_read(void)
++{
++	struct syna_tcm_hcd *tcm_hcd = testing_hcd->tcm_hcd;
++	int retval;
++
++	mutex_lock(&tcm_hcd->extif_mutex);
++	retval = testing_device_id();
++	mutex_unlock(&tcm_hcd->extif_mutex);
++	return retval;
+ }
+ 
+ static int testing_config_id(void)
+@@ -2265,6 +2271,10 @@
+ 	rows = le2_to_uint(app_info->num_of_image_rows);
+ 	cols = le2_to_uint(app_info->num_of_image_cols);
+ 
++	if (!rows || !cols || (u64)rows * cols * 2 > UINT_MAX) {
++		retval = -EINVAL;
++		goto exit;
++	}
+ 	frame_size = rows * cols * 2;
+ 
+ 	limits_size = testing_get_limits_bytes(&limits_rows, &limits_cols, testing_hcd->test_item);
+@@ -2272,6 +2282,8 @@
+ 	if ((limits_size != frame_size) ||
+ 		(limits_size != testing_hcd->pt_hi_limits.data_length)){
+ 		LOGE(tcm_hcd->pdev->dev.parent, "Mismatching limits size\n");
++		retval = -EINVAL;
++		goto exit;
+ 	}
+ 
+ 	/* calc the gap diff based on the data in output */
+@@ -2280,7 +2292,6 @@
+ 	if (frame_size != testing_hcd->output.data_length) {
+ 		LOGE(tcm_hcd->pdev->dev.parent,
+ 				"Frame size mismatch\n");
+-		UNLOCK_BUFFER(testing_hcd->output);
+ 		retval = -EINVAL;
+ 		goto unlock_bufffer;
+ 	}
+@@ -2288,7 +2299,6 @@
+ 	if (rows > limits_rows || cols > limits_cols) {
+ 		LOGE(tcm_hcd->pdev->dev.parent,
+ 				"Mismatching limits data\n");
+-		UNLOCK_BUFFER(testing_hcd->output);
+ 		retval = -EINVAL;
+ 		goto unlock_bufffer;
+ 	}
+@@ -2457,7 +2467,7 @@
+ 	offset = testing_save_output(save_buf, offset, NULL);
+ 
+ 	/* print the panel result */
+-	testing_hcd->result = ((result_flag & mask) == mask) ? true : false;
++	testing_hcd->result = (result_flag & mask) == mask && gap_diff_test_result;
+ 
+ 	cnt = snprintf(result_info, RESULT_INFO_LEN,
+ 					"Panel Test Result = %s: PT1 = %s  PT3 = %s  PT22 = %s  GAP_DIFF = %s  PT10 = %s  PT18 = %s\n",
+@@ -2483,6 +2493,9 @@
+ 		snprintf(buf, RESULT_INFO_LEN, "%s", result_info);
+ 
+ exit:
++	kfree(save_buf);
++	if (retval < 0)
++		testing_hcd->result = false;
+ 	LOGN(tcm_hcd->pdev->dev.parent,
+ 		"Panel Test Result = %s\n", (testing_hcd->result)?"pass":"fail");
+ 	return retval;
+@@ -2538,7 +2551,7 @@
+ 	}
+ 
+ exit:
+-	if (testing_hcd->result)
++	if (retval >= 0 && testing_hcd->result)
+ 		retval = true;
+ 	else
+ 		retval = false;
+@@ -2558,6 +2571,7 @@
+ 	unsigned int has_hybrid;
+ 	unsigned int idx;
+ 	unsigned int cnt, offset;
++	u64 samples;
+ 	unsigned char *data_buf = NULL;
+ 	char *pfmt = NULL;
+ 	struct syna_tcm_app_info *app_info;
+@@ -2571,8 +2585,16 @@
+ 	/* print data */
+ 	LOCK_BUFFER(testing_hcd->report);
+ 	pfmt = (report_type == REPORT_RID161) ? (FORMAT_4U) : (FORMAT_4D);
++	samples = (u64)rows * cols;
++	if (has_hybrid)
++		samples += rows + cols;
++	if (!rows || !cols || !testing_hcd->report.buf ||
++	    samples > testing_hcd->report.data_length / 2) {
++		UNLOCK_BUFFER(testing_hcd->report);
++		return -EINVAL;
++	}
+ 	offset = 0;
+-	cnt = snprintf(buf + offset, PAGE_SIZE - offset, "RID%d: Rows=%d Cols=%d\n", report_type, rows, cols);
++	cnt = scnprintf(buf + offset, PAGE_SIZE - offset, "RID%d: Rows=%d Cols=%d\n", report_type, rows, cols);
+ 	offset += cnt;
+ 	data_buf = testing_hcd->report.buf;
+ 
+@@ -2582,48 +2604,50 @@
+ 		for (col = 0; col < cols; col++) {
+ 			data = (int)((unsigned short)(data_buf[idx] & 0xff) |
+ 					(unsigned short)(data_buf[idx+1] << 8));
+-			cnt = snprintf(buf + offset, PAGE_SIZE - offset, pfmt, data);
++			cnt = scnprintf(buf + offset, PAGE_SIZE - offset, pfmt, data);
+ 			offset += cnt;
+ 
+ 			idx += 2;
+ 		}
+ 
+-		cnt = snprintf(buf + offset, PAGE_SIZE - offset, "\n");
++		cnt = scnprintf(buf + offset, PAGE_SIZE - offset, "\n");
+ 		offset += cnt;
+ 	}
+ 
+ 	if (has_hybrid) {
+ 		pfmt = (report_type == REPORT_RID161) ? (FORMAT_5U) : (FORMAT_5D);
+ 		/* print hybrid-x data */
+-		cnt = snprintf(buf + offset, PAGE_SIZE - offset, "Hybird-X:\n");
++		cnt = scnprintf(buf + offset, PAGE_SIZE - offset, "Hybird-X:\n");
+ 		offset += cnt;
+ 		for (col =0; col < cols; col++) {
+ 			data = (int)((unsigned short)(data_buf[idx] & 0xff) |
+ 					(unsigned short)(data_buf[idx+1] << 8));
+-			cnt = snprintf(buf + offset, PAGE_SIZE - offset, pfmt, data);
++			cnt = scnprintf(buf + offset, PAGE_SIZE - offset, pfmt, data);
+ 			offset += cnt;
+ 
+ 			idx += 2;
+ 		}
+-		cnt = snprintf(buf + offset, PAGE_SIZE - offset, "\n");
++		cnt = scnprintf(buf + offset, PAGE_SIZE - offset, "\n");
+ 		offset += cnt;
+ 
+ 		/* print hybrid-y data */
+-		cnt = snprintf(buf + offset, PAGE_SIZE - offset, "Hybird-Y:\n");
++		cnt = scnprintf(buf + offset, PAGE_SIZE - offset, "Hybird-Y:\n");
+ 		offset += cnt;
+ 		for (row = 0; row < rows; row++) {
+ 			data = (int)((unsigned short)(data_buf[idx] & 0xff) |
+ 					(unsigned short)(data_buf[idx+1] << 8));
+-			cnt = snprintf(buf + offset, PAGE_SIZE - offset, pfmt, data);
++			cnt = scnprintf(buf + offset, PAGE_SIZE - offset, pfmt, data);
+ 			offset += cnt;
+ 
+ 			idx += 2;
+ 		}
+-		cnt = snprintf(buf + offset, PAGE_SIZE - offset, "\n");
++		cnt = scnprintf(buf + offset, PAGE_SIZE - offset, "\n");
+ 		offset += cnt;
+ 	}
+ 
+ 	retval = offset;
++	if (offset >= PAGE_SIZE - 1)
++		retval = -ENOSPC;
+ 	UNLOCK_BUFFER(testing_hcd->report);
+ 
+ 	return retval;
+@@ -2779,9 +2803,10 @@
+ 		goto err_sysfs_create_bin_file;
+ 	}
+ 
++	tcm_hcd->testing_owner = THIS_MODULE;
+ 	tcm_hcd->testing_xiaomi_report_data = testing_xiaomi_report_data;
+ 	tcm_hcd->testing_xiaomi_self_test = testing_xiaomi_self_test;
+-	tcm_hcd->testing_xiaomi_chip_id_read = testing_device_id;
++	tcm_hcd->testing_xiaomi_chip_id_read = testing_xiaomi_chip_id_read;
+ 	return 0;
+ 
+ err_sysfs_create_bin_file:
+@@ -2813,6 +2838,11 @@
+ 	if (!testing_hcd)
+ 		goto exit;
+ 
++	tcm_hcd->testing_xiaomi_report_data = NULL;
++	tcm_hcd->testing_xiaomi_self_test = NULL;
++	tcm_hcd->testing_xiaomi_chip_id_read = NULL;
++	tcm_hcd->testing_owner = NULL;
++
+ 	sysfs_remove_bin_file(testing_hcd->sysfs_dir, &bin_attr);
+ 
+ 	for (idx = 0; idx < ARRAY_SIZE(attrs); idx++)
+@@ -2832,7 +2862,6 @@
+ 	testing_hcd = NULL;
+ 
+ exit:
+-	complete(&testing_remove_complete);
+ 
+ 	return 0;
+ }
+@@ -2883,8 +2912,6 @@
+ {
+ 	syna_tcm_add_module(&testing_module, false);
+ 
+-	wait_for_completion(&testing_remove_complete);
+-
+ 	return;
+ }
+ 
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_diagnostics.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_diagnostics.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_diagnostics.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_diagnostics.c
+@@ -55,8 +55,6 @@
+ 	struct syna_tcm_hcd *tcm_hcd;
+ };
+ 
+-DECLARE_COMPLETION(diag_remove_complete);
+-
+ static struct diag_hcd *diag_hcd;
+ 
+ STORE_PROTOTYPE(diag, pid)
+@@ -509,7 +507,6 @@
+ 	diag_hcd = NULL;
+ 
+ exit:
+-	complete(&diag_remove_complete);
+ 
+ 	return 0;
+ }
+@@ -560,8 +557,6 @@
+ {
+ 	syna_tcm_add_module(&diag_module, false);
+ 
+-	wait_for_completion(&diag_remove_complete);
+-
+ 	return;
+ }
+ 
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_reflash.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_reflash.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_reflash.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_reflash.c
+@@ -178,8 +178,6 @@
+ 	struct syna_tcm_hcd *tcm_hcd;
+ };
+ 
+-DECLARE_COMPLETION(reflash_remove_complete);
+-
+ static struct reflash_hcd *reflash_hcd;
+ static int reflash_get_fw_image(void);
+ 
+@@ -2517,6 +2515,7 @@
+ 	if (!reflash_hcd->image_buf) {
+ 		LOGE(tcm_hcd->pdev->dev.parent,
+ 				"Failed to allocate memory for reflash_hcd->image_buf\n");
++		retval = -ENOMEM;
+ 		goto err_allocate_memory;
+ 	}
+ 
+@@ -2672,7 +2671,6 @@
+ 	reflash_hcd = NULL;
+ 
+ exit:
+-	complete(&reflash_remove_complete);
+ 	return 0;
+ }
+ 
+@@ -2711,8 +2709,6 @@
+ {
+ 	syna_tcm_add_module(&reflash_module, false);
+ 
+-	wait_for_completion(&reflash_remove_complete);
+-
+ 	return;
+ }
+ 
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_device.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_device.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_device.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_device.c
+@@ -53,8 +53,10 @@
+ 	dev_t dev_num;
+ 	bool raw_mode;
+ 	bool concurrent;
+-	unsigned int ref_count;
+-	struct cdev char_dev;
++	struct cdev *char_dev;
++	bool collecting;
++	unsigned int offset;
++	unsigned int remaining_size;
+ 	struct class *class;
+ 	struct device *device;
+ 	struct syna_tcm_buffer out;
+@@ -63,9 +65,11 @@
+ 	struct syna_tcm_hcd *tcm_hcd;
+ };
+ 
+-DECLARE_COMPLETION(device_remove_complete);
+-
+ static struct device_hcd *device_hcd;
++/* A file can outlive a platform binding, including across another probe. */
++static DEFINE_MUTEX(device_lifetime_lock);
++static struct file *device_owner;
++static bool device_online;
+ 
+ static int rmidev_major_num;
+ 
+@@ -77,11 +81,8 @@
+ 	unsigned int size;
+ 	unsigned char *data;
+ 	struct syna_tcm_hcd *tcm_hcd = device_hcd->tcm_hcd;
+-	static bool report;
+-	static unsigned int offset;
+-	static unsigned int remaining_size;
+ 
+-	if (count < 2)
++	if (count < 2 || !tcm_hcd->report_touch)
+ 		return;
+ 
+ 	data = &device_hcd->resp.buf[0];
+@@ -98,27 +99,28 @@
+ 	switch (id) {
+ 	case REPORT_TOUCH:
+ 		if (count >= 4) {
+-			remaining_size = le2_to_uint(&data[2]);
++			device_hcd->remaining_size = le2_to_uint(&data[2]);
+ 		} else {
+-			report = false;
++			device_hcd->collecting = false;
+ 			goto exit;
+ 		}
+ 		retval = syna_tcm_alloc_mem(tcm_hcd,
+ 				&device_hcd->report,
+-				remaining_size);
++				device_hcd->remaining_size);
+ 		if (retval < 0) {
+ 			LOGE(tcm_hcd->pdev->dev.parent,
+ 					"Failed to allocate memory for device_hcd->report.buf\n");
+-			report = false;
++			device_hcd->collecting = false;
+ 			goto exit;
+ 		}
+ 		idx = 4;
+ 		size = count - idx;
+-		offset = 0;
++		device_hcd->report.data_length = 0;
++		device_hcd->offset = 0;
+-		report = true;
++		device_hcd->collecting = true;
+ 		break;
+ 	case STATUS_CONTINUED_READ:
+-		if (report == false)
++		if (device_hcd->collecting == false)
+ 			goto exit;
+ 		if (count >= 2) {
+ 			idx = 2;
+@@ -130,25 +132,25 @@
+ 	}
+ 
+ 	if (size) {
+-		size = MIN(size, remaining_size);
++		size = MIN(size, device_hcd->remaining_size);
+-		retval = secure_memcpy(&device_hcd->report.buf[offset],
++		retval = secure_memcpy(&device_hcd->report.buf[device_hcd->offset],
+-				device_hcd->report.buf_size - offset,
++				device_hcd->report.buf_size - device_hcd->offset,
+ 				&data[idx],
+ 				count - idx,
+ 				size);
+ 		if (retval < 0) {
+ 			LOGE(tcm_hcd->pdev->dev.parent,
+ 					"Failed to copy touch report data\n");
+-			report = false;
++			device_hcd->collecting = false;
+ 			goto exit;
+ 		} else {
+-			offset += size;
++			device_hcd->offset += size;
+-			remaining_size -= size;
++			device_hcd->remaining_size -= size;
+ 			device_hcd->report.data_length += size;
+ 		}
+ 	}
+ 
+-	if (remaining_size)
++	if (device_hcd->remaining_size)
+ 		goto exit;
+ 
+ 	LOCK_BUFFER(tcm_hcd->report.buffer);
+@@ -161,7 +163,7 @@
+ 
+ 	UNLOCK_BUFFER(tcm_hcd->report.buffer);
+ 
+-	report = false;
++	device_hcd->collecting = false;
+ 
+ exit:
+ 	UNLOCK_BUFFER(device_hcd->report);
+@@ -238,6 +240,16 @@
+ 	return 0;
+ }
+ 
++static struct syna_tcm_hcd *device_begin_io(struct file *filp)
++{
++	mutex_lock(&device_lifetime_lock);
++	if (device_owner != filp) {
++		mutex_unlock(&device_lifetime_lock);
++		return NULL;
++	}
++	return device_hcd->tcm_hcd;
++}
++
+ #ifdef HAVE_UNLOCKED_IOCTL
+ static long device_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ #else
+@@ -246,8 +258,11 @@
+ #endif
+ {
+ 	int retval;
+-	struct syna_tcm_hcd *tcm_hcd = device_hcd->tcm_hcd;
++	struct syna_tcm_hcd *tcm_hcd;
+ 
++	tcm_hcd = device_begin_io(filp);
++	if (!tcm_hcd)
++		return -ENODEV;
+ 	mutex_lock(&tcm_hcd->extif_mutex);
+ 
+ 	retval = 0;
+@@ -287,6 +302,7 @@
+ 	}
+ 
+ 	mutex_unlock(&tcm_hcd->extif_mutex);
++	mutex_unlock(&device_lifetime_lock);
+ 
+ 	return retval;
+ }
+@@ -300,11 +316,14 @@
+ 		size_t count, loff_t *f_pos)
+ {
+ 	int retval;
+-	struct syna_tcm_hcd *tcm_hcd = device_hcd->tcm_hcd;
++	struct syna_tcm_hcd *tcm_hcd;
+ 
+ 	if (count == 0)
+ 		return 0;
+ 
++	tcm_hcd = device_begin_io(filp);
++	if (!tcm_hcd)
++		return -ENODEV;
+ 	mutex_lock(&tcm_hcd->extif_mutex);
+ 
+ 	LOCK_BUFFER(device_hcd->resp);
+@@ -366,6 +385,7 @@
+ 
+ exit:
+ 	mutex_unlock(&tcm_hcd->extif_mutex);
++	mutex_unlock(&device_lifetime_lock);
+ 
+ 	return retval;
+ }
+@@ -374,11 +394,14 @@
+ 		size_t count, loff_t *f_pos)
+ {
+ 	int retval;
+-	struct syna_tcm_hcd *tcm_hcd = device_hcd->tcm_hcd;
++	struct syna_tcm_hcd *tcm_hcd;
+ 
+ 	if (count == 0)
+ 		return 0;
+ 
++	tcm_hcd = device_begin_io(filp);
++	if (!tcm_hcd)
++		return -ENODEV;
+ 	mutex_lock(&tcm_hcd->extif_mutex);
+ 
+ 	LOCK_BUFFER(device_hcd->out);
+@@ -454,41 +477,33 @@
+ 
+ exit:
+ 	mutex_unlock(&tcm_hcd->extif_mutex);
++	mutex_unlock(&device_lifetime_lock);
+ 
+ 	return retval;
+ }
+ 
+ static int device_open(struct inode *inp, struct file *filp)
+ {
+-	int retval;
+-	struct syna_tcm_hcd *tcm_hcd = device_hcd->tcm_hcd;
+-
+-	mutex_lock(&tcm_hcd->extif_mutex);
+-
+-	if (device_hcd->ref_count < 1) {
+-		device_hcd->ref_count++;
+-		retval = 0;
+-	} else {
+-		retval = -EACCES;
+-	}
+-
+-	mutex_unlock(&tcm_hcd->extif_mutex);
+-
+-	return retval;
+-}
+-
+-static int device_release(struct inode *inp, struct file *filp)
+-{
+-	struct syna_tcm_hcd *tcm_hcd = device_hcd->tcm_hcd;
+-
+-	mutex_lock(&tcm_hcd->extif_mutex);
+-
+-	if (device_hcd->ref_count)
+-		device_hcd->ref_count--;
+-
+-	mutex_unlock(&tcm_hcd->extif_mutex);
+-
+-	return 0;
++	int retval = 0;
++
++	mutex_lock(&device_lifetime_lock);
++	if (!smp_load_acquire(&device_online) || inp->i_cdev != device_hcd->char_dev)
++		retval = -ENODEV;
++	else if (device_owner)
++		retval = -EACCES;
++	else
++		device_owner = filp;
++	mutex_unlock(&device_lifetime_lock);
++	return retval;
++}
++
++static int device_release(struct inode *inp, struct file *filp)
++{
++	mutex_lock(&device_lifetime_lock);
++	if (device_owner == filp)
++		device_owner = NULL;
++	mutex_unlock(&device_lifetime_lock);
++	return 0;
+ }
+ 
+ static char *device_devnode(struct device *dev, umode_t *mode)
+@@ -585,12 +600,19 @@
+ 	device_hcd->dev_num = dev_num;
+ 	tcm_hcd->tp_dev_num = dev_num;
+ 
+-	cdev_init(&device_hcd->char_dev, &device_fops);
+-
+-	retval = cdev_add(&device_hcd->char_dev, dev_num, 1);
++	/* The final cdev reference can be dropped after device_hcd is gone. */
++	device_hcd->char_dev = cdev_alloc();
++	if (!device_hcd->char_dev) {
++		retval = -ENOMEM;
++		goto err_add_chardev;
++	}
++	device_hcd->char_dev->owner = THIS_MODULE;
++	device_hcd->char_dev->ops = &device_fops;
++	retval = cdev_add(device_hcd->char_dev, dev_num, 1);
+ 	if (retval < 0) {
+ 		LOGE(tcm_hcd->pdev->dev.parent,
+ 				"Failed to add char device\n");
++		kobject_put(&device_hcd->char_dev->kobj);
+ 		goto err_add_chardev;
+ 	}
+ 
+@@ -627,13 +649,17 @@
+ 		}
+ 	} */
+ 
++	/* Init runs under the module pool lock. I/O can enter the pool on
++	 * reset, so publish without taking the I/O lock in reverse order.
++	 */
++	smp_store_release(&device_online, true);
+ 	return 0;
+ 
+ err_create_device:
+ 	class_destroy(device_hcd->class);
+ 
+ err_create_class:
+-	cdev_del(&device_hcd->char_dev);
++	cdev_del(device_hcd->char_dev);
+ 
+ err_add_chardev:
+ 	unregister_chrdev_region(dev_num, 1);
+@@ -655,11 +681,16 @@
+ 	if (!device_hcd)
+ 		goto exit;
+ 
++	mutex_lock(&device_lifetime_lock);
++	WRITE_ONCE(device_online, false);
++	device_owner = NULL;
++	mutex_unlock(&device_lifetime_lock);
++
+ 	device_destroy(device_hcd->class, device_hcd->dev_num);
+ 
+ 	class_destroy(device_hcd->class);
+ 
+-	cdev_del(&device_hcd->char_dev);
++	cdev_del(device_hcd->char_dev);
+ 
+ 	unregister_chrdev_region(device_hcd->dev_num, 1);
+ 
+@@ -671,7 +702,6 @@
+ 	device_hcd = NULL;
+ 
+ exit:
+-	complete(&device_remove_complete);
+ 
+ 	return 0;
+ }
+@@ -711,8 +741,6 @@
+ {
+ 	syna_tcm_add_module(&device_module, false);
+ 
+-	wait_for_completion(&device_remove_complete);
+-
+ 	return;
+ }
+ 
+diff --git a/drivers/input/fingerprint/goodix_fod/gf_spi.h b/drivers/input/fingerprint/goodix_fod/gf_spi.h
+--- a/drivers/input/fingerprint/goodix_fod/gf_spi.h
++++ b/drivers/input/fingerprint/goodix_fod/gf_spi.h
+@@ -117,7 +117,6 @@
+ 
+ struct gf_dev {
+ 	dev_t devt;
+-	struct list_head device_entry;
+ #if defined(USE_SPI_BUS)
+ 	struct spi_device *spi;
+ #elif defined(USE_PLATFORM_BUS)
+@@ -127,8 +126,8 @@
+ 	struct clk *iface_clk;
+ 
+ 	struct input_dev *input;
+-	/* buffer is NULL unless this device is open (users > 0) */
+-	unsigned users;
++	struct file *owner;
++	bool irq_wake;
+ 	signed irq_gpio;
+ 	signed reset_gpio;
+ 	signed pwr_gpio;
+diff --git a/drivers/input/fingerprint/goodix_fod/platform.c b/drivers/input/fingerprint/goodix_fod/platform.c
+--- a/drivers/input/fingerprint/goodix_fod/platform.c
++++ b/drivers/input/fingerprint/goodix_fod/platform.c
+@@ -32,7 +32,7 @@
+ 
+ 	if (!gpio_is_valid(gf_dev->pwr_gpio)) {
+ 		pr_info("PWR GPIO is invalid.\n");
+-		return -EPERM;
++		return gf_dev->pwr_gpio < 0 ? gf_dev->pwr_gpio : -EINVAL;
+ 	}
+ #endif
+ 	/*get reset resource */
+@@ -41,7 +41,7 @@
+ 
+ 	if (!gpio_is_valid(gf_dev->reset_gpio)) {
+ 		pr_info("RESET GPIO is invalid.\n");
+-		return -EPERM;
++		return gf_dev->reset_gpio < 0 ? gf_dev->reset_gpio : -EINVAL;
+ 	}
+ 	pr_info("gf::gpio-reset:%d\n", gf_dev->reset_gpio);
+ 
+@@ -52,7 +52,7 @@
+ 
+ 	if (!gpio_is_valid(gf_dev->irq_gpio)) {
+ 		pr_info("IRQ GPIO is invalid.\n");
+-		return -EPERM;
++		return gf_dev->irq_gpio < 0 ? gf_dev->irq_gpio : -EINVAL;
+ 	}
+ 
+ 	return 0;
+diff --git a/drivers/input/fingerprint/goodix_fod/gf_spi.c b/drivers/input/fingerprint/goodix_fod/gf_spi.c
+--- a/drivers/input/fingerprint/goodix_fod/gf_spi.c
++++ b/drivers/input/fingerprint/goodix_fod/gf_spi.c
+@@ -74,16 +74,6 @@
+ 
+ #define MI_FP_3V
+ static struct regulator *p_3v0_vreg = NULL;
+-static int disable_regulator_3V0(struct regulator *vreg);
+-static int enable_regulator_3V0(struct device *dev,struct regulator **pp_vreg);
+-
+-static int disable_regulator_3V0(struct regulator *vreg)
+-{
+-	devm_regulator_put(vreg);
+-	vreg = NULL;
+-	return 0;
+-}
+-
+ static int enable_regulator_3V0(struct device *dev, struct regulator **pp_vreg)
+ {
+ 	int rc = 0;
+@@ -123,8 +113,6 @@
+ 
+ static int SPIDEV_MAJOR;
+ 
+-static DECLARE_BITMAP(minors, N_SPI_MINORS);
+-static LIST_HEAD(device_list);
+ static DEFINE_MUTEX(device_list_lock);
+ static struct wakeup_source *fp_wakelock = NULL;
+ static struct gf_dev gf;
+@@ -413,7 +401,7 @@
+ 	}
+ }
+ 
+-static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++static long gf_ioctl_locked(struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+ 	struct gf_dev *gf_dev = &gf;
+ 	struct gf_key gf_key;
+@@ -582,6 +570,16 @@
+ 	return retval;
+ }
+ 
++static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	long ret;
++
++	mutex_lock(&device_list_lock);
++	ret = gf.owner == filp ? gf_ioctl_locked(filp, cmd, arg) : -ENODEV;
++	mutex_unlock(&device_list_lock);
++	return ret;
++}
++
+ #ifdef CONFIG_COMPAT
+ static long gf_compat_ioctl(struct file *filp, unsigned int cmd,
+ 			    unsigned long arg)
+@@ -634,115 +632,78 @@
+ 
+ static int gf_open(struct inode *inode, struct file *filp)
+ {
+-	struct gf_dev *gf_dev;
+-	int status = -ENXIO;
+-	int rc = 0;
+-	int err = 0;
+-	mutex_lock(&device_list_lock);
+-	list_for_each_entry(gf_dev, &device_list, device_entry) {
+-		if (gf_dev->devt == inode->i_rdev) {
+-			pr_debug("Found\n");
+-			status = 0;
+-			break;
+-		}
+-	}
+-#ifdef CONFIG_FINGERPRINT_FP_VREG_CONTROL
+-	pr_info("Try to enable fp_vdd_vreg\n");
+-	gf_dev->vreg = regulator_get(&gf_dev->spi->dev, "fp_vdd_vreg");
+-
+-	if (gf_dev->vreg == NULL) {
+-		dev_err(&gf_dev->spi->dev,
+-			"fp_vdd_vreg regulator get failed!\n");
+-		mutex_unlock(&device_list_lock);
+-		return -EPERM;
+-	}
+-
+-	if (regulator_is_enabled(gf_dev->vreg)) {
+-		pr_info("fp_vdd_vreg is already enabled!\n");
+-	} else {
+-		rc = regulator_enable(gf_dev->vreg);
+-
+-		if (rc) {
+-			dev_err(&gf_dev->spi->dev,
+-				"error enabling fp_vdd_vreg!\n");
+-			regulator_put(gf_dev->vreg);
+-			gf_dev->vreg = NULL;
+-			mutex_unlock(&device_list_lock);
+-			return -EPERM;
+-		}
+-	}
+-
+-	pr_info("fp_vdd_vreg is enabled!\n");
+-#endif
+-
+-	if (status == 0) {
+-
+-#ifdef GF_PW_CTL
+-		rc = gpio_request(gf_dev->pwr_gpio, "goodix_pwr");
+-
+-		if (rc) {
+-			dev_err(&gf_dev->spi->dev,
+-				"Failed to request PWR GPIO. rc = %d\n", rc);
+-			mutex_unlock(&device_list_lock);
+-			err = -EPERM;
+-			goto open_error1;
+-		}
+-#endif
+-		rc = gpio_request(gf_dev->reset_gpio, "gpio-reset");
+-
+-		if (rc) {
+-			dev_err(&gf_dev->spi->dev,
+-				"Failed to request RESET GPIO. rc = %d\n", rc);
+-			mutex_unlock(&device_list_lock);
+-			err = -EPERM;
+-			goto open_error1;
+-		} else {
+-			dev_err(&gf_dev->spi->dev, "requestd RESET GPIO = %d\n",
+-				gf_dev->reset_gpio);
+-			gpio_direction_output(gf_dev->reset_gpio, 0);
+-		}
+-		rc = gpio_request(gf_dev->irq_gpio, "gpio-irq");
+-
+-		if (rc) {
+-			dev_err(&gf_dev->spi->dev,
+-				"Failed to request IRQ GPIO %d . rc = %d\n",
+-				gf_dev->irq_gpio, rc);
+-			mutex_unlock(&device_list_lock);
+-			err = -EPERM;
+-			goto open_error2;
+-		}
+-
+-		gpio_direction_input(gf_dev->irq_gpio);
+-		rc = request_threaded_irq(gf_dev->irq, NULL, gf_irq,
+-					  IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+-					  "gf", gf_dev);
+-
+-		if (!rc) {
+-			enable_irq_wake(gf_dev->irq);
+-			gf_dev->irq_enabled = 1;
+-			gf_disable_irq(gf_dev);
+-		} else {
+-			err = -EPERM;
+-			goto open_error3;
+-		}
+-
+-		gf_dev->users++;
+-		filp->private_data = gf_dev;
+-		nonseekable_open(inode, filp);
+-		pr_debug("Succeed to open device. irq = %d\n", gf_dev->irq);
+-	} else {
+-		pr_debug("No device for minor %d\n", iminor(inode));
+-	}
+-
+-	mutex_unlock(&device_list_lock);
+-	return status;
+-open_error3:
+-	gpio_free(gf_dev->irq_gpio);
+-open_error2:
+-	gpio_free(gf_dev->reset_gpio);
+-open_error1:
+-	return err;
+-}
++	struct gf_dev *gf_dev = &gf;
++	int rc;
++
++	mutex_lock(&device_list_lock);
++	if (!gf_dev->devt || gf_dev->devt != inode->i_rdev) {
++		rc = -ENXIO;
++		goto out;
++	}
++	if (gf_dev->owner) {
++		rc = -EBUSY;
++		goto out;
++	}
++
++#ifdef CONFIG_FINGERPRINT_FP_VREG_CONTROL
++	gf_dev->vreg = regulator_get(&gf_dev->spi->dev, "fp_vdd_vreg");
++	if (IS_ERR(gf_dev->vreg)) {
++		rc = PTR_ERR(gf_dev->vreg);
++		goto out;
++	}
++	rc = regulator_enable(gf_dev->vreg);
++	if (rc)
++		goto put_vreg;
++#endif
++#ifdef GF_PW_CTL
++	rc = gpio_request(gf_dev->pwr_gpio, "goodix_pwr");
++	if (rc)
++		goto disable_vreg;
++#endif
++	rc = gpio_request(gf_dev->reset_gpio, "gpio-reset");
++	if (rc)
++		goto free_power;
++	rc = gpio_direction_output(gf_dev->reset_gpio, 0);
++	if (rc)
++		goto free_reset;
++	rc = gpio_request(gf_dev->irq_gpio, "gpio-irq");
++	if (rc)
++		goto free_reset;
++	rc = gpio_direction_input(gf_dev->irq_gpio);
++	if (rc)
++		goto free_irq_gpio;
++
++	rc = request_threaded_irq(gf_dev->irq, NULL, gf_irq,
++				  IRQF_TRIGGER_RISING | IRQF_ONESHOT, "gf", gf_dev);
++	if (rc)
++		goto free_irq_gpio;
++	gf_dev->irq_wake = !enable_irq_wake(gf_dev->irq);
++	gf_dev->irq_enabled = 1;
++	gf_disable_irq(gf_dev);
++	gf_dev->owner = filp;
++	filp->private_data = gf_dev;
++	nonseekable_open(inode, filp);
++	goto out;
++
++free_irq_gpio:
++	gpio_free(gf_dev->irq_gpio);
++free_reset:
++	gpio_free(gf_dev->reset_gpio);
++free_power:
++#ifdef GF_PW_CTL
++	gpio_free(gf_dev->pwr_gpio);
++disable_vreg:
++#endif
++#ifdef CONFIG_FINGERPRINT_FP_VREG_CONTROL
++	regulator_disable(gf_dev->vreg);
++put_vreg:
++	regulator_put(gf_dev->vreg);
++	gf_dev->vreg = NULL;
++#endif
++out:
++	mutex_unlock(&device_list_lock);
++	return rc;
++}
+ 
+ #ifdef GF_FASYNC
+ static int gf_fasync(int fd, struct file *filp, int mode)
+@@ -755,45 +716,39 @@
+ }
+ #endif
+ 
+-static int gf_release(struct inode *inode, struct file *filp)
+-{
+-	struct gf_dev *gf_dev;
+-	int status = 0;
+-	pr_debug("%s\n", __func__);
+-	mutex_lock(&device_list_lock);
+-	gf_dev = filp->private_data;
+-	filp->private_data = NULL;
+-	/*
+-	 *Disable fp_vdd_vreg regulator
+-	 */
+-#ifdef CONFIG_FINGERPRINT_FP_VREG_CONTROL
+-	pr_info("disable fp_vdd_vreg!\n");
+-
+-	if (regulator_is_enabled(gf_dev->vreg)) {
+-		regulator_disable(gf_dev->vreg);
+-		regulator_put(gf_dev->vreg);
+-		gf_dev->vreg = NULL;
+-	}
+-#endif
+-	gf_dev->users--;
+-
+-	if (!gf_dev->users) {
+-		pr_debug("disble_irq. irq = %d\n", gf_dev->irq);
+-		gf_disable_irq(gf_dev);
+-		/*power off the sensor */
+-		gf_dev->device_available = 0;
+-		free_irq(gf_dev->irq, gf_dev);
+-		gpio_free(gf_dev->irq_gpio);
+-		gpio_free(gf_dev->reset_gpio);
+-		gf_power_off(gf_dev);
+-#ifdef GF_PW_CTL
+-		gpio_free(gf_dev->pwr_gpio);
+-#endif
+-	}
+-
+-	mutex_unlock(&device_list_lock);
+-	return status;
+-}
++/* A successful open owns the GPIOs and IRQ until close or device removal.
++ * A late close after rebind must not release the new owner's resources.
++ */
++static void gf_close_locked(struct gf_dev *gf_dev)
++{
++	if (!gf_dev->owner)
++		return;
++	gf_dev->owner = NULL;
++	if (gf_dev->irq_enabled)
++		gf_disable_irq(gf_dev);
++	if (gf_dev->irq_wake)
++		disable_irq_wake(gf_dev->irq);
++	gf_dev->irq_wake = false;
++	free_irq(gf_dev->irq, gf_dev);
++	gf_dev->device_available = 0;
++	gf_power_off(gf_dev);
++	gf_cleanup(gf_dev);
++#ifdef CONFIG_FINGERPRINT_FP_VREG_CONTROL
++	regulator_disable(gf_dev->vreg);
++	regulator_put(gf_dev->vreg);
++	gf_dev->vreg = NULL;
++#endif
++}
++
++static int gf_release(struct inode *inode, struct file *filp)
++{
++	mutex_lock(&device_list_lock);
++	if (gf.owner == filp)
++		gf_close_locked(&gf);
++	filp->private_data = NULL;
++	mutex_unlock(&device_list_lock);
++	return 0;
++}
+ 
+ static const struct file_operations gf_fops = {
+ 	.owner = THIS_MODULE,
+@@ -890,11 +845,15 @@
+ #endif
+ {
+ 	struct gf_dev *gf_dev = &gf;
+-	int status = -EINVAL;
+-	unsigned long minor;
+-	int i;
+-	/* Initialize the driver data */
+-	INIT_LIST_HEAD(&gf_dev->device_entry);
++	struct device *dev;
++	int status;
++	int i;
++
++	mutex_lock(&device_list_lock);
++	if (gf_dev->devt) {
++		mutex_unlock(&device_list_lock);
++		return -EBUSY;
++	}
+ #if defined(USE_SPI_BUS)
+ 	gf_dev->spi = spi;
+ #elif defined(USE_PLATFORM_BUS)
+@@ -910,130 +869,85 @@
+ 	INIT_WORK(&gf_dev->work, notification_work);
+ #endif
+ 
+-	if (gf_parse_dts(gf_dev)) {
+-		goto error_hw;
+-	}
+-
+-	/* If we can allocate a minor number, hook up this device.
+-	 * Reusing minors is fine so long as udev or mdev is working.
+-	 */
+-	mutex_lock(&device_list_lock);
+-	minor = find_first_zero_bit(minors, N_SPI_MINORS);
+-
+-	if (minor < N_SPI_MINORS) {
+-		struct device *dev;
+-		gf_dev->devt = MKDEV(SPIDEV_MAJOR, minor);
+-		dev = device_create(gf_class, &gf_dev->spi->dev, gf_dev->devt,
+-				    gf_dev, GF_DEV_NAME);
+-		status = IS_ERR(dev) ? PTR_ERR(dev) : 0;
+-	} else {
+-		dev_dbg(&gf_dev->spi->dev, "no minor number available!\n");
+-		status = -ENODEV;
+-		mutex_unlock(&device_list_lock);
+-		goto error_hw;
+-	}
+-
+-	if (status == 0) {
+-		set_bit(minor, minors);
+-		list_add(&gf_dev->device_entry, &device_list);
+-	} else {
+-		gf_dev->devt = 0;
+-	}
+-
+-	mutex_unlock(&device_list_lock);
+-
+-	if (status == 0) {
+-		/*input device subsystem */
+-		gf_dev->input = input_allocate_device();
+-
+-		if (gf_dev->input == NULL) {
+-			pr_err("%s, failed to allocate input device\n",
+-			       __func__);
+-			status = -ENOMEM;
+-			goto error_dev;
+-		}
+-
+-		for (i = 0; i < ARRAY_SIZE(maps); i++) {
+-			input_set_capability(gf_dev->input, maps[i].type,
+-					     maps[i].code);
+-		}
+-
+-		gf_dev->input->name = GF_INPUT_NAME;
+-		status = input_register_device(gf_dev->input);
+-
+-		if (status) {
+-			pr_err("failed to register input device\n");
+-			goto error_input;
+-		}
+-	}
+-	status = enable_regulator_3V0(&gf_dev->spi->dev,&p_3v0_vreg);
+-	if(status) {
+-		goto error_regulator;
+-	}
+-
++	status = gf_parse_dts(gf_dev);
++	if (status)
++		goto out;
++	gf_dev->irq = gf_irq_num(gf_dev);
++	if (gf_dev->irq < 0) {
++		status = gf_dev->irq;
++		goto out;
++	}
++
++	gf_dev->input = input_allocate_device();
++	if (!gf_dev->input) {
++		status = -ENOMEM;
++		goto out;
++	}
++	for (i = 0; i < ARRAY_SIZE(maps); i++)
++		input_set_capability(gf_dev->input, maps[i].type, maps[i].code);
++	gf_dev->input->name = GF_INPUT_NAME;
++	status = input_register_device(gf_dev->input);
++	if (status)
++		goto free_input;
++	status = enable_regulator_3V0(&gf_dev->spi->dev, &p_3v0_vreg);
++	if (status)
++		goto unregister_input;
++
+ #ifdef AP_CONTROL_CLK
+ 	pr_debug("Get the clk resource.\n");
+ 
+ 	/* Enable spi clock */
+-	if (gfspi_ioctl_clk_init(gf_dev)) {
+-		goto gfspi_probe_clk_init_failed;
+-	}
+-
+-	if (gfspi_ioctl_clk_enable(gf_dev)) {
+-		goto gfspi_probe_clk_enable_failed;
+-	}
++	status = gfspi_ioctl_clk_init(gf_dev);
++	if (status)
++		goto gfspi_probe_clk_init_failed;
++	status = gfspi_ioctl_clk_enable(gf_dev);
++	if (status)
++		goto gfspi_probe_clk_enable_failed;
+ 
+ 	spi_clock_set(gf_dev, 1000000);
+ #endif
+-#ifndef GOODIX_DRM_INTERFACE_WA
+-	gf_dev->notifier = goodix_noti_block;
+-	drm_register_client(&gf_dev->notifier);
+-#endif
+-	gf_dev->irq = gf_irq_num(gf_dev);
+-	/*fp_wakelock = wakeup_source_create("fp_wakelock");*/
+-	fp_wakelock = wakeup_source_register(&(gf_dev->spi->dev),
+-					     "fp_wakelock");
+-	if(fp_wakelock==NULL)
+-		goto error_wakelock;
+-	pr_debug("version V%d.%d.%02d\n", VER_MAJOR, VER_MINOR, PATCH_LEVEL);
+-	return status;
+-
+-error_wakelock:
+-	pr_debug("create fp wakelock failed.\n");
+-
+-
+-
+-#ifdef AP_CONTROL_CLK
+-gfspi_probe_clk_enable_failed:
+-	gfspi_ioctl_clk_uninit(gf_dev);
+-gfspi_probe_clk_init_failed:
+-#endif
+-error_regulator:
+-	disable_regulator_3V0(p_3v0_vreg);
+-
+-	input_unregister_device(gf_dev->input);
+-error_input:
+-
+-	if (gf_dev->input != NULL) {
+-		input_free_device(gf_dev->input);
+-	}
+-
+-error_dev:
+-
+-	if (gf_dev->devt != 0) {
+-		pr_debug("Err: status = %d\n", status);
+-		mutex_lock(&device_list_lock);
+-		list_del(&gf_dev->device_entry);
+-		device_destroy(gf_class, gf_dev->devt);
+-		clear_bit(MINOR(gf_dev->devt), minors);
+-		mutex_unlock(&device_list_lock);
+-	}
+-
+-error_hw:
+-	gf_cleanup(gf_dev);
+-	gf_dev->device_available = 0;
+-	return status;
+-}
++	fp_wakelock = wakeup_source_register(&gf_dev->spi->dev, "fp_wakelock");
++	if (!fp_wakelock) {
++		status = -ENOMEM;
++		goto error_wakelock;
++	}
++#ifndef GOODIX_DRM_INTERFACE_WA
++	gf_dev->notifier = goodix_noti_block;
++	drm_register_client(&gf_dev->notifier);
++#endif
++	/* Publish the single K9E sensor only after all resources are ready. */
++	gf_dev->devt = MKDEV(SPIDEV_MAJOR, 0);
++	dev = device_create(gf_class, &gf_dev->spi->dev, gf_dev->devt,
++			    gf_dev, GF_DEV_NAME);
++	if (!IS_ERR(dev)) {
++		mutex_unlock(&device_list_lock);
++		return 0;
++	}
++	status = PTR_ERR(dev);
++	gf_dev->devt = 0;
++#ifndef GOODIX_DRM_INTERFACE_WA
++	drm_unregister_client(&gf_dev->notifier);
++#endif
++	wakeup_source_unregister(fp_wakelock);
++	fp_wakelock = NULL;
++error_wakelock:
++#ifdef AP_CONTROL_CLK
++gfspi_probe_clk_enable_failed:
++	gfspi_ioctl_clk_uninit(gf_dev);
++gfspi_probe_clk_init_failed:
++#endif
++	regulator_disable(p_3v0_vreg);
++	p_3v0_vreg = NULL;
++unregister_input:
++	input_unregister_device(gf_dev->input);
++	goto out;
++free_input:
++	input_free_device(gf_dev->input);
++out:
++	gf_dev->input = NULL;
++	mutex_unlock(&device_list_lock);
++	return status;
++}
+ 
+ #if defined(USE_SPI_BUS)
+ static int gf_remove(struct spi_device *spi)
+@@ -1043,33 +957,21 @@
+ {
+ 	struct gf_dev *gf_dev = &gf;
+ 
+-	disable_regulator_3V0(p_3v0_vreg);
+-	/*wakeup_source_destroy(fp_wakelock);*/
+-	wakeup_source_unregister(fp_wakelock);
+-	fp_wakelock = NULL;
+-	/* make sure ops on existing fds can abort cleanly */
+-	if (gf_dev->irq) {
+-		free_irq(gf_dev->irq, gf_dev);
+-	}
+-
+-	if (gf_dev->input != NULL) {
+-		input_unregister_device(gf_dev->input);
+-	}
+-
+-	input_free_device(gf_dev->input);
+-	/* prevent new opens */
+-	mutex_lock(&device_list_lock);
+-	list_del(&gf_dev->device_entry);
+-	device_destroy(gf_class, gf_dev->devt);
+-	clear_bit(MINOR(gf_dev->devt), minors);
+-
+-	if (gf_dev->users == 0) {
+-		gf_cleanup(gf_dev);
+-	}
+-#ifndef GOODIX_DRM_INTERFACE_WA
+-	drm_unregister_client(&gf_dev->notifier);
+-#endif
+-	mutex_unlock(&device_list_lock);
++	mutex_lock(&device_list_lock);
++	device_destroy(gf_class, gf_dev->devt);
++	gf_dev->devt = 0;
++	gf_close_locked(gf_dev);
++#ifndef GOODIX_DRM_INTERFACE_WA
++	drm_unregister_client(&gf_dev->notifier);
++	cancel_work_sync(&gf_dev->work);
++#endif
++	wakeup_source_unregister(fp_wakelock);
++	fp_wakelock = NULL;
++	input_unregister_device(gf_dev->input);
++	gf_dev->input = NULL;
++	regulator_disable(p_3v0_vreg);
++	p_3v0_vreg = NULL;
++	mutex_unlock(&device_list_lock);
+ 	return 0;
+ }
+ 
+@@ -1111,42 +1013,47 @@
+ 	gf_class = class_create(THIS_MODULE, CLASS_NAME);
+ 
+ 	if (IS_ERR(gf_class)) {
+-		unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
++		unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
+ 		pr_warn("Failed to create class.\n");
+ 		return PTR_ERR(gf_class);
+ 	}
++#ifdef GF_NETLINK_ENABLE
++	if (netlink_init()) {
++		status = -ENODEV;
++		goto destroy_class;
++	}
++#endif
+ #if defined(USE_PLATFORM_BUS)
+ 	status = platform_driver_register(&gf_driver);
+ #elif defined(USE_SPI_BUS)
+ 	status = spi_register_driver(&gf_driver);
+ #endif
+ 
+-	if (status < 0) {
+-		class_destroy(gf_class);
+-		unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
+-		pr_warn("Failed to register SPI driver.\n");
+-	}
+-#ifdef GF_NETLINK_ENABLE
+-	netlink_init();
+-#endif
+-	pr_debug("goodix status = 0x%x\n", status);
+-	return 0;
++	if (!status)
++		return 0;
++#ifdef GF_NETLINK_ENABLE
++	netlink_exit();
++destroy_class:
++#endif
++	class_destroy(gf_class);
++	unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
++	return status;
+ }
+ 
+ module_init(gf_init);
+ 
+ static void __exit gf_exit(void)
+ {
+-#ifdef GF_NETLINK_ENABLE
+-	netlink_exit();
+-#endif
+ #if defined(USE_PLATFORM_BUS)
+ 	platform_driver_unregister(&gf_driver);
+ #elif defined(USE_SPI_BUS)
+ 	spi_unregister_driver(&gf_driver);
+ #endif
+-	class_destroy(gf_class);
+-	unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
++#ifdef GF_NETLINK_ENABLE
++	netlink_exit();
++#endif
++	class_destroy(gf_class);
++	unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
+ }
+ 
+ module_exit(gf_exit);
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c
+@@ -141,7 +141,6 @@
+ };
+ 
+ struct touch_hcd {
+-	bool irq_wake;
+ 	bool init_touch_ok;
+ 	bool suspend_touch;
+ 	unsigned char *prev_status;
+@@ -1453,10 +1452,10 @@
+ 	touch_hcd->suspend_touch = true;
+ 
+ 	if (tcm_hcd->wakeup_gesture_enabled) {
+-		if (!touch_hcd->irq_wake) {
+-			enable_irq_wake(tcm_hcd->irq);
+-			touch_hcd->irq_wake = true;
+-		}
++		mutex_lock(&tcm_hcd->irq_en_mutex);
++		if (tcm_hcd->irq_requested && !tcm_hcd->irq_wake)
++			tcm_hcd->irq_wake = !enable_irq_wake(tcm_hcd->irq);
++		mutex_unlock(&tcm_hcd->irq_en_mutex);
+ 
+ 		touch_hcd->suspend_touch = false;
+ 
+@@ -1513,12 +1512,12 @@
+ 
+ 	touch_hcd->suspend_touch = false;
+ 
+-	if (tcm_hcd->wakeup_gesture_enabled) {
+-		if (touch_hcd->irq_wake) {
+-			disable_irq_wake(tcm_hcd->irq);
+-			touch_hcd->irq_wake = false;
+-		}
+-
++	mutex_lock(&tcm_hcd->irq_en_mutex);
++	if (tcm_hcd->irq_wake && !disable_irq_wake(tcm_hcd->irq))
++		tcm_hcd->irq_wake = false;
++	mutex_unlock(&tcm_hcd->irq_en_mutex);
++
++	if (tcm_hcd->wakeup_gesture_enabled) {
+ 		LOGN(tcm_hcd->pdev->dev.parent, "clear DC_IN_WAKEUP_GESTURE_MODE\n");
+ 		retval = tcm_hcd->set_dynamic_config(tcm_hcd,
+ 				DC_IN_WAKEUP_GESTURE_MODE,

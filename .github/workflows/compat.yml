@@ -49,6 +49,8 @@ jobs:
         run: |
           gcc -std=gnu11 -Wall -Wextra -Werror tests/compat.c -o "$RUNNER_TEMP/compat"
           "$RUNNER_TEMP/compat"
+          gcc -std=gnu11 -Wall -Wextra -Werror tests/ufs.c -o "$RUNNER_TEMP/ufs"
+          "$RUNNER_TEMP/ufs"
 
       - name: Fetch the exact 5.4.302 baseline
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -61,10 +63,12 @@ jobs:
       - name: Prepare the isolated source tree
         run: |
           set -euo pipefail
-          for change in display-thermal embms-linkage infrared wlan; do
+          for change in display-thermal embms-linkage infrared wlan ufs-health touch-fod panel charger media; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 tests/display_thermal.py kernel
+          python3 -B tests/touch_lifecycle.py kernel
+          python3 -B tests/media_route.py kernel
           test ! -e kernel/drivers/zijin
           cp -R drivers/zijin kernel/drivers/
           printf '\nobj-y += zijin/\n' >> kernel/drivers/Makefile
@@ -132,10 +136,11 @@ jobs:
           grep -Fx "CONFIG_CNSS_QCA${RADIO}=y" out/.config
           test "$(grep -Ec '^CONFIG_CNSS_QCA(6750|6490)=y$' out/.config)" = 1
           grep -Fx "CONFIG_DRM_MSM_LAHAINA_TECHPACK=$linkage" out/.config
-          for opt in HID_AKSYS_QRD USB_F_DTP; do
+          for opt in HID_AKSYS_QRD USB_F_DTP QTI_BATTERY_CHARGER; do
             grep -Fx "CONFIG_$opt=m" out/.config
           done
-          for opt in ARCH_KEEP_MEMBLOCK QCOM_SMEM MODVERSIONS NETFILTER POWER_RESET_MSM AKSYS_QRD_FF INPUT_FF_MEMLESS; do
+          for opt in ARCH_KEEP_MEMBLOCK QCOM_SMEM MODVERSIONS NETFILTER POWER_RESET_MSM AKSYS_QRD_FF INPUT_FF_MEMLESS \
+                     SCSI_UFSHCD_QTI PROC_FS OF TREE_SRCU ZIJIN_K8_CHARGER BQ_FG_1S BQ_FUEL_GAUGE; do
             grep -Fx "CONFIG_$opt=y" out/.config
           done
           cp out/.config report/zijin.config
@@ -143,6 +148,7 @@ jobs:
           git rev-parse HEAD > report/overlay-commit.txt
 
       - name: Build Image and modules without loading them
+        id: build
         run: |
           set -euo pipefail
           make -C kernel O="$PWD/out" -j"$(nproc)" drivers/zijin/ 2>&1 | tee report/candidates.log
@@ -155,20 +161,42 @@ jobs:
             exit 1
           fi
           cp out/Module.symvers out/modules.builtin out/include/config/kernel.release report/
+          sha256sum out/arch/arm64/boot/Image out/System.map out/Module.symvers > report/kernel.sha256
 
       - name: Verify real imports, exports and interface markers
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           /usr/bin/python3 tests/verify_modules.py out "$PROFILE" | tee report/verification.json
           (cd out/drivers/zijin && sha256sum *.ko) > report/modules.sha256
 
       - name: Check wireless and infrared paths
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           /usr/bin/python3 tests/wlan.py kernel out --radio "$RADIO" | tee report/wlan.json
           /usr/bin/python3 tests/infrared.py kernel out | tee report/infrared.log
 
+      - name: Check panel paths and K9E command tables
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -B tests/panel.py kernel out | tee report/panel.log
+
+      - name: Verify K8 power supply requests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -B tests/charger.py kernel out | tee report/charger.json
+
+      - name: Inspect camera and audio modules and device trees
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -B tests/media.py out | tee report/media.json
+
       - name: Verify all loadable modules and the complete stock inventory
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
           /usr/bin/python3 tests/verify_inventory.py out "$PROFILE" "$RADIO" > report/inventory.json

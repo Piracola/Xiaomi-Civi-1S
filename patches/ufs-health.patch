@@ -1,0 +1,592 @@
+--- a/drivers/scsi/ufs/ufshcd.c
++++ b/drivers/scsi/ufs/ufshcd.c
+@@ -41,6 +41,8 @@
+ #include <linux/devfreq.h>
+ #include <linux/nls.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/zijin_ufs.h>
+ #include <linux/bitfield.h>
+ #include <linux/blk-pm.h>
+ #include <asm/unaligned.h>
+@@ -160,6 +162,73 @@
+ 	UFSHCD_CMD_PER_LUN	= 32,
+ 	UFSHCD_CAN_QUEUE	= 32,
+ };
++
++/*
++ * The embedded controller alone feeds the read-only Xiaomi diagnostics.
++ * Keep no HBA pointer and leave struct ufs_hba's layout unchanged. IRQ and
++ * worker paths only record a fixed message after a real event.
++ */
++static DEFINE_SPINLOCK(zijin_history_lock);
++static struct {
++	bool active;
++	unsigned int host_no;
++	unsigned int next;
++	u64 count;
++	char entries[ZIJIN_UFS_ERROR_DEPTH][ZIJIN_UFS_ERROR_SIZE];
++} zijin_history;
++
++static void zijin_history_start(struct ufs_hba *hba)
++{
++	struct device_node *np = hba->dev->of_node;
++	unsigned long flags;
++
++	if (!np || !of_device_is_compatible(np, "qcom,ufshc") ||
++	    of_alias_get_id(np, "ufshc") != 1)
++		return;
++	spin_lock_irqsave(&zijin_history_lock, flags);
++	memset(&zijin_history, 0, sizeof(zijin_history));
++	zijin_history.host_no = hba->host->host_no;
++	zijin_history.active = true;
++	spin_unlock_irqrestore(&zijin_history_lock, flags);
++}
++
++static void zijin_history_stop(struct ufs_hba *hba)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&zijin_history_lock, flags);
++	if (zijin_history.host_no == hba->host->host_no)
++		zijin_history.active = false;
++	spin_unlock_irqrestore(&zijin_history_lock, flags);
++}
++
++static void zijin_record_error(struct ufs_hba *hba, const char *reason)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&zijin_history_lock, flags);
++	if (zijin_history.active && zijin_history.host_no == hba->host->host_no) {
++		strscpy(zijin_history.entries[zijin_history.next], reason,
++			ZIJIN_UFS_ERROR_SIZE);
++		zijin_history.next = (zijin_history.next + 1) % ZIJIN_UFS_ERROR_DEPTH;
++		zijin_history.count++;
++	}
++	spin_unlock_irqrestore(&zijin_history_lock, flags);
++}
++
++#ifdef CONFIG_SCSI_UFSHCD_QTI
++/* ufshcd_intr already serializes these counter updates with host_lock. */
++static void zijin_count_errors(u32 *counts, u32 *total, unsigned long bits,
++			       unsigned int count)
++{
++	unsigned int i;
++
++	for_each_set_bit(i, &bits, count) {
++		counts[i]++;
++		(*total)++;
++	}
++}
++#endif
+ 
+ /* UFSHCD states */
+ enum {
+@@ -2220,6 +2289,8 @@
+ 	hba->active_uic_cmd = NULL;
+ 	spin_unlock_irqrestore(hba->host->host_lock, flags);
+ 
++	if (ret)
++		zijin_record_error(hba, "wait_for_uic_cmd_fail\n");
+ 	return ret;
+ }
+ 
+@@ -2847,6 +2918,9 @@
+ 		ufshcd_outstanding_req_clear(hba, lrbp->task_tag);
+ 	}
+ 
++	/* As in MiCode, exclude successfully cleared command timeouts. */
++	if (err && err != -EAGAIN)
++		zijin_record_error(hba, "wait_for_dev_cmd_fail\n");
+ 	return err;
+ }
+ 
+@@ -3552,6 +3626,227 @@
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_SCSI_UFSHCD_QTI
++/* The UFS sysfs readers use the same serialized, read-only query path. */
++static int zijin_read_prefix(struct ufs_hba *hba, enum desc_idn id,
++			     u8 *dst, size_t size)
++{
++	u8 desc[QUERY_DESC_MAX_SIZE] = {};
++	int len = sizeof(desc);
++	int ret;
++
++	ret = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
++					    id, 0, 0, desc, &len);
++	if (ret)
++		return ret < 0 ? ret : -EIO;
++	if (len < QUERY_DESC_HDR_SIZE || len > QUERY_DESC_MAX_SIZE ||
++	    desc[0] > len || desc[0] < size || desc[1] != id)
++		return -EPROTO;
++	memcpy(dst, desc, size);
++	return 0;
++}
++
++static int zijin_read_product(struct ufs_hba *hba, u8 index, u8 serial_index,
++			      char *dst, size_t size)
++{
++	u8 *str = NULL;
++	int ret;
++
++	if (!index || index == serial_index)
++		return -ENODATA;
++	ret = ufshcd_read_string_desc(hba, index, &str, SD_ASCII_STD);
++	if (ret > 0 && str && *str) {
++		ret = strscpy(dst, (char *)str, size);
++		if (ret >= 0)
++			ret = 0;
++	} else if (ret >= 0) {
++		ret = -ENODATA;
++	}
++	kfree(str);
++	return ret;
++}
++
++static int zijin_collect_info(struct ufs_hba *hba, enum zijin_ufs_page page,
++			      struct zijin_ufs_info *info)
++{
++	u8 geometry[GEOMETRY_DESC_PARAM_DEV_CAP + sizeof(u64)];
++	const u8 *d = info->desc;
++	int ret;
++
++	if (page == ZIJIN_UFS_HEALTH)
++		return zijin_read_prefix(hba, QUERY_DESC_IDN_HEALTH, info->desc,
++					 HEALTH_DESC_PARAM_LIFE_TIME_EST_B + 1);
++
++	BUILD_BUG_ON(sizeof(info->desc) != DEVICE_DESC_PARAM_PRDCT_REV + 1);
++	ret = zijin_read_prefix(hba, QUERY_DESC_IDN_DEVICE, info->desc,
++				 sizeof(info->desc));
++	if (ret || page == ZIJIN_UFS_DEVICE)
++		return ret;
++
++	ret = zijin_read_prefix(hba, QUERY_DESC_IDN_GEOMETRY, geometry,
++				 sizeof(geometry));
++	if (ret)
++		return ret;
++	info->sectors = get_unaligned_be64(geometry + GEOMETRY_DESC_PARAM_DEV_CAP);
++
++	ret = zijin_read_product(hba, d[DEVICE_DESC_PARAM_PRDCT_NAME],
++				  d[DEVICE_DESC_PARAM_SN], info->model,
++				  sizeof(info->model));
++	if (ret)
++		return ret;
++	return zijin_read_product(hba, d[DEVICE_DESC_PARAM_PRDCT_REV],
++				  d[DEVICE_DESC_PARAM_SN], info->revision,
++				  sizeof(info->revision));
++}
++
++static int zijin_ufs_snapshot(struct ufs_hba *hba, struct zijin_ufs_status *s)
++{
++	const struct ufs_stats *stats = &hba->ufs_stats;
++	unsigned long flags;
++	unsigned int i, index;
++
++	spin_lock_irqsave(hba->host->host_lock, flags);
++	s->outstanding_tasks = READ_ONCE(hba->outstanding_tasks);
++	s->outstanding_reqs = READ_ONCE(hba->outstanding_reqs);
++	s->capabilities = READ_ONCE(hba->capabilities);
++	s->nutrs = READ_ONCE(hba->nutrs);
++	s->nutmrs = READ_ONCE(hba->nutmrs);
++	s->ufs_version = READ_ONCE(hba->ufs_version);
++	s->irq = READ_ONCE(hba->irq);
++	s->auto_bkops_enabled = READ_ONCE(hba->auto_bkops_enabled);
++	s->ufshcd_state = READ_ONCE(hba->ufshcd_state);
++	s->clk_state = READ_ONCE(hba->clk_gating.state);
++	s->eh_flags = READ_ONCE(hba->eh_flags);
++	s->intr_mask = READ_ONCE(hba->intr_mask);
++	s->ee_ctrl_mask = READ_ONCE(hba->ee_ctrl_mask);
++	s->errors = READ_ONCE(hba->errors);
++	s->uic_error = READ_ONCE(hba->uic_error);
++	s->saved_err = READ_ONCE(hba->saved_err);
++	s->saved_uic_err = READ_ONCE(hba->saved_uic_err);
++	s->power_mode_change_cnt = READ_ONCE(stats->power_mode_change_cnt);
++	s->hibern8_exit_cnt = READ_ONCE(stats->hibern8_exit_cnt);
++	s->pa_err_cnt_total = READ_ONCE(stats->pa_err_cnt_total);
++	s->pa_lane_0_err_cnt = stats->pa_err_cnt[UFS_EC_PA_LANE_0];
++	s->pa_lane_1_err_cnt = stats->pa_err_cnt[UFS_EC_PA_LANE_1];
++	s->pa_line_reset_err_cnt = stats->pa_err_cnt[UFS_EC_PA_LINE_RESET];
++	s->dl_err_cnt_total = READ_ONCE(stats->dl_err_cnt_total);
++	s->dl_nac_received_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_NAC_RECEIVED];
++	s->dl_tcx_replay_timer_expired_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_TCx_REPLAY_TIMER_EXPIRED];
++	s->dl_afcx_request_timer_expired_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_AFCx_REQUEST_TIMER_EXPIRED];
++	s->dl_fcx_protection_timer_expired_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_FCx_PROTECT_TIMER_EXPIRED];
++	s->dl_crc_err_cnt = stats->dl_err_cnt[UFS_EC_DL_CRC_ERROR];
++	s->dll_rx_buffer_overflow_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_RX_BUFFER_OVERFLOW];
++	s->dl_max_frame_length_exceeded_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_MAX_FRAME_LENGTH_EXCEEDED];
++	s->dl_wrong_sequence_number_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_WRONG_SEQUENCE_NUMBER];
++	s->dl_afc_frame_syntax_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_AFC_FRAME_SYNTAX_ERROR];
++	s->dl_nac_frame_syntax_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_NAC_FRAME_SYNTAX_ERROR];
++	s->dl_eof_syntax_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_EOF_SYNTAX_ERROR];
++	s->dl_frame_syntax_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_FRAME_SYNTAX_ERROR];
++	s->dl_bad_ctrl_symbol_type_err_cnt =
++		stats->dl_err_cnt[UFS_EC_DL_BAD_CTRL_SYMBOL_TYPE];
++	s->dl_pa_init_err_cnt = stats->dl_err_cnt[UFS_EC_DL_PA_INIT_ERROR];
++	s->dl_pa_error_ind_received =
++		stats->dl_err_cnt[UFS_EC_DL_PA_ERROR_IND_RECEIVED];
++	s->dme_err_cnt = READ_ONCE(stats->dme_err_cnt);
++	spin_unlock_irqrestore(hba->host->host_lock, flags);
++
++	spin_lock_irqsave(&zijin_history_lock, flags);
++	if (!zijin_history.active || zijin_history.host_no != hba->host->host_no) {
++		spin_unlock_irqrestore(&zijin_history_lock, flags);
++		return -ENODEV;
++	}
++	s->error_count = zijin_history.count;
++	index = zijin_history.next;
++	for (i = 0; i < ZIJIN_UFS_ERROR_DEPTH && i < s->error_count; i++) {
++		index = index ? index - 1 : ZIJIN_UFS_ERROR_DEPTH - 1;
++		strscpy(s->reasons[i], zijin_history.entries[index],
++			sizeof(s->reasons[i]));
++	}
++	spin_unlock_irqrestore(&zijin_history_lock, flags);
++	return 0;
++}
++
++/*
++ * Resolve Yupik's embedded UFS alias on each read. A device reference keeps
++ * the platform device alive, while its lock excludes probe, unbind and
++ * shutdown. Never hand the controller or a SCSI device to a client.
++ */
++int zijin_ufs_read_info(enum zijin_ufs_page page, struct zijin_ufs_info *info)
++{
++	struct platform_device *pdev;
++	struct device_node *np;
++	struct scsi_device *sdev;
++	struct ufs_hba *hba;
++	struct device *dev;
++	unsigned long flags;
++	bool ready;
++	int ret = -ENODEV;
++
++	if (!info || (page != ZIJIN_UFS_HEALTH && page != ZIJIN_UFS_DEVICE &&
++		      page != ZIJIN_UFS_SUMMARY && page != ZIJIN_UFS_STATUS))
++		return -EINVAL;
++	memset(info, 0, sizeof(*info));
++	np = of_find_node_by_path("ufshc1");
++	if (!np)
++		return -ENODEV;
++	pdev = of_device_is_compatible(np, "qcom,ufshc") ?
++		of_find_device_by_node(np) : NULL;
++	of_node_put(np);
++	if (!pdev)
++		return -ENODEV;
++	dev = &pdev->dev;
++	device_lock(dev);
++	if (!dev->driver || strcmp(dev->driver->name, "ufshcd-qcom"))
++		goto out_unlock;
++	hba = dev_get_drvdata(dev);
++	if (!hba || !hba->is_powered || hba->is_sys_suspended ||
++	    ufshcd_is_shutdown_ongoing(hba))
++		goto out_unlock;
++
++	/* Software counters must not issue I/O or wake a sleeping device. */
++	if (page == ZIJIN_UFS_STATUS) {
++		ret = zijin_ufs_snapshot(hba, &info->status);
++		goto out_unlock;
++	}
++
++	/* A normal LU appears only after asynchronous host setup. */
++	sdev = scsi_device_lookup(hba->host, 0, 0, 0);
++	if (!sdev)
++		goto out_unlock;
++	if (!scsi_device_online(sdev))
++		goto out_scsi;
++	ret = pm_runtime_get_sync(dev);
++	if (ret < 0) {
++		pm_runtime_put_noidle(dev);
++		goto out_scsi;
++	}
++	spin_lock_irqsave(hba->host->host_lock, flags);
++	ready = hba->ufshcd_state == UFSHCD_STATE_OPERATIONAL &&
++		!ufshcd_eh_in_progress(hba) && !hba->pm_op_in_progress;
++	spin_unlock_irqrestore(hba->host->host_lock, flags);
++	ret = ready ? zijin_collect_info(hba, page, info) : -EBUSY;
++	pm_runtime_put_sync(dev);
++out_scsi:
++	scsi_device_put(sdev);
++out_unlock:
++	device_unlock(dev);
++	put_device(dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(zijin_ufs_read_info);
++#endif
++
+ /**
+  * ufshcd_read_unit_desc_param - read the specified unit descriptor parameter
+  * @hba: Pointer to adapter instance
+@@ -4172,6 +4467,8 @@
+ 		ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_ENTER,
+ 								POST_CHANGE);
+ 
++	if (ret)
++		zijin_record_error(hba, "hibern8_enter_fail\n");
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(ufshcd_uic_hibern8_enter);
+@@ -4190,6 +4487,7 @@
+ 			     ktime_to_us(ktime_sub(ktime_get(), start)), ret);
+ 
+ 	if (ret) {
++		zijin_record_error(hba, "uic_hibern8_exit_failed\n");
+ 		dev_err(hba->dev, "%s: hibern8 exit failed. ret = %d\n",
+ 			__func__, ret);
+ 	} else {
+@@ -4392,6 +4690,7 @@
+ 			| pwr_mode->pwr_tx);
+ 
+ 	if (ret) {
++		zijin_record_error(hba, "change_power_mode_fail\n");
+ 		dev_err(hba->dev,
+ 			"%s: power mode change failed %d\n", __func__, ret);
+ 	} else {
+@@ -4400,6 +4699,9 @@
+ 
+ 		memcpy(&hba->pwr_info, pwr_mode,
+ 			sizeof(struct ufs_pa_layer_attr));
++#ifdef CONFIG_SCSI_UFSHCD_QTI
++		hba->ufs_stats.power_mode_change_cnt++;
++#endif
+ 	}
+ 
+ 	return ret;
+@@ -4709,9 +5011,12 @@
+ 			return ret;
+ 
+ 		ret = ufshcd_dme_link_startup(hba);
++		if (ret)
++			zijin_record_error(hba, "link_startup_fail\n");
+ 
+ 		/* check if device is detected by inter-connect layer */
+ 		if (!ret && !ufshcd_is_device_present(hba)) {
++			zijin_record_error(hba, "device_present_fail\n");
+ 			ufshcd_update_reg_hist(&hba->ufs_stats.link_startup_err,
+ 					       0);
+ 			dev_err(hba->dev, "%s: Device not present\n", __func__);
+@@ -5132,6 +5437,9 @@
+ 		break;
+ 	} /* end of switch */
+ 
++	if (unlikely(host_byte(result) == DID_ERROR ||
++		     host_byte(result) == DID_ABORT))
++		zijin_record_error(hba, "transfer_rsp_status_fail\n");
+ 	if ((host_byte(result) != DID_OK) &&
+ 	    (host_byte(result) != DID_REQUEUE) && !hba->silence_err_logs)
+ 		ufshcd_print_trs(hba, 1 << lrbp->task_tag, true);
+@@ -5973,6 +6281,7 @@
+ 		spin_unlock_irqrestore(hba->host->host_lock, flags);
+ 		return;
+ 	}
++	zijin_record_error(hba, "ufshcd_err_handler\n");
+ 	ufshcd_set_eh_in_progress(hba);
+ 	spin_unlock_irqrestore(hba->host->host_lock, flags);
+ 	ufshcd_err_handling_prepare(hba);
+@@ -6117,8 +6426,12 @@
+ 	/* PHY layer lane error */
+ 	reg = ufshcd_readl(hba, REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER);
+ #if defined(CONFIG_SCSI_UFSHCD_QTI)
+-	if (reg & UIC_PHY_ADAPTER_LAYER_GENERIC_ERROR)
++	if (reg & UIC_PHY_ADAPTER_LAYER_GENERIC_ERROR) {
+ 		dev_err(hba->dev, "line-reset: 0x%08x\n", reg);
++		/* Only count this indication. Don't trigger IRQ recovery. */
++		hba->ufs_stats.pa_err_cnt[UFS_EC_PA_LINE_RESET]++;
++		hba->ufs_stats.pa_err_cnt_total++;
++	}
+ #endif
+ 	/* Ignore LINERESET indication, as this is not an error */
+ 	if ((reg & UIC_PHY_ADAPTER_LAYER_ERROR) &&
+@@ -6129,6 +6442,12 @@
+ 		 */
+ 		dev_dbg(hba->dev, "%s: UIC Lane error reported\n", __func__);
+ 		ufshcd_update_reg_hist(&hba->ufs_stats.pa_err, reg);
++#ifdef CONFIG_SCSI_UFSHCD_QTI
++		zijin_count_errors(hba->ufs_stats.pa_err_cnt,
++				   &hba->ufs_stats.pa_err_cnt_total,
++				   reg & UIC_PHY_ADAPTER_LAYER_LANE_ERR_MASK,
++				   UFS_EC_PA_MAX);
++#endif
+ 		retval |= IRQ_HANDLED;
+ 	}
+ 
+@@ -6137,6 +6456,12 @@
+ 	if ((reg & UIC_DATA_LINK_LAYER_ERROR) &&
+ 	    (reg & UIC_DATA_LINK_LAYER_ERROR_CODE_MASK)) {
+ 		ufshcd_update_reg_hist(&hba->ufs_stats.dl_err, reg);
++#ifdef CONFIG_SCSI_UFSHCD_QTI
++		zijin_count_errors(hba->ufs_stats.dl_err_cnt,
++				   &hba->ufs_stats.dl_err_cnt_total,
++				   reg & UIC_DATA_LINK_LAYER_ERROR_CODE_MASK,
++				   UFS_EC_DL_MAX);
++#endif
+ 
+ 		if (reg & UIC_DATA_LINK_LAYER_ERROR_PA_INIT)
+ 			hba->uic_error |= UFSHCD_UIC_DL_PA_INIT_ERROR;
+@@ -6172,6 +6497,9 @@
+ 	if ((reg & UIC_DME_ERROR) &&
+ 	    (reg & UIC_DME_ERROR_CODE_MASK)) {
+ 		ufshcd_update_reg_hist(&hba->ufs_stats.dme_err, reg);
++#ifdef CONFIG_SCSI_UFSHCD_QTI
++		hba->ufs_stats.dme_err_cnt++;
++#endif
+ 		hba->uic_error |= UFSHCD_UIC_DME_ERROR;
+ 		retval |= IRQ_HANDLED;
+ 	}
+@@ -6784,6 +7112,7 @@
+ 	hba = shost_priv(host);
+ 	tag = cmd->request->tag;
+ 	lrbp = &hba->lrb[tag];
++	zijin_record_error(hba, "ufshcd_abort\n");
+ 	if (!ufshcd_valid_tag(hba, tag)) {
+ 		dev_err(hba->dev,
+ 			"%s: invalid command tag %d: cmd=0x%p, cmd->request=0x%p",
+@@ -8626,6 +8955,7 @@
+ 		 */
+ 		ret = ufshcd_uic_hibern8_enter(hba);
+ 		if (ret) {
++			zijin_record_error(hba, "ufshcd_link_off_fail\n");
+ 			dev_err(hba->dev, "%s: hibern8 enter failed %d\n",
+ 					__func__, ret);
+ 			goto out;
+@@ -8930,8 +9260,10 @@
+ 
+ 	hba->pm_op_in_progress = 0;
+ 
+-	if (ret)
++	if (ret) {
++		zijin_record_error(hba, "ufshcd_suspend_fail\n");
+ 		ufshcd_update_reg_hist(&hba->ufs_stats.suspend_err, (u32)ret);
++	}
+ 	return ret;
+ }
+ 
+@@ -9096,8 +9428,10 @@
+ #endif
+ out:
+ 	hba->pm_op_in_progress = 0;
+-	if (ret)
++	if (ret) {
++		zijin_record_error(hba, "ufshcd_resume_fail\n");
+ 		ufshcd_update_reg_hist(&hba->ufs_stats.resume_err, (u32)ret);
++	}
+ 	return ret;
+ }
+ 
+@@ -9318,6 +9652,7 @@
+  */
+ void ufshcd_remove(struct ufs_hba *hba)
+ {
++	zijin_history_stop(hba);
+ 	ufs_bsg_remove(hba);
+ 	ufs_sysfs_remove_nodes(hba->dev);
+ 	scsi_remove_host(hba->host);
+@@ -9420,6 +9755,7 @@
+ 	 * sysfs).
+ 	 */
+ 	dev_set_drvdata(dev, hba);
++	zijin_history_start(hba);
+ 
+ 	if (!mmio_base) {
+ 		dev_err(hba->dev,
+@@ -9606,6 +9942,7 @@
+ 	hba->is_irq_enabled = false;
+ 	ufshcd_hba_exit(hba);
+ out_error:
++	zijin_history_stop(hba);
+ 	return err;
+ }
+ EXPORT_SYMBOL_GPL(ufshcd_init);
+--- /dev/null
++++ b/include/linux/zijin_ufs.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_ZIJIN_UFS_H
++#define _LINUX_ZIJIN_UFS_H
++
++#include <linux/types.h>
++
++enum zijin_ufs_page {
++	ZIJIN_UFS_HEALTH,
++	ZIJIN_UFS_DEVICE,
++	ZIJIN_UFS_SUMMARY,
++	ZIJIN_UFS_STATUS,
++};
++
++#define ZIJIN_UFS_ERROR_DEPTH	10
++#define ZIJIN_UFS_ERROR_SIZE	32
++
++struct zijin_ufs_status {
++	u32 outstanding_tasks;
++	u32 outstanding_reqs;
++	u32 capabilities;
++	u32 nutrs;
++	u32 nutmrs;
++	u32 ufs_version;
++	u32 irq;
++	u32 auto_bkops_enabled;
++	u32 ufshcd_state;
++	u32 clk_state;
++	u32 eh_flags;
++	u32 intr_mask;
++	u32 ee_ctrl_mask;
++	u32 errors;
++	u32 uic_error;
++	u32 saved_err;
++	u32 saved_uic_err;
++	u32 power_mode_change_cnt;
++	u32 hibern8_exit_cnt;
++	u32 pa_err_cnt_total;
++	u32 pa_lane_0_err_cnt;
++	u32 pa_lane_1_err_cnt;
++	u32 pa_line_reset_err_cnt;
++	u32 dl_err_cnt_total;
++	u32 dl_nac_received_err_cnt;
++	u32 dl_tcx_replay_timer_expired_err_cnt;
++	u32 dl_afcx_request_timer_expired_err_cnt;
++	u32 dl_fcx_protection_timer_expired_err_cnt;
++	u32 dl_crc_err_cnt;
++	u32 dll_rx_buffer_overflow_err_cnt;
++	u32 dl_max_frame_length_exceeded_err_cnt;
++	u32 dl_wrong_sequence_number_err_cnt;
++	u32 dl_afc_frame_syntax_err_cnt;
++	u32 dl_nac_frame_syntax_err_cnt;
++	u32 dl_eof_syntax_err_cnt;
++	u32 dl_frame_syntax_err_cnt;
++	u32 dl_bad_ctrl_symbol_type_err_cnt;
++	u32 dl_pa_init_err_cnt;
++	u32 dl_pa_error_ind_received;
++	u32 dme_err_cnt;
++	u64 error_count;
++	char reasons[ZIJIN_UFS_ERROR_DEPTH][ZIJIN_UFS_ERROR_SIZE];
++};
++
++/* No HBA pointers or unique identifiers leave the driver. */
++struct zijin_ufs_info {
++	union {
++		struct {
++			u8 desc[0x2b];
++			u64 sectors;
++			char model[128];
++			char revision[128];
++		};
++		struct zijin_ufs_status status;
++	};
++};
++
++int zijin_ufs_read_info(enum zijin_ufs_page page, struct zijin_ufs_info *info);
++
++#endif

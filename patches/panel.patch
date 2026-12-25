@@ -1,0 +1,848 @@
+--- a/techpack/display/msm/dsi/dsi_panel.c
++++ b/techpack/display/msm/dsi/dsi_panel.c
+@@ -743,8 +743,8 @@
+ 	}
+ 
+ 	tx_buf = (u8 *)cmds[index].msg.tx_buf;
+-	if (!tx_buf) {
+-		DSI_ERR("cmd %d tx_buf is null\n", type);
++	if (!tx_buf || cmds[index].msg.tx_len < 3) {
++		DSI_ERR("cmd %d: invalid payload at index %u\n", type, index);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -761,43 +761,48 @@
+ 
+ static int dsi_panel_set_fod_hbm(struct dsi_panel *panel, bool status)
+ {
+-	int rc = 0;
++	const struct dsi_panel_cmd_set *set;
++	enum dsi_cmd_set_type type;
++	bool doze = panel->doze_mode_active != DSI_DOZE_MODE_NOLP;
++	int rc;
+ 
+ 	if (status == panel->fod_hbm_enabled)
+ 		return 0;
+-
++	/* dsi_host_transfer skips writes during ESD recovery and returns 0. */
++	if (!panel->panel_initialized || atomic_read(&panel->esd_recovery_pending))
++		return -EAGAIN;
++	if (!panel->cur_mode || !panel->cur_mode->priv_info ||
++	    !panel->host || !panel->host->ops || !panel->host->ops->transfer)
++		return -ENODEV;
++
++	if (status)
++		type = doze ? DSI_CMD_SET_MI_LOCAL_HBM_HLPM_WHITE_1000NIT :
++			      DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT;
++	else
++		type = doze ? DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_HLPM :
++			      DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL;
++
++	/* Optional command sets normally succeed when empty. FOD needs a transfer. */
++	set = &panel->cur_mode->priv_info->cmd_sets[type];
++	if (!set->count || !set->cmds)
++		return -EOPNOTSUPP;
++
++	/* K9E supplies the complete payload without an override index. */
++	if (type == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT &&
++	    panel->local_hbm_on_1000nit_51_index >= 0) {
++		rc = dsi_panel_update_cmd_reg51(panel, type,
++					       panel->bl_config.real_bl_level);
++		if (rc)
++			return rc;
++	}
++
++	rc = dsi_panel_tx_cmd_set(panel, type);
++	if (rc)
++		return rc;
++	if (atomic_read(&panel->esd_recovery_pending))
++		return -EAGAIN;
+ 	panel->fod_hbm_enabled = status;
+-
+-	if (status) {
+-		if (panel->doze_mode_active != DSI_DOZE_MODE_NOLP) {
+-			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_LOCAL_HBM_HLPM_WHITE_1000NIT);
+-			if (rc)
+-				DSI_ERR("[%s] failed to send doze local hbm on cmd, rc=%d\n",
+-						panel->name, rc);
+-		} else {
+-			rc = dsi_panel_update_cmd_reg51(panel,
+-							DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT,
+-							panel->bl_config.real_bl_level);
+-			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT);
+-			if (rc)
+-				DSI_ERR("[%s] failed to send local hbm on cmd, rc=%d\n",
+-						panel->name, rc);
+-		}
+-	} else {
+-		if (panel->doze_mode_active != DSI_DOZE_MODE_NOLP) {
+-			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_HLPM);
+-			if (rc)
+-				DSI_ERR("[%s] failed to send doze local hbm off cmd, rc=%d\n",
+-						panel->name, rc);
+-		} else {
+-			rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL);
+-			if (rc)
+-				DSI_ERR("[%s] failed to send local hbm off cmd, rc=%d\n",
+-						panel->name, rc);
+-		}
+-	}
+-
+-	return rc;
++	return 0;
+ }
+ 
+ int dsi_panel_is_fod_hbm_applied(struct dsi_panel *panel)
+@@ -828,7 +833,7 @@
+ 		goto done;
+ 	}
+ 
+-	dsi_panel_set_fod_hbm(panel, panel->fod_hbm_requested);
++	rc = dsi_panel_set_fod_hbm(panel, panel->fod_hbm_requested);
+ 
+ done:
+ 	mutex_unlock(&panel->panel_lock);
+@@ -2098,8 +2103,8 @@
+ 	return rc;
+ error_free_payloads:
+ 	for (i = i - 1; i >= 0; i--) {
+-		cmd--;
+-		kfree(cmd->msg.tx_buf);
++		kfree(cmd[i].msg.tx_buf);
++		cmd[i].msg.tx_buf = NULL;
+ 	}
+ 
+ 	return rc;
+@@ -2187,7 +2192,9 @@
+ 		cmd->state = DSI_CMD_SET_STATE_HS;
+ 	} else {
+ 		DSI_ERR("[%s] command state unrecognized-%s\n",
+-		       cmd_set_state_map[type], state);
++			cmd_set_state_map[type], state);
++		rc = -EINVAL;
++		dsi_panel_destroy_cmd_packets(cmd);
+ 		goto error_free_mem;
+ 	}
+ 
+@@ -2195,6 +2202,7 @@
+ error_free_mem:
+ 	kfree(cmd->cmds);
+ 	cmd->cmds = NULL;
++	cmd->count = 0;
+ error:
+ 	return rc;
+ 
+@@ -3498,32 +3506,44 @@
+ 	kfree(esd_config->status_value);
+ 	kfree(esd_config->status_valid_params);
+ 	kfree(esd_config->status_cmds_rlen);
+-	kfree(esd_config->status_cmd.cmds);
++	if (esd_config->status_cmd.cmds)
++		dsi_panel_destroy_cmd_packets(&esd_config->status_cmd);
++	dsi_panel_dealloc_cmd_packets(&esd_config->status_cmd);
++	esd_config->status_cmd = (struct dsi_panel_cmd_set){};
++	esd_config->status_buf = NULL;
++	esd_config->return_buf = NULL;
++	esd_config->status_value = NULL;
++	esd_config->status_valid_params = NULL;
++	esd_config->status_cmds_rlen = NULL;
++	esd_config->groups = 0;
+ }
+ 
+ int dsi_panel_parse_esd_reg_read_configs(struct dsi_panel *panel)
+ {
+ 	struct drm_panel_esd_config *esd_config;
+ 	int rc = 0;
+-	u32 tmp;
++	u32 tmp = 0;
+ 	u32 i, status_len, *lenp;
+ 	struct property *data;
+-	struct dsi_parser_utils *utils = &panel->utils;
++	struct dsi_parser_utils *utils;
+ 
+ 	if (!panel) {
+ 		DSI_ERR("Invalid Params\n");
+ 		return -EINVAL;
+ 	}
+ 
++	utils = &panel->utils;
+ 	esd_config = &panel->esd_config;
+-	if (!esd_config)
+-		return -EINVAL;
+-
+-	dsi_panel_parse_cmd_sets_sub(&esd_config->status_cmd,
+-				DSI_CMD_SET_PANEL_STATUS, utils);
+-	if (!esd_config->status_cmd.count) {
++	/* Re-entering register mode reuses the immutable panel configuration. */
++	if (esd_config->status_buf)
++		return 0;
++
++	rc = dsi_panel_parse_cmd_sets_sub(&esd_config->status_cmd,
++					DSI_CMD_SET_PANEL_STATUS, utils);
++	if (rc || !esd_config->status_cmd.count) {
+ 		DSI_ERR("panel status command parsing failed\n");
+-		rc = -EINVAL;
++		if (!rc)
++			rc = -EINVAL;
+ 		goto error;
+ 	}
+ 
+@@ -3533,7 +3553,7 @@
+ 				esd_config->status_cmd.count)) {
+ 		DSI_ERR("Invalid status read length\n");
+ 		rc = -EINVAL;
+-		goto error1;
++		goto error;
+ 	}
+ 
+ 	if (dsi_panel_parse_esd_status_len(utils,
+@@ -3543,7 +3563,7 @@
+ 		if (!dsi_panel_parse_esd_check_valid_params(panel,
+ 					esd_config->status_cmd.count)) {
+ 			rc = -EINVAL;
+-			goto error2;
++			goto error;
+ 		}
+ 	}
+ 
+@@ -3554,7 +3574,7 @@
+ 
+ 	if (!status_len) {
+ 		rc = -EINVAL;
+-		goto error2;
++		goto error;
+ 	}
+ 
+ 	/*
+@@ -3573,7 +3593,7 @@
+ 	} else {
+ 		DSI_ERR("error parse panel-status-value\n");
+ 		rc = -EINVAL;
+-		goto error2;
++		goto error;
+ 	}
+ 
+ 	esd_config->status_value =
+@@ -3581,43 +3601,34 @@
+ 			GFP_KERNEL);
+ 	if (!esd_config->status_value) {
+ 		rc = -ENOMEM;
+-		goto error2;
++		goto error;
+ 	}
+ 
+ 	esd_config->return_buf = kcalloc(status_len * esd_config->groups,
+ 			sizeof(unsigned char), GFP_KERNEL);
+ 	if (!esd_config->return_buf) {
+ 		rc = -ENOMEM;
+-		goto error3;
++		goto error;
+ 	}
+ 
+ 	esd_config->status_buf = kzalloc(SZ_4K, GFP_KERNEL);
+ 	if (!esd_config->status_buf) {
+ 		rc = -ENOMEM;
+-		goto error4;
++		goto error;
+ 	}
+ 
+ 	rc = utils->read_u32_array(utils->data,
+ 		"qcom,mdss-dsi-panel-status-value",
+ 		esd_config->status_value, esd_config->groups * status_len);
+ 	if (rc) {
+-		DSI_DEBUG("error reading panel status values\n");
+-		memset(esd_config->status_value, 0,
+-				esd_config->groups * status_len);
++		DSI_ERR("error reading panel status values\n");
++		goto error;
+ 	}
+ 
+ 	return 0;
+ 
+-error4:
+-	kfree(esd_config->return_buf);
+-error3:
+-	kfree(esd_config->status_value);
+-error2:
+-	kfree(esd_config->status_valid_params);
+-	kfree(esd_config->status_cmds_rlen);
+-error1:
+-	kfree(esd_config->status_cmd.cmds);
+ error:
++	dsi_panel_esd_config_deinit(esd_config);
+ 	return rc;
+ }
+ 
+@@ -3788,6 +3799,8 @@
+ 	}
+ 
+ 	panel = display->panel;
++	if (IS_ERR_OR_NULL(panel))
++		return -ENODEV;
+ 
+ 	dsi_panel_request_fod_hbm(panel, status);
+ 
+@@ -3808,6 +3821,8 @@
+ 	}
+ 
+ 	panel = display->panel;
++	if (IS_ERR_OR_NULL(panel))
++		return -ENODEV;
+ 
+ 	mutex_lock(&panel->panel_lock);
+ 	status = panel->fod_ui;
+@@ -3831,6 +3846,15 @@
+ void dsi_panel_set_fod_ui(struct dsi_panel *panel, bool status)
+ {
+ 	mutex_lock(&panel->panel_lock);
++	/* A request may have been cancelled while waiting for the frame. */
++	if (panel->fod_ui == status ||
++	    (status && (!panel->fod_hbm_requested ||
++			!panel->fod_hbm_enabled ||
++			!panel->panel_initialized ||
++			atomic_read(&panel->esd_recovery_pending)))) {
++		mutex_unlock(&panel->panel_lock);
++		return;
++	}
+ 	panel->fod_ui = status;
+ 	mutex_unlock(&panel->panel_lock);
+ 
+@@ -3966,8 +3990,10 @@
+ 		DSI_DEBUG("failed to get dms info, rc=%d\n", rc);
+ 
+ 	rc = dsi_panel_parse_esd_config(panel);
+-	if (rc)
+-		DSI_DEBUG("failed to parse esd config, rc=%d\n", rc);
++	if (rc) {
++		DSI_ERR("failed to parse ESD config, rc=%d\n", rc);
++		goto error;
++	}
+ 
+ 	rc = dsi_panel_parse_doze(panel);
+ 	if (rc)
+@@ -3994,33 +4020,35 @@
+ 	panel->fod_hbm_enabled = false;
+ 	panel->fod_hbm_requested = false;
+ 
++	mutex_init(&panel->panel_lock);
+ 	rc = drm_panel_add(&panel->drm_panel);
+ 	if (rc)
+ 		goto error_vreg_put;
+ 
+ 	rc = dsi_panel_sysfs_init(panel);
+-	if (rc)
+-		goto error;
+-
+-	mutex_init(&panel->panel_lock);
++	if (rc) {
++		drm_panel_remove(&panel->drm_panel);
++		goto error_vreg_put;
++	}
+ 
+ 	return panel;
+ error_vreg_put:
+ 	(void)dsi_panel_vreg_put(panel);
+ error:
++	dsi_panel_esd_config_deinit(&panel->esd_config);
++	kfree(panel->tlmm_gpio);
+ 	kfree(panel);
+ 	return ERR_PTR(rc);
+ }
+ 
+ void dsi_panel_put(struct dsi_panel *panel)
+ {
++	dsi_panel_sysfs_deinit(panel);
+ 	drm_panel_remove(&panel->drm_panel);
+ 
+ 	/* free resources allocated for ESD check */
+ 	dsi_panel_esd_config_deinit(&panel->esd_config);
+-
+-	dsi_panel_sysfs_deinit(panel);
+-
++	kfree(panel->tlmm_gpio);
+ 	kfree(panel);
+ }
+ 
+@@ -4114,6 +4142,7 @@
+ 		DSI_ERR("[%s] failed to put regs, rc=%d\n", panel->name, rc);
+ 
+ 	kfree(panel->tlmm_gpio);
++	panel->tlmm_gpio = NULL;
+ 	panel->host = NULL;
+ 	memset(&panel->mipi_device, 0x0, sizeof(panel->mipi_device));
+ 
+@@ -5172,6 +5201,12 @@
+ 	panel->power_mode = SDE_MODE_DPMS_OFF;
+ 	panel->doze_mode_active = DSI_DOZE_MODE_NOLP;
+ 	panel->doze_mode_requested = DSI_DOZE_MODE_NOLP;
++	panel->fod_hbm_enabled = false;
++	panel->fod_hbm_requested = false;
++	if (panel->fod_ui) {
++		panel->fod_ui = false;
++		sysfs_notify(&panel->parent->kobj, NULL, "fod_ui");
++	}
+ 
+ 	mutex_unlock(&panel->panel_lock);
+ 	return rc;
+--- a/techpack/display/msm/dsi/dsi_display.c
++++ b/techpack/display/msm/dsi/dsi_display.c
+@@ -43,6 +43,7 @@
+ u8 dbgfs_tx_cmd_buf[SZ_4K];
+ static char dsi_display_primary[MAX_CMDLINE_PARAM_LEN];
+ static char dsi_display_secondary[MAX_CMDLINE_PARAM_LEN];
++static DEFINE_MUTEX(dsi_boot_lock);
+ static struct dsi_display_boot_param boot_displays[MAX_DSI_ACTIVE_DISPLAY] = {
+ 	{.boot_param = dsi_display_primary},
+ 	{.boot_param = dsi_display_secondary},
+@@ -1661,11 +1662,12 @@
+ 
+ 	if (!strcmp(buf, "reg_read\n")) {
+ 		DSI_INFO("ESD check is switched to reg read by user\n");
++		mutex_lock(&display->panel->panel_lock);
+ 		rc = dsi_panel_parse_esd_reg_read_configs(display->panel);
++		mutex_unlock(&display->panel->panel_lock);
+ 		if (rc) {
+ 			DSI_ERR("failed to alter esd check mode,rc=%d\n",
+ 						rc);
+-			rc = user_len;
+ 			goto error;
+ 		}
+ 		esd_config->status_mode = ESD_MODE_REG_READ;
+@@ -4353,13 +4355,13 @@
+ 	rc = dsi_display_parse_lane_map(display);
+ 	if (rc) {
+ 		DSI_ERR("Lane map not found, rc=%d\n", rc);
+-		goto error_ctrl_put;
++		goto error_panel_put;
+ 	}
+ 
+ 	rc = dsi_display_clocks_init(display);
+ 	if (rc) {
+ 		DSI_ERR("Failed to parse clock data, rc=%d\n", rc);
+-		goto error_ctrl_put;
++		goto error_panel_put;
+ 	}
+ 
+ 	/**
+@@ -4375,6 +4377,9 @@
+ 	}
+ 
+ 	return 0;
++error_panel_put:
++	dsi_panel_put(display->panel);
++	display->panel = NULL;
+ error_ctrl_put:
+ 	for (i = i - 1; i >= 0; i--) {
+ 		ctrl = &display->ctrl[i];
+@@ -4396,12 +4401,16 @@
+ 
+ 	display_for_each_ctrl(i, display) {
+ 		ctrl = &display->ctrl[i];
++		if (ctrl->ctrl && ctrl->ctrl->dma_cmd_workq == display->dma_cmd_workq)
++			ctrl->ctrl->dma_cmd_workq = NULL;
+ 		dsi_phy_put(ctrl->phy);
+ 		dsi_ctrl_put(ctrl->ctrl);
+ 	}
+ 
+-	if (display->panel)
++	if (display->panel) {
+ 		dsi_panel_put(display->panel);
++		display->panel = NULL;
++	}
+ 
+ 	return rc;
+ }
+@@ -5681,15 +5690,29 @@
+ 	return ret;
+ }
+ 
++static ssize_t panel_info_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct dsi_display *display = dev_get_drvdata(dev);
++	const char *name;
++
++	/* Report the panel node actually selected during bind. */
++	if (!display || !display->panel_node || display->fw || !display->name)
++		return -ENODATA;
++	name = strrchr(display->name, ',');
++	name = name ? name + 1 : display->name;
++	if (!*name)
++		return -ENODATA;
++	return sysfs_emit(buf, "panel_name=%s\n", name);
++}
++static DEVICE_ATTR_RO(panel_info);
++
+ static ssize_t dynamic_fps_show(struct device *dev, struct device_attribute *attr,
+ 				 char *buf)
+ {
+-	struct dsi_display *display;
++	struct dsi_display *display = dev_get_drvdata(dev);
+ 	u32 fps = 0;
+ 	int rc = 0;
+-
+-	struct platform_device *pdev = to_platform_device(dev);
+-	display = platform_get_drvdata(pdev);
+ 
+ 	if (!display) {
+ 		DSI_ERR("Invalid display\n");
+@@ -5707,31 +5730,54 @@
+ static DEVICE_ATTR_RO(dynamic_fps);
+ 
+ static struct attribute *mi_display_attrs[] = {
++	&dev_attr_panel_info.attr,
+ 	&dev_attr_dynamic_fps.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(mi_display);
+ 
+-void dsi_mi_display_init(struct dsi_display *display) {
++static void dsi_mi_display_init(struct dsi_display *display)
++{
+ 	int disp_id = mi_get_disp_id(display);
+ 
+-	if (IS_ERR_OR_NULL(display->class)) {
+-		display->class = class_create(THIS_MODULE, "mi_display");
+-		if (IS_ERR(display->class))
+-			DSI_ERR("class_create failed, rc: %d\n", PTR_ERR(display->class));
+-	}
+-
+-	if (IS_ERR_OR_NULL(display->dev)) {
+-		display->dev = device_create_with_groups(display->class, &display->pdev->dev,
+-				0, display, mi_display_groups, "disp-DSI-%d", disp_id);
+-		if (IS_ERR(display->dev))
+-			DSI_ERR("device_create_with_groups failed for disp-DSI-%d, ret: %d\n", disp_id, PTR_ERR(display->dev));
+-	}
+-}
+-
+-void dsi_mi_display_deinit(struct dsi_display *display) {
+-	device_unregister(display->dev);
+-	class_destroy(display->class);
++	if (display->dev)
++		return;
++	display->class = class_create(THIS_MODULE, "mi_display");
++	if (IS_ERR(display->class)) {
++		DSI_ERR("class_create failed: %ld\n", PTR_ERR(display->class));
++		display->class = NULL;
++		return;
++	}
++
++	display->dev = device_create_with_groups(display->class,
++			&display->pdev->dev, 0, display, mi_display_groups,
++			"disp-DSI-%d", disp_id);
++	if (IS_ERR(display->dev)) {
++		DSI_ERR("disp-DSI-%d registration failed: %ld\n",
++			disp_id, PTR_ERR(display->dev));
++		display->dev = NULL;
++		class_destroy(display->class);
++		display->class = NULL;
++	}
++}
++
++static void dsi_mi_display_deinit(struct dsi_display *display)
++{
++	struct device *dev;
++	struct class *class;
++
++	mutex_lock(&display->display_lock);
++	dev = display->dev;
++	class = display->class;
++	display->dev = NULL;
++	display->class = NULL;
++	mutex_unlock(&display->display_lock);
++
++	/* An in-flight dynamic_fps reader may need display_lock. */
++	if (dev)
++		device_unregister(dev);
++	if (class)
++		class_destroy(class);
+ }
+ 
+ /**
+@@ -5987,11 +6033,10 @@
+ 	}
+ 
+ 	display = platform_get_drvdata(pdev);
+-	if (!display || !display->panel_node) {
+-		DSI_ERR("invalid display\n");
++	if (!display || (!display->panel_node && !display->fw))
+ 		return;
+-	}
+-
++
++	dsi_mi_display_deinit(display);
+ 	mutex_lock(&display->display_lock);
+ 
+ 	rc = dsi_display_mipi_host_deinit(display);
+@@ -6008,7 +6053,7 @@
+ 			DSI_ERR("[%s] failed to deinit phy%d driver, rc=%d\n",
+ 			       display->name, i, rc);
+ 
+-		display->ctrl->ctrl->dma_cmd_workq = NULL;
++		display_ctrl->ctrl->dma_cmd_workq = NULL;
+ 		rc = dsi_ctrl_drv_deinit(display_ctrl->ctrl);
+ 		if (rc)
+ 			DSI_ERR("[%s] failed to deinit ctrl%d driver, rc=%d\n",
+@@ -6017,8 +6062,6 @@
+ 
+ 	atomic_set(&display->clkrate_change_pending, 0);
+ 	(void)dsi_display_debugfs_deinit(display);
+-
+-	dsi_mi_display_deinit(display);
+ 
+ 	mutex_unlock(&display->display_lock);
+ }
+@@ -6037,6 +6080,16 @@
+ 		.suppress_bind_attrs = true,
+ 	},
+ };
++
++static void dsi_display_unpublish(struct dsi_display *display)
++{
++	mutex_lock(&dsi_boot_lock);
++	if (display->boot_disp->disp == display) {
++		display->boot_disp->disp = NULL;
++		display->boot_disp->node = NULL;
++	}
++	mutex_unlock(&dsi_boot_lock);
++}
+ 
+ static int dsi_display_init(struct dsi_display *display)
+ {
+@@ -6071,12 +6124,18 @@
+ 		}
+ 	}
+ 
++	/* component_add can synchronously enumerate the ready displays. */
++	mutex_lock(&dsi_boot_lock);
++	display->boot_disp->node = pdev->dev.of_node;
++	display->boot_disp->disp = display;
++	mutex_unlock(&dsi_boot_lock);
+ 	rc = component_add(&pdev->dev, &dsi_display_comp_ops);
+ 	if (rc) {
++		dsi_display_unpublish(display);
+ 		DSI_ERR("component add failed, rc=%d\n", rc);
+ 		goto comp_add_fail;
+ 	}
+-
++	display->component_added = true;
+ 	DSI_DEBUG("component add success: %s\n", display->name);
+ 	return rc;
+ 
+@@ -6084,7 +6143,8 @@
+ 	if (display->panel)
+ 		dsi_pwr_enable_regulator(&display->panel->power_info, false);
+ vreg_fail:
+-	_dsi_display_dev_deinit(display);
++	if (display->panel)
++		_dsi_display_dev_deinit(display);
+ 
+ end:
+ 	return rc;
+@@ -6111,10 +6171,9 @@
+ 		DSI_INFO("no firmware available, fallback to device node\n");
+ 	}
+ 
+-	if (dsi_display_init(display))
+-		return;
+-
+-	DSI_DEBUG("success\n");
++	if (!dsi_display_init(display))
++		DSI_DEBUG("success\n");
++	complete(&display->init_done);
+ }
+ 
+ int dsi_display_dev_probe(struct platform_device *pdev)
+@@ -6178,14 +6237,14 @@
+ 		if (!panel_node)
+ 			DSI_WARN("panel_node %s not found\n", boot_disp->name);
+ 	} else {
++		of_node_put(mdp_node);
+ 		panel_node = of_parse_phandle(node,
+ 				"qcom,dsi-default-panel", 0);
+ 		if (!panel_node)
+ 			DSI_WARN("default panel not found\n");
+ 	}
+ 
+-	boot_disp->node = pdev->dev.of_node;
+-	boot_disp->disp = display;
++	init_completion(&display->init_done);
+ 
+ 	display->panel_node = panel_node;
+ 	display->pdev = pdev;
+@@ -6217,21 +6276,26 @@
+ 		rc = dsi_display_init(display);
+ 		if (rc)
+ 			goto end;
++		complete(&display->init_done);
+ 	}
+ 
+ 	return 0;
+ end:
+-	if (display)
++	if (display) {
++		platform_set_drvdata(pdev, NULL);
++		if (display->dma_cmd_workq)
++			destroy_workqueue(display->dma_cmd_workq);
++		of_node_put(display->panel_node);
+ 		devm_kfree(&pdev->dev, display);
++	}
+ 
+ 	return rc;
+ }
+ 
+ int dsi_display_dev_remove(struct platform_device *pdev)
+ {
+-	int rc = 0, i = 0;
++	int rc = 0;
+ 	struct dsi_display *display;
+-	struct dsi_display_ctrl *ctrl;
+ 
+ 	if (!pdev) {
+ 		DSI_ERR("Invalid device\n");
+@@ -6239,27 +6303,26 @@
+ 	}
+ 
+ 	display = platform_get_drvdata(pdev);
+-	if (!display || !display->panel_node) {
+-		DSI_ERR("invalid display\n");
++	if (!display)
+ 		return -EINVAL;
+-	}
+-
+-	/* decrement ref count */
+-	of_node_put(display->panel_node);
+-
++
++	wait_for_completion(&display->init_done);
++	/* Unbind the registered display before its panel name or sysfs data go away. */
++	if (display->component_added) {
++		component_del(&pdev->dev, &dsi_display_comp_ops);
++		dsi_display_unpublish(display);
++	}
++
++	if (display->dma_cmd_workq)
++		flush_workqueue(display->dma_cmd_workq);
++	if (display->panel)
++		(void)_dsi_display_dev_deinit(display);
+ 	if (display->dma_cmd_workq) {
+-		flush_workqueue(display->dma_cmd_workq);
+ 		destroy_workqueue(display->dma_cmd_workq);
+ 		display->dma_cmd_workq = NULL;
+-		display_for_each_ctrl(i, display) {
+-			ctrl = &display->ctrl[i];
+-			if (!ctrl->ctrl)
+-				continue;
+-			ctrl->ctrl->dma_cmd_workq = NULL;
+-		}
+-	}
+-
+-	(void)_dsi_display_dev_deinit(display);
++	}
++
++	of_node_put(display->panel_node);
+ 
+ 	platform_set_drvdata(pdev, NULL);
+ 	devm_kfree(&pdev->dev, display);
+@@ -6270,6 +6333,7 @@
+ {
+ 	int i, count = 0;
+ 
++	mutex_lock(&dsi_boot_lock);
+ 	for (i = 0; i < MAX_DSI_ACTIVE_DISPLAY; i++) {
+ 		struct dsi_display *display = boot_displays[i].disp;
+ 
+@@ -6277,6 +6341,7 @@
+ 					(display && display->fw))
+ 			count++;
+ 	}
++	mutex_unlock(&dsi_boot_lock);
+ 
+ 	return count;
+ }
+@@ -6290,13 +6355,15 @@
+ 		return 0;
+ 	}
+ 
+-	for (index = 0; index < MAX_DSI_ACTIVE_DISPLAY; index++) {
++	mutex_lock(&dsi_boot_lock);
++	for (index = 0; index < MAX_DSI_ACTIVE_DISPLAY &&
++	     count < max_display_count; index++) {
+ 		struct dsi_display *display = boot_displays[index].disp;
+ 
+-		if ((display && display->panel_node) ||
+-					(display && display->fw))
++		if (display && (display->panel_node || display->fw))
+ 			display_array[count++] = display;
+ 	}
++	mutex_unlock(&dsi_boot_lock);
+ 
+ 	return count;
+ }
+@@ -7634,7 +7701,8 @@
+ 		notify_data.data = &fps;
+ 		notify_data.disp_id = mi_get_disp_id(display);
+ 		mi_disp_notifier_call_chain(MI_DISP_FPS_CHANGE_EVENT, &notify_data);
+-		sysfs_notify(&display->dev->kobj, NULL, "dynamic_fps");
++		if (display->dev)
++			sysfs_notify(&display->dev->kobj, NULL, "dynamic_fps");
+ 	}
+ 
+ 	memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
+--- a/techpack/display/msm/dsi/dsi_display.h
++++ b/techpack/display/msm/dsi/dsi_display.h
+@@ -304,6 +304,8 @@
+ 	struct dsi_panel_cmd_set cmd_set;
+ 
+ 	bool enabled;
++	bool component_added;
++	struct completion init_done;
+ };
+ 
+ int dsi_display_dev_probe(struct platform_device *pdev);
+--- a/techpack/display/msm/sde/sde_connector.c
++++ b/techpack/display/msm/sde/sde_connector.c
+@@ -940,11 +940,10 @@
+ 
+ void sde_connector_fod_post_kickoff(struct drm_connector *connector)
+ {
+-	static bool old_fod_hbm_enabled = false;
+ 	struct sde_connector *c_conn;
+ 	struct dsi_display *display;
+ 	struct dsi_panel *panel;
+-	bool fod_hbm_enabled;
++	bool notify;
+ 
+ 	if (!connector)
+ 		return;
+@@ -964,17 +963,19 @@
+ 	if (!panel)
+ 		return;
+ 
+-	if (!dsi_panel_is_fod_hbm_applied(panel))
+-		return;
+-
+-	fod_hbm_enabled = dsi_panel_get_fod_hbm(panel);
+-	if (fod_hbm_enabled && fod_hbm_enabled != old_fod_hbm_enabled) {
+-		sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_TX_COMPLETE);
+-		sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_VBLANK);
+-		dsi_panel_set_fod_ui(panel, 1);
+-	}
+-
+-	old_fod_hbm_enabled = fod_hbm_enabled;
++	mutex_lock(&panel->panel_lock);
++	notify = panel->fod_hbm_requested && panel->fod_hbm_enabled &&
++		 !panel->fod_ui && panel->panel_initialized &&
++		 !atomic_read(&panel->esd_recovery_pending);
++	mutex_unlock(&panel->panel_lock);
++	if (!notify)
++		return;
++
++	if (sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_TX_COMPLETE))
++		return;
++	if (sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_VBLANK))
++		return;
++	dsi_panel_set_fod_ui(panel, true);
+ }
+ 
+ int sde_connector_pre_kickoff(struct drm_connector *connector)

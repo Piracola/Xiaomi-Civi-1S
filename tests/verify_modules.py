@@ -28,7 +28,9 @@ EXPECTED = {
 MARKERS = {
     "mi_cnss_statistic": ["cnss_statistic", "events"],
     "cameralog": ["camlog"],
-    "mi_memory": ["ddr_size", "ddr_id", "ddr_vendor", "mi_memory_device"],
+    "mi_memory": ["ddr_size", "ddr_id", "ddr_vendor", "mi_memory_device",
+                  "ufshcd0", "dump_health_desc", "dump_device_desc", "show_hba",
+                  "err_state", "err_reason", "mv"],
     "sla": ["sla_voip_state", "voip_uid=", "voip_enable="],
     "hid-aksys": ["aksys_qrd_gamepad"],
     "usb_f_dtp": ["gadget_dtp"],
@@ -120,7 +122,9 @@ def inspect_module(path, release, symbols):
         require(exported == EXPECTED[name], (name, "exports", exported))
         check_exports(elf, name, exported)
         expected_imports = {
-            "mi_memory": {"zijin_ram_bytes", "qcom_smem_get"},
+            "mi_memory": {"zijin_ram_bytes", "qcom_smem_get", "zijin_ufs_read_info",
+                          "proc_create_single_data", "proc_remove", "seq_printf",
+                          "sysfs_emit_at"},
             "mi_cnss_statistic": {"genl_register_family", "genl_unregister_family"},
             "cameralog": {"__register_chrdev", "simple_read_from_buffer"},
             "sla": {"nf_register_net_hooks", "nf_unregister_net_hooks"},
@@ -134,7 +138,9 @@ def inspect_module(path, release, symbols):
         require(expected_imports[name] <= imports.keys(), (name, "required imports"))
         if name == "mi_memory":
             require(symbols["zijin_ram_bytes"][1] == "vmlinux", "RAM provider")
-            require(not any("ufs" in s or "scsi" in s for s in imports), "DDR only")
+            require(symbols["zijin_ufs_read_info"][1] == "vmlinux", "UFS provider")
+            require(not any(s.startswith(("ufshcd_", "scsi_")) for s in imports),
+                    "direct storage access from mi_memory")
         rodata = b"\0".join(s.data() for s in elf.iter_sections()
                            if s.name.startswith((".rodata", ".data")))
         for marker in MARKERS[name]:

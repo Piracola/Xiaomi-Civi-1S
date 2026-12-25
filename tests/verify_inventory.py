@@ -65,6 +65,12 @@ def inspect(stream, path, symbols, release):
     deps = {internal(d) for s in info if s.startswith(b"depends=")
             for d in s[8:].decode().split(",") if d}
     aliases = {s[6:].decode() for s in info if s.startswith(b"alias=")}
+    soft = [s[8:].decode().split() for s in info if s.startswith(b"softdep=")]
+    for words in soft:
+        require(len(words) > 1 and words[0] == "pre:" and
+                all(re.fullmatch(r"[\w-]+", d) for d in words[1:]),
+                (name, "unreviewed softdep", words))
+    pre = [internal(d) for words in soft for d in words[1:]]
     raw = obj.get_section_by_name("__versions").data()
     imports = {s.split(b"\0", 1)[0].decode(): value
                for value, s in struct.iter_unpack("<Q56s", raw)}
@@ -82,7 +88,7 @@ def inspect(stream, path, symbols, release):
     require(deps == owners, (name, "declared dependencies", deps, owners))
     exports = {s: v for s, (v, p) in symbols.items() if p + ".ko" == path}
     check_exports(obj, name, exports)
-    return dict(path=path, depends=sorted(deps), aliases=sorted(aliases), magic=magic,
+    return dict(path=path, depends=sorted(deps), pre=pre, aliases=sorted(aliases), magic=magic,
                 imports=len(imports), exports=len(exports))
 
 
@@ -96,7 +102,7 @@ def order(modules, requested):
         require(name in modules, ("unbuilt dependency", name))
         require(name not in active, ("cycle", name))
         active.add(name)
-        for d in modules[name]["depends"]:
+        for d in modules[name]["pre"] + modules[name]["depends"]:
             visit(d)
         active.remove(name)
         visited.add(name)
@@ -105,6 +111,69 @@ def order(modules, requested):
     for name in requested:
         visit(name)
     return result
+
+
+def linked_tables(image, addresses, profile):
+    """Inspect the initialized arm64 tables in this pinned, unrelocated Image."""
+    base = addresses["_text"]
+
+    def pointer(offset, size):
+        require(0 <= offset <= len(image) - 8, ("pointer", offset))
+        pos = struct.unpack_from("<Q", image, offset)[0] - base
+        require(0 <= pos <= len(image) - size, ("image address", pos))
+        return pos
+
+    def points_to(offset, text):
+        text = text.encode() + b"\0"
+        return image.startswith(text, pointer(offset, len(text)))
+
+    def check_of(offset, tag, terminated):
+        # A nonempty name/type adds a filter even when compatible matches.
+        entry = struct.pack("<64x128s8x", tag.encode())
+        if terminated:
+            entry += bytes(200)
+        require(image.startswith(entry, pointer(offset, len(entry))), (tag, "OF table"))
+
+    def check_probe(offset):
+        # CFI can redirect probe to a trampoline in the text segment.
+        pc = pointer(offset, 4) + base
+        require(pc % 4 == 0 and addresses["_stext"] <= pc < addresses["_etext"],
+                "probe address")
+
+    # fs.h file_system_type.name and mod_devicetable.h input_device_id.
+    require(points_to(addresses["exfat_fs_type"] - base, "exfat"), "fs-exfat")
+    handler = addresses["qbt_touch_handler"] - base
+    require(points_to(handler + 72, "qbt_touch"), "QBT handler name")
+    ids = pointer(handler + 80, 400)
+    require(ids == addresses["qbt_touch_ids"] - base, "QBT ID pointer")
+    # Reject additional input bit requirements and a missing terminator.
+    require(image.startswith(struct.pack("<QQQ376x", 0x10, 0, 1 << 3), ids),
+            "QBT EV_ABS match")
+    checked = ["fs-exfat", "qbt_touch_ids:EV_ABS"]
+    if profile == "builtin":
+        # spi_driver.id_table points to a struct spi_device_id starting with name.
+        driver, = [addr - base for name, addr in addresses.items()
+                   if name.split(".")[0] == "syna_tcm_spi_driver"]
+        spi_ids = struct.pack("<32s8x32s8x40x", b"synaptics_tcm_spi", b"k9e-spi")
+        require(image.startswith(spi_ids, pointer(driver, len(spi_ids))), "SPI id table")
+        require(points_to(driver + 32, "synaptics_tcm_spi"), "SPI driver name")
+        check_of(driver + 72, "xiaomi,k9e-spi", False)
+        check_probe(driver + 8)
+        checked.append("spi:synaptics_tcm_spi")
+
+    # All three QMP v4 translation units have the same static probe name.
+    # Follow platform_driver.driver (5 pointers), then device_driver.name
+    # and of_match_table. of_device_id.compatible follows name[32], type[32].
+    drivers = [addr - base for name, addr in addresses.items()
+               if name.split(".")[0] == "ufs_qcom_phy_qmp_v4_driver"]
+    for soc in ("lahaina", "yupik"):
+        label = "ufs_qcom_phy_qmp_v4_" + soc
+        driver, = [d for d in drivers if points_to(d + 40, label)]
+        tag = "qcom,ufs-phy-qmp-v4-" + soc
+        check_of(driver + 80, tag, True)
+        check_probe(driver)
+        checked.append(tag)
+    return checked
 
 
 def match(rows, built, modules, image, layout, linked, radio="6750"):
@@ -173,18 +242,27 @@ def verify(out, profile, radio):
     for _, owner in symbols.values():
         require(owner == "vmlinux" or owner + ".ko" in products, ("absent exporter", owner))
     load_order = order(modules, sorted(modules))
+    require("bt_fm_slim" in modules["machine_dlkm"]["pre"] and
+            load_order.index("bt_fm_slim") < load_order.index("machine_dlkm"),
+            "audio soft dependency")
     recovery = order(modules, RECOVERY)
     require("mmhardware_sysfs_dlkm" in modules["apr_dlkm"]["depends"],
             "the recovery audio path changed")
     require(recovery.index("mmhardware_sysfs_dlkm") < recovery.index("apr_dlkm"),
             "recovery provider order")
     with (out / "System.map").open() as stream:
-        linked = {line.split()[2] for line in stream if len(line.split()) >= 3}
+        linked = {fields[2]: int(fields[0], 16) for line in stream
+                  if len(fields := line.split()) >= 3}
+    banner = linked["linux_banner"] - linked["_text"]
+    require(banner >= 0 and image.startswith(("Linux version " + release + " ").encode(), banner),
+            "Image and module release differ")
+    tables = linked_tables(image, linked, profile)
     results = match(stock(), built, modules, image, symbols["module_layout"][0], linked, radio)
     # Never treat the two mutually exclusive radio variants as two working drivers.
     transports = {"icnss2", "cnss2"} & set(modules["wlan"]["depends"])
     require(transports == ({"icnss2"} if radio == "6750" else {"cnss2"}), "wrong radio transport")
     return dict(profile=profile, radio=radio, release=release, inventory=results, modules=modules,
+                builtin_tables=tables,
                 dependency_order=load_order, recovery_dependency_order=recovery,
                 modules_checked=len(modules), imports_checked=sum(m["imports"] for m in modules.values()),
                 exports_checked=sum(m["exports"] for m in modules.values()))
