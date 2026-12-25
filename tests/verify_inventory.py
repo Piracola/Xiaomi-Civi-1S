@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Cross-check the complete stock inventory against one fresh Kbuild output."""
+import csv
+import hashlib
+import json
+import re
+import struct
+import sys
+from collections import Counter
+from pathlib import Path
+
+from elftools.elf.elffile import ELFFile
+from verify_modules import check_exports, require
+
+
+MANIFEST = Path(__file__).resolve().parents[1] / "docs/stock-manifest.csv"
+MANIFEST_SHA256 = "3f3a9d8c4ff09fbb2c90d138eb0d311bdfe2c4aaf190b545fb2e826aad6789e8"
+GROUP_SIZE = {"vendor": 111, "vendor_boot": 1, "gki": 45, "boot": 5}
+RECOVERY = ("q6_pdr_dlkm", "q6_notifier_dlkm", "snd_event_dlkm",
+            "mmhardware_sysfs_dlkm", "apr_dlkm", "adsp_loader_dlkm")
+
+
+def internal(name):
+    return name.replace("-", "_")
+
+
+def stock():
+    raw = MANIFEST.read_bytes().replace(b"\r\n", b"\n")
+    require(hashlib.sha256(raw).hexdigest() == MANIFEST_SHA256, "unreviewed stock manifest")
+    with MANIFEST.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    require(Counter(r["group"] for r in rows) == GROUP_SIZE, "manifest size")
+    require(len({r["sha256"] for r in rows}) == 157, "distinct stock files")
+    require(len({r["target_path"] for r in rows}) == 155, "distinct build targets")
+    for group, size in GROUP_SIZE.items():
+        subset = [r for r in rows if r["group"] == group]
+        positions = [int(r["position"]) for r in subset]
+        expected = [1, 2, 3, 5, 6] if group == "boot" else list(range(1, size + 1))
+        require(positions == expected, (group, "load order"))
+        require(len({r["stock_file"] for r in subset}) == size, group)
+    for row in rows:
+        name = row["stock_name"]
+        file = row["stock_file"]
+        original = ("wlan" if file in ("qca_cld3_wlan.ko", "qca_cld3_qca6750.ko")
+                    else internal(Path(file).stem))
+        require(original == name and re.fullmatch("[0-9a-f]{64}", row["sha256"]),
+                (file, "stock metadata"))
+        path = Path(row["target_path"])
+        require(path.suffix == ".ko" and not path.is_absolute() and
+                ".." not in path.parts, (name, path))
+        expected = "qti_battery_charger_main" if name == "qti_battery_charger_main_k8" else name
+        require(internal(path.stem) == expected, (name, path))
+    return rows
+
+
+def inspect(stream, path, symbols, release):
+    obj = ELFFile(stream)
+    require(obj.header.e_machine == "EM_AARCH64" and obj.little_endian, path)
+    info = obj.get_section_by_name(".modinfo").data().split(b"\0")
+    name = internal(Path(path).stem)
+    require(("name=" + name).encode() in info, (path, "name"))
+    magic, = [s[9:].decode() for s in info if s.startswith(b"vermagic=")]
+    require(magic.startswith(release + " ") and "modversions" in magic.split(),
+            (path, "release", magic))
+    deps = {internal(d) for s in info if s.startswith(b"depends=")
+            for d in s[8:].decode().split(",") if d}
+    aliases = {s[6:].decode() for s in info if s.startswith(b"alias=")}
+    raw = obj.get_section_by_name("__versions").data()
+    imports = {s.split(b"\0", 1)[0].decode(): value
+               for value, s in struct.iter_unpack("<Q56s", raw)}
+    require(len(imports) * 64 == len(raw) and "module_layout" in imports,
+            (name, "version table"))
+    needed = {s.name for s in obj.get_section_by_name(".symtab").iter_symbols()
+              if s["st_shndx"] == "SHN_UNDEF" and s["st_info"]["bind"] == "STB_GLOBAL"}
+    require(needed <= imports.keys(), (name, "unversioned imports", needed - imports.keys()))
+    owners = set()
+    for sym, crc in imports.items():
+        require(sym in symbols and symbols[sym][0] == crc, (name, sym, hex(crc)))
+        provider = symbols[sym][1]
+        if provider != "vmlinux":
+            owners.add(internal(Path(provider).name))
+    require(deps == owners, (name, "declared dependencies", deps, owners))
+    exports = {s: v for s, (v, p) in symbols.items() if p + ".ko" == path}
+    check_exports(obj, name, exports)
+    return dict(path=path, depends=sorted(deps), aliases=sorted(aliases), magic=magic,
+                imports=len(imports), exports=len(exports))
+
+
+def order(modules, requested):
+    """Return the dependency closure in provider-first order, rejecting cycles."""
+    visited, active, result = set(), set(), []
+
+    def visit(name):
+        if name in visited:
+            return
+        require(name in modules, ("unbuilt dependency", name))
+        require(name not in active, ("cycle", name))
+        active.add(name)
+        for d in modules[name]["depends"]:
+            visit(d)
+        active.remove(name)
+        visited.add(name)
+        result.append(name)
+
+    for name in requested:
+        visit(name)
+    return result
+
+
+def match(rows, built, modules, image, layout, linked, radio="6750"):
+    results = []
+    for r in rows:
+        path = r["target_path"]
+        name = internal(Path(path).stem)
+        group = r["group"]
+        in_kernel = path in built
+        require(in_kernel != (name in modules), (group, name, "missing or duplicate"))
+        aliases = set(r["stock_aliases"].split())
+        # Built-ins do not necessarily emit MODULE_DEVICE_TABLE aliases.
+        # These literal checks supplement modules.builtin, not a hardware test.
+        evidence = "built-in+symbol"
+        if in_kernel:
+            require(r["builtin_symbol"] in linked, (path, "missing linked symbol",
+                                                   r["builtin_symbol"]))
+            compatibles = {a[len("of:N*T*C"):].removesuffix("C*")
+                           for a in aliases if a.startswith("of:N*T*C") and a != "of:N*T*C*"}
+            for tag in compatibles:
+                require(tag and tag.encode() + b"\0" in image, (path, "compatible", tag))
+            if name in ("phy_qcom_ufs_qmp_v4_lahaina", "phy_qcom_ufs_qmp_v4_yupik"):
+                driver = "ufs_qcom_phy_qmp_v4_" + name.rsplit("_", 1)[1]
+                require(driver.encode() + b"\0" in image, (name, "platform driver"))
+            if compatibles:
+                evidence = "built-in+symbol+compatible"
+        else:
+            record = modules[name]
+            require(record["path"] == path, (name, path, record["path"]))
+            missing = aliases - set(record["aliases"])
+            require(not missing, (path, "missing aliases", missing))
+            evidence = "module+aliases" if aliases else "module"
+        if group == "gki":
+            require(in_kernel, (path, "early GKI dependency"))
+        if name == "wlan":
+            selected = "qca_cld3_qca6750.ko" if radio == "6750" else "qca_cld3_wlan.ko"
+            if r["stock_file"] != selected:
+                evidence = "other-radio-not-selected"
+        results.append(dict(group=group, stock=r["stock_file"], target=path,
+                            evidence=evidence, coverage=r["coverage"],
+                            old_layout_matches=int(r["stock_layout"], 16) == layout))
+    return results
+
+
+def verify(out, profile, radio):
+    require(radio in ("6750", "6490"), radio)
+    release = (out / "include/config/kernel.release").read_text().strip()
+    require(release.startswith("5.4.302-qgki-" + profile + "-"), release)
+    image = (out / "arch/arm64/boot/Image").read_bytes()
+    require(image[56:60] == b"ARMd", "ARM64 Image")
+    built = set((out / "modules.builtin").read_text().splitlines())
+    symbols = {}
+    for line in (out / "Module.symvers").read_text().splitlines():
+        crc, sym, owner, *_ = line.split()
+        require(sym not in symbols, ("duplicate export", sym))
+        symbols[sym] = (int(crc, 16), owner)
+    modules = {}
+    for file in sorted(out.rglob("*.ko")):
+        path = file.relative_to(out).as_posix()
+        name = internal(file.stem)
+        require(name not in modules and path not in built, ("duplicate driver", name))
+        with file.open("rb") as stream:
+            modules[name] = inspect(stream, path, symbols, release)
+    require(len({m["magic"] for m in modules.values()}) == 1, "mixed kernels")
+    products = {m["path"] for m in modules.values()}
+    for _, owner in symbols.values():
+        require(owner == "vmlinux" or owner + ".ko" in products, ("absent exporter", owner))
+    load_order = order(modules, sorted(modules))
+    recovery = order(modules, RECOVERY)
+    require("mmhardware_sysfs_dlkm" in modules["apr_dlkm"]["depends"],
+            "the recovery audio path changed")
+    require(recovery.index("mmhardware_sysfs_dlkm") < recovery.index("apr_dlkm"),
+            "recovery provider order")
+    with (out / "System.map").open() as stream:
+        linked = {line.split()[2] for line in stream if len(line.split()) >= 3}
+    results = match(stock(), built, modules, image, symbols["module_layout"][0], linked, radio)
+    # Never treat the two mutually exclusive radio variants as two working drivers.
+    transports = {"icnss2", "cnss2"} & set(modules["wlan"]["depends"])
+    require(transports == ({"icnss2"} if radio == "6750" else {"cnss2"}), "wrong radio transport")
+    return dict(profile=profile, radio=radio, release=release, inventory=results, modules=modules,
+                dependency_order=load_order, recovery_dependency_order=recovery,
+                modules_checked=len(modules), imports_checked=sum(m["imports"] for m in modules.values()),
+                exports_checked=sum(m["exports"] for m in modules.values()))
+
+
+if __name__ == "__main__":
+    print(json.dumps(verify(Path(sys.argv[1]), sys.argv[2], sys.argv[3]), indent=2))

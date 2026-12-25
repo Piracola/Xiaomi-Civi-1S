@@ -1,0 +1,365 @@
+--- a/drivers/staging/qcacld-3.0/Kbuild
++++ b/drivers/staging/qcacld-3.0/Kbuild
+@@ -2607,7 +2607,7 @@
+ INCS +=		$(COEX_DISPATCHER_INC)
+ INCS +=		$(COEX_CORE_INC)
+ 
+-ccflags-y += $(INCS)
++ccflags-y += $(INCS) -I$(srctree)/drivers/zijin
+ 
+ cppflags-y +=	-DANI_OS_TYPE_ANDROID=6 \
+ 		-Wall\
+--- a/drivers/staging/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c
++++ b/drivers/staging/qcacld-3.0/components/pmo/core/src/wlan_pmo_suspend_resume.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "wlan_pmo_wow.h"
++#include "cnss_wow.h"
+ #include "wlan_pmo_tgt_api.h"
+ #include "wlan_pmo_main.h"
+ #include "wlan_pmo_obj_mgmt_public_struct.h"
+@@ -865,6 +866,8 @@
+ 			 "cannot resume back", host_credits, wmi_pending_cmds);
+ 		htc_dump_counter_info(pmo_core_psoc_get_htc_handle(psoc));
+ 		qdf_trigger_self_recovery(psoc, QDF_SUSPEND_NO_CREDIT);
++	} else if (!wow_params->is_unit_test) {
++		WRITE_ONCE(wow_suspend_type, type);
+ 	}
+ 	pmo_debug("WOW enabled successfully in fw: credits:%d pending_cmds: %d",
+ 		host_credits, wmi_pending_cmds);
+@@ -926,6 +929,8 @@
+ 	bool wow_mode_selected = false;
+ 	qdf_time_t begin, end;
+ 
++	/* A new suspend attempt invalidates any previous indication. */
++	WRITE_ONCE(wow_suspend_type, QDF_RUNTIME_SUSPEND);
+ 	pmo_enter();
+ 	if (!psoc) {
+ 		pmo_err("psoc is NULL");
+@@ -1511,6 +1516,10 @@
+ 	pmo_psoc_put_ref(psoc);
+ 
+ out:
++	/* Includes no-payload wakeups and timeouts. The event path takes
++	 * its own snapshot before waking the resume waiter.
++	 */
++	WRITE_ONCE(wow_suspend_type, QDF_RUNTIME_SUSPEND);
+ 	pmo_exit();
+ 
+ 	return status;
+--- a/drivers/staging/qcacld-3.0/core/wma/src/wma_features.c
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_features.c
+@@ -38,6 +38,9 @@
+ #include <cdp_txrx_tx_delay.h>
+ #include <cdp_txrx_peer_ops.h>
+ 
++#include <asm/unaligned.h>
++#include <linux/atomic.h>
++#include "cnss_wow.h"
+ #include "qdf_nbuf.h"
+ #include "qdf_types.h"
+ #include "qdf_mem.h"
+@@ -2032,7 +2035,8 @@
+ 	}
+ }
+ 
+-static void wma_log_pkt_eapol(uint8_t *data, uint32_t length)
++static void wma_log_pkt_eapol(uint8_t *data, uint32_t length,
++			      enum qdf_proto_subtype subtype)
+ {
+ 	uint16_t pkt_len, key_len;
+ 
+@@ -2043,9 +2047,12 @@
+ 	key_len = *(uint16_t *)(data + EAPOL_KEY_LEN_OFFSET);
+ 	wma_debug("Pkt_len: %u, Key_len: %u",
+ 		 qdf_cpu_to_be16(pkt_len), qdf_cpu_to_be16(key_len));
+-}
+-
+-static void wma_log_pkt_dhcp(uint8_t *data, uint32_t length)
++	if (subtype != QDF_PROTO_INVALID)
++		cnss_statistic_wow_wakeup(subtype, 0, 0);
++}
++
++static void wma_log_pkt_dhcp(uint8_t *data, uint32_t length,
++			     enum qdf_proto_subtype subtype)
+ {
+ 	uint16_t pkt_len;
+ 	uint32_t trans_id;
+@@ -2057,9 +2064,12 @@
+ 	trans_id = *(uint32_t *)(data + DHCP_TRANSACTION_ID_OFFSET);
+ 	wma_debug("Pkt_len: %u, Transaction_id: %u",
+ 		 qdf_cpu_to_be16(pkt_len), qdf_cpu_to_be16(trans_id));
+-}
+-
+-static void wma_log_pkt_icmpv4(uint8_t *data, uint32_t length)
++	if (subtype != QDF_PROTO_INVALID)
++		cnss_statistic_wow_wakeup(subtype, 0, 0);
++}
++
++static void wma_log_pkt_icmpv4(uint8_t *data, uint32_t length,
++			       enum qdf_proto_subtype subtype)
+ {
+ 	uint16_t pkt_len, seq_num;
+ 
+@@ -2070,9 +2080,12 @@
+ 	seq_num = *(uint16_t *)(data + ICMP_SEQ_NUM_OFFSET);
+ 	wma_debug("Pkt_len: %u, Seq_num: %u",
+ 		 qdf_cpu_to_be16(pkt_len), qdf_cpu_to_be16(seq_num));
+-}
+-
+-static void wma_log_pkt_icmpv6(uint8_t *data, uint32_t length)
++	if (subtype != QDF_PROTO_INVALID)
++		cnss_statistic_wow_wakeup(subtype, 0, 0);
++}
++
++static void wma_log_pkt_icmpv6(uint8_t *data, uint32_t length,
++			       enum qdf_proto_subtype subtype)
+ {
+ 	uint16_t pkt_len, seq_num;
+ 
+@@ -2083,40 +2096,55 @@
+ 	seq_num = *(uint16_t *)(data + ICMPV6_SEQ_NUM_OFFSET);
+ 	wma_debug("Pkt_len: %u, Seq_num: %u",
+ 		 qdf_cpu_to_be16(pkt_len), qdf_cpu_to_be16(seq_num));
+-}
+-
+-static void wma_log_pkt_ipv4(uint8_t *data, uint32_t length)
++	if (subtype != QDF_PROTO_INVALID)
++		cnss_statistic_wow_wakeup(subtype, 0, 0);
++}
++
++static void wma_log_pkt_ipv4(uint8_t *data, uint32_t length,
++			     enum qdf_proto_subtype subtype)
+ {
+ 	uint16_t pkt_len, src_port, dst_port;
+ 	char *ip_addr;
++	const uint8_t *ip;
+ 
+ 	if (length < WMA_IPV4_PKT_INFO_GET_MIN_LEN)
+ 		return;
+ 
+-	pkt_len = *(uint16_t *)(data + IPV4_PKT_LEN_OFFSET);
++	ip = data + QDF_NBUF_TRAC_IPV4_OFFSET;
++	pkt_len = get_unaligned_be16(data + IPV4_PKT_LEN_OFFSET);
++	/* Fixed port offsets apply only to the first fragment without options. */
++	if (ip[0] != 0x45 || (get_unaligned_be16(ip + 6) & 0x1fff) ||
++	    pkt_len < QDF_NBUF_TRAC_IPV4_HEADER_SIZE + 4)
++		return;
+ 	ip_addr = (char *)(data + IPV4_SRC_ADDR_OFFSET);
+ 	wma_nofl_debug("src addr %d:%d:%d:%d", ip_addr[0], ip_addr[1],
+ 		      ip_addr[2], ip_addr[3]);
+ 	ip_addr = (char *)(data + IPV4_DST_ADDR_OFFSET);
+ 	wma_nofl_debug("dst addr %d:%d:%d:%d", ip_addr[0], ip_addr[1],
+ 		      ip_addr[2], ip_addr[3]);
+-	src_port = *(uint16_t *)(data + IPV4_SRC_PORT_OFFSET);
+-	dst_port = *(uint16_t *)(data + IPV4_DST_PORT_OFFSET);
++	src_port = get_unaligned_be16(data + IPV4_SRC_PORT_OFFSET);
++	dst_port = get_unaligned_be16(data + IPV4_DST_PORT_OFFSET);
+ 	wma_info("Pkt_len: %u, src_port: %u, dst_port: %u",
+-		qdf_cpu_to_be16(pkt_len),
+-		qdf_cpu_to_be16(src_port),
+-		qdf_cpu_to_be16(dst_port));
+-}
+-
+-static void wma_log_pkt_ipv6(uint8_t *data, uint32_t length)
++		 pkt_len, src_port, dst_port);
++	if (subtype != QDF_PROTO_INVALID)
++		cnss_statistic_wow_wakeup(subtype, src_port, dst_port);
++}
++
++static void wma_log_pkt_ipv6(uint8_t *data, uint32_t length,
++			     enum qdf_proto_subtype subtype)
+ {
+ 	uint16_t pkt_len, src_port, dst_port;
+ 	char *ip_addr;
++	const uint8_t *ip;
+ 
+ 	if (length < WMA_IPV6_PKT_INFO_GET_MIN_LEN)
+ 		return;
+ 
+-	pkt_len = *(uint16_t *)(data + IPV6_PKT_LEN_OFFSET);
++	ip = data + QDF_NBUF_TRAC_IPV6_OFFSET;
++	pkt_len = get_unaligned_be16(data + IPV6_PKT_LEN_OFFSET);
++	/* QDF classifies only a direct TCP/UDP next header here. */
++	if ((ip[0] >> 4) != 6 || pkt_len < 4)
++		return;
+ 	ip_addr = (char *)(data + IPV6_SRC_ADDR_OFFSET);
+ 	wma_nofl_debug("src addr "IPV6_ADDR_STR, ip_addr[0],
+ 		 ip_addr[1], ip_addr[2], ip_addr[3], ip_addr[4],
+@@ -2131,12 +2159,12 @@
+ 		 ip_addr[9], ip_addr[10], ip_addr[11],
+ 		 ip_addr[12], ip_addr[13], ip_addr[14],
+ 		 ip_addr[15]);
+-	src_port = *(uint16_t *)(data + IPV6_SRC_PORT_OFFSET);
+-	dst_port = *(uint16_t *)(data + IPV6_DST_PORT_OFFSET);
++	src_port = get_unaligned_be16(data + IPV6_SRC_PORT_OFFSET);
++	dst_port = get_unaligned_be16(data + IPV6_DST_PORT_OFFSET);
+ 	wma_info("Pkt_len: %u, src_port: %u, dst_port: %u",
+-		 qdf_cpu_to_be16(pkt_len),
+-		 qdf_cpu_to_be16(src_port),
+-		 qdf_cpu_to_be16(dst_port));
++		 pkt_len, src_port, dst_port);
++	if (subtype != QDF_PROTO_INVALID)
++		cnss_statistic_wow_wakeup(subtype, src_port, dst_port);
+ }
+ 
+ static void wma_log_pkt_tcpv4(uint8_t *data, uint32_t length)
+@@ -2184,6 +2212,7 @@
+  * @stats: per-vdev stats for tracking packet types
+  * @data: Pointer to data buffer
+  * @length: data buffer length
++ * @system_wake: event consumed a firmware-acknowledged system WoW
+  *
+  * This function parses the data buffer received (first few bytes of
+  * skb->data) to get information like src mac addr, dst mac addr, packet
+@@ -2193,12 +2222,12 @@
+  */
+ static void wma_wow_parse_data_pkt(t_wma_handle *wma,
+ 				   uint8_t vdev_id, uint8_t *data,
+-				   uint32_t length)
++				   uint32_t length, bool system_wake)
+ {
+ 	uint8_t *src_mac;
+ 	uint8_t *dest_mac;
+ 	const char *proto_subtype_name;
+-	enum qdf_proto_subtype proto_subtype;
++	enum qdf_proto_subtype proto_subtype, report_type;
+ 
+ 	wma_debug("packet length: %u", length);
+ 	if (length < QDF_NBUF_TRAC_IPV4_OFFSET)
+@@ -2214,6 +2243,7 @@
+ 	wma_wow_inc_wake_lock_stats_by_dst_addr(wma, vdev_id, dest_mac);
+ 
+ 	proto_subtype = wma_wow_get_pkt_proto_subtype(data, length);
++	report_type = system_wake ? proto_subtype : QDF_PROTO_INVALID;
+ 	proto_subtype_name = wma_pkt_proto_subtype_to_string(proto_subtype);
+ 	if (proto_subtype_name)
+ 		wma_conditional_log(is_wakeup_event_console_logs_enabled,
+@@ -2224,7 +2254,7 @@
+ 	case QDF_PROTO_EAPOL_M2:
+ 	case QDF_PROTO_EAPOL_M3:
+ 	case QDF_PROTO_EAPOL_M4:
+-		wma_log_pkt_eapol(data, length);
++		wma_log_pkt_eapol(data, length, report_type);
+ 		break;
+ 
+ 	case QDF_PROTO_DHCP_DISCOVER:
+@@ -2235,14 +2265,14 @@
+ 	case QDF_PROTO_DHCP_RELEASE:
+ 	case QDF_PROTO_DHCP_INFORM:
+ 	case QDF_PROTO_DHCP_DECLINE:
+-		wma_log_pkt_dhcp(data, length);
++		wma_log_pkt_dhcp(data, length, report_type);
+ 		break;
+ 
+ 	case QDF_PROTO_ICMP_REQ:
+ 	case QDF_PROTO_ICMP_RES:
+ 		wma_wow_inc_wake_lock_stats_by_protocol(wma, vdev_id,
+ 							proto_subtype);
+-		wma_log_pkt_icmpv4(data, length);
++		wma_log_pkt_icmpv4(data, length, report_type);
+ 		break;
+ 
+ 	case QDF_PROTO_ICMPV6_REQ:
+@@ -2253,22 +2283,22 @@
+ 	case QDF_PROTO_ICMPV6_NA:
+ 		wma_wow_inc_wake_lock_stats_by_protocol(wma, vdev_id,
+ 							proto_subtype);
+-		wma_log_pkt_icmpv6(data, length);
++		wma_log_pkt_icmpv6(data, length, report_type);
+ 		break;
+ 
+ 	case QDF_PROTO_IPV4_UDP:
+-		wma_log_pkt_ipv4(data, length);
++		wma_log_pkt_ipv4(data, length, report_type);
+ 		break;
+ 	case QDF_PROTO_IPV4_TCP:
+-		wma_log_pkt_ipv4(data, length);
++		wma_log_pkt_ipv4(data, length, report_type);
+ 		wma_log_pkt_tcpv4(data, length);
+ 		break;
+ 
+ 	case QDF_PROTO_IPV6_UDP:
+-		wma_log_pkt_ipv6(data, length);
++		wma_log_pkt_ipv6(data, length, report_type);
+ 		break;
+ 	case QDF_PROTO_IPV6_TCP:
+-		wma_log_pkt_ipv6(data, length);
++		wma_log_pkt_ipv6(data, length, report_type);
+ 		wma_log_pkt_tcpv6(data, length);
+ 		break;
+ 	default:
+@@ -2471,7 +2501,7 @@
+ static int wma_wake_event_packet(
+ 	t_wma_handle *wma,
+ 	WMI_WOW_WAKEUP_HOST_EVENTID_param_tlvs *event_param,
+-	uint32_t length)
++	uint32_t length, bool system_wake)
+ {
+ 	WOW_EVENT_INFO_fixed_param *wake_info;
+ 	struct wma_txrx_node *vdev;
+@@ -2526,7 +2556,7 @@
+ 
+ 		vdev = &wma->interfaces[wake_info->vdev_id];
+ 		wma_wow_parse_data_pkt(wma, wake_info->vdev_id,
+-				       packet, packet_len);
++				       packet, packet_len, system_wake);
+ 		break;
+ 
+ 	case WOW_REASON_PAGE_FAULT:
+@@ -2812,12 +2842,17 @@
+ 	t_wma_handle *wma = handle;
+ 	WMI_WOW_WAKEUP_HOST_EVENTID_param_tlvs *event_param;
+ 	WOW_EVENT_INFO_fixed_param *wake_info;
++	bool system_wake;
++
++	/* Claim at most one event before signaling the PM resume thread. */
++	system_wake = xchg(&wow_suspend_type, QDF_RUNTIME_SUSPEND) ==
++		      QDF_SYSTEM_SUSPEND;
+ 
+ 	if (!wma || !wma->psoc)
+ 		return -EINVAL;
+ 
+ 	event_param = (WMI_WOW_WAKEUP_HOST_EVENTID_param_tlvs *)event;
+-	if (!event_param) {
++	if (!event_param || !event_param->fixed_param) {
+ 		wma_err("Wake event data is null");
+ 		return -EINVAL;
+ 	}
+@@ -2838,7 +2873,8 @@
+ 	if (is_piggybacked_event(wake_info->wake_reason))
+ 		errno = wma_wake_event_piggybacked(wma, event_param, len);
+ 	else if (event_param->wow_packet_buffer)
+-		errno = wma_wake_event_packet(wma, event_param, len);
++		errno = wma_wake_event_packet(wma, event_param, len,
++					      system_wake);
+ 	else
+ 		errno = wma_wake_event_no_payload(wma, event_param, len);
+ 
+--- a/drivers/staging/qcacld-3.0/components/pmo/core/src/wlan_pmo_main.c
++++ b/drivers/staging/qcacld-3.0/components/pmo/core/src/wlan_pmo_main.c
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include "wlan_pmo_main.h"
++#include "cnss_wow.h"
+ #include "wlan_pmo_obj_mgmt_public_struct.h"
+ #include "wlan_pmo_cfg.h"
+ #include "cfg_ucfg_api.h"
+@@ -259,6 +260,7 @@
+ 	}
+ 
+ 	pmo_psoc_ctx = pmo_psoc_get_priv(psoc);
++	WRITE_ONCE(wow_suspend_type, QDF_RUNTIME_SUSPEND);
+ 	wlan_pmo_init_cfg(psoc, &pmo_psoc_ctx->psoc_cfg);
+ 
+ 	return QDF_STATUS_SUCCESS;
+@@ -266,6 +268,7 @@
+ 
+ QDF_STATUS pmo_psoc_close(struct wlan_objmgr_psoc *psoc)
+ {
++	WRITE_ONCE(wow_suspend_type, QDF_RUNTIME_SUSPEND);
+ 	return QDF_STATUS_SUCCESS;
+ }
+ 

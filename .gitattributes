@@ -1,5 +1,5 @@
 * text=auto eol=lf
 # Unified diffs include a context marker before the original indentation.
-patches/*.patch -text whitespace=-blank-at-eol,-space-before-tab
+patches/*.patch -text whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
 # Preserve the mixed LF/CRLF context in the upstream DTS patch.
 patches/zijin-hardware.patch -text -diff

@@ -2,23 +2,26 @@
 /* Copyright (c) 2018-2020, The Linux Foundation. All rights reserved. */
 
 /* Adapted for the zijin 5.4 build on 2026-12-25. */
+#include <linux/capability.h>
 #include <linux/err.h>
 #include <linux/module.h>
 #include <net/netlink.h>
 #include <net/genetlink.h>
+#include <net/sock.h>
+#include "cnss_wow.h"
 
 #define CNSS_STATISTIC_GENL_NAME "cnss_statistic"
 #define CNSS_STATISTIC_GENL_VERSION 1
 #define CNSS_STATISTIC_MULTICAST_GROUP_EVENT       "events"
 
-uint8_t wow_suspend_type;
-
-EXPORT_SYMBOL(wow_suspend_type);
-
 enum qdf_suspend_type {
 	QDF_SYSTEM_SUSPEND,
 	QDF_RUNTIME_SUSPEND
 };
+
+/* Only a successful system WoW transition can open the reporting gate. */
+uint8_t wow_suspend_type = QDF_RUNTIME_SUSPEND;
+EXPORT_SYMBOL(wow_suspend_type);
 
 enum wow_cloud_ctrl_type {
 	WOW_CLOUD_CTRL_DISABLED,
@@ -52,39 +55,27 @@ static struct nla_policy cnss_statistic_genl_policy[CNSS_STATISTIC_GENL_ATTR_MAX
 
 static int wow_statistic_enable = WOW_CLOUD_CTRL_DISABLED;
 
-int cnss_statistic_wow_wakeup(u16 proto_subtype, u16 src_port, u16 target_port);
-
-static int cnss_statistic_genl_debug(struct sk_buff *skb, struct genl_info *info)
-{
-	pr_debug("mi_cnss_statistic: todo");
-	return 0;
-}
-
 static int cnss_statistic_genl_enable(struct sk_buff *skb, struct genl_info *info)
 {
-	pr_info("mi_cnss_statistic: enable");
 	WRITE_ONCE(wow_statistic_enable, WOW_CLOUD_CTRL_ENABLED);
 	return 0;
 }
 
 static int cnss_statistic_genl_disable(struct sk_buff *skb, struct genl_info *info)
 {
-	pr_info("mi_cnss_statistic: disable");
 	WRITE_ONCE(wow_statistic_enable, WOW_CLOUD_CTRL_DISABLED);
 	return 0;
 }
 
 static struct genl_ops cnss_statistic_genl_ops[] = {
 	{
-		.cmd = CNSS_STATISTIC_GENL_CMD_DEBUG,
-		.doit = cnss_statistic_genl_debug,
-	},
-	{
 		.cmd = CNSS_STATISTIC_GENL_CMD_ENABLE,
+		.flags = GENL_ADMIN_PERM,
 		.doit = cnss_statistic_genl_enable,
 	},
 	{
 		.cmd = CNSS_STATISTIC_GENL_CMD_DISABLE,
+		.flags = GENL_ADMIN_PERM,
 		.doit = cnss_statistic_genl_disable,
 	},
 };
@@ -109,14 +100,28 @@ static struct genl_family cnss_statistic_genl_family = {
 	.n_mcgrps = ARRAY_SIZE(cnss_statistic_genl_mcgrps),
 };
 
+/* On 5.4 a Generic Netlink command's flags do not restrict subscribers.
+ * The broadcast callback runs with the netlink socket table locked.
+ */
+static int cnss_skip_listener(struct sock *sk, struct sk_buff *skb, void *data)
+{
+	if (!net_eq(sock_net(sk), &init_net) ||
+	    !sk->sk_socket || !sk->sk_socket->file)
+		return 1;
+	return !file_ns_capable(sk->sk_socket->file, init_net.user_ns,
+				CAP_NET_ADMIN);
+}
+
 int cnss_statistic_wow_wakeup(u16 proto_subtype, u16 src_port, u16 target_port)
 {
 	struct sk_buff *msg;
+	unsigned int group;
 	void *hdr;
 	int ret = 0;
 
-	if (READ_ONCE(wow_suspend_type) != QDF_SYSTEM_SUSPEND ||
-		READ_ONCE(wow_statistic_enable) != WOW_CLOUD_CTRL_ENABLED)
+	/* WMA consumes the system suspend flag before signaling PM resume. */
+	if (!proto_subtype ||
+	    READ_ONCE(wow_statistic_enable) != WOW_CLOUD_CTRL_ENABLED)
 		return 0;
 	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_ATOMIC);
 	if (!msg)
@@ -140,11 +145,11 @@ int cnss_statistic_wow_wakeup(u16 proto_subtype, u16 src_port, u16 target_port)
 		goto nla_put_failure;
 
 	genlmsg_end(msg, hdr);
-	ret = genlmsg_multicast(&cnss_statistic_genl_family, msg, 0, 0, GFP_ATOMIC);
-	if (ret < 0)
-		pr_err("cnss_statistic: Failed to send genl msg: %d\n", ret);
-
-	return ret;
+	group = cnss_statistic_genl_family.mcgrp_offset;
+	NETLINK_CB(msg).dst_group = group;
+	ret = netlink_broadcast_filtered(init_net.genl_sock, msg, 0, group,
+					 GFP_ATOMIC, cnss_skip_listener, NULL);
+	return ret > 0 ? 0 : ret;
 
 nla_put_failure:
 	nlmsg_free(msg);

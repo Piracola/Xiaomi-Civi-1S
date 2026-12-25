@@ -1,0 +1,245 @@
+diff --git a/drivers/media/rc/ir-spi.c b/drivers/media/rc/ir-spi.c
+--- a/drivers/media/rc/ir-spi.c
++++ b/drivers/media/rc/ir-spi.c
+@@ -6,11 +6,16 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/fs.h>
++#include <linux/kref.h>
++#include <linux/miscdevice.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of_gpio.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/slab.h>
+ #include <linux/spi/spi.h>
++#include <linux/uaccess.h>
++#include <uapi/linux/lirc.h>
+ #include <media/rc-core.h>
+ 
+ #define IR_SPI_DRIVER_NAME		"ir-spi"
+@@ -109,11 +114,197 @@
+ 	return 0;
+ }
+ 
++/*
++ * Xiaomi's zijin-s-oss ir-spi.c accepts packed words, not rc-core timings.
++ * The HAL sets a byte count with LIRC_SET_SEND_MODE, or zero for one-shot
++ * writes. Bound each allocation to the size of Xiaomi's initial buffer.
++ */
++#define IR_RAW_HZ		1920000
++#define IR_RAW_MAX_BYTES	150000
++
++struct ir_raw {
++	struct miscdevice misc;
++	struct kref refs;
++	struct mutex lock;
++	struct spi_device *spi;
++	u32 length;
++	unsigned int users;
++};
++
++static void ir_raw_free(struct kref *ref)
++{
++	kfree(container_of(ref, struct ir_raw, refs));
++}
++
++static int ir_raw_open(struct inode *inode, struct file *file)
++{
++	struct ir_raw *raw = container_of(file->private_data, struct ir_raw, misc);
++	int ret = 0;
++
++	/* misc_open holds the registry lock until our open returns. */
++	mutex_lock(&raw->lock);
++	if (!raw->spi)
++		ret = -ENODEV;
++	else if (raw->users >= 32767)
++		ret = -EBUSY;
++	else {
++		kref_get(&raw->refs);
++		raw->users++;
++		file->private_data = raw;
++	}
++	mutex_unlock(&raw->lock);
++	return ret;
++}
++
++static int ir_raw_release(struct inode *inode, struct file *file)
++{
++	struct ir_raw *raw = file->private_data;
++
++	mutex_lock(&raw->lock);
++	if (!--raw->users)
++		raw->length = 0;
++	mutex_unlock(&raw->lock);
++	kref_put(&raw->refs, ir_raw_free);
++	return 0;
++}
++
++static int ir_raw_check_size(size_t count)
++{
++	if (count > IR_RAW_MAX_BYTES)
++		return -EMSGSIZE;
++	if (count % sizeof(u32))
++		return -EINVAL;
++	return 0;
++}
++
++static long ir_raw_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct ir_raw *raw = file->private_data;
++	u32 size;
++	int ret;
++
++	if (cmd != LIRC_SET_SEND_MODE)
++		return -ENOTTY;
++	if (get_user(size, (u32 __user *)arg))
++		return -EFAULT;
++	ret = ir_raw_check_size(size);
++	if (ret)
++		return ret;
++
++	mutex_lock(&raw->lock);
++	if (!raw->spi)
++		ret = -ENODEV;
++	else if (size > spi_max_transfer_size(raw->spi))
++		ret = -EMSGSIZE;
++	else if (raw->users > 1 && raw->length != size)
++		ret = -EPERM;
++	else
++		raw->length = size;
++	mutex_unlock(&raw->lock);
++	return ret;
++}
++
++static ssize_t ir_raw_write(struct file *file, const char __user *buf,
++			    size_t count, loff_t *pos)
++{
++	struct ir_raw *raw = file->private_data;
++	struct spi_transfer xfer = {
++		.bits_per_word = 32,
++		.speed_hz = IR_RAW_HZ,
++	};
++	void *data;
++	int ret;
++
++	ret = ir_raw_check_size(count);
++	if (ret || !count)
++		return ret;
++
++	/* A faulting userspace buffer must not hold up driver removal. */
++	data = memdup_user(buf, count);
++	if (IS_ERR(data))
++		return PTR_ERR(data);
++
++	mutex_lock(&raw->lock);
++	if (!raw->spi)
++		ret = -ENODEV;
++	else if (raw->length && raw->length != count)
++		ret = -EINVAL;
++	else if (count > spi_max_transfer_size(raw->spi))
++		ret = -EMSGSIZE;
++	else {
++		xfer.len = count;
++		xfer.tx_buf = data;
++		ret = spi_sync_transfer(raw->spi, &xfer, 1);
++	}
++	mutex_unlock(&raw->lock);
++	kfree(data);
++	if (ret)
++		return ret;
++	return count;
++}
++
++static const struct file_operations ir_raw_fops = {
++	.owner = THIS_MODULE,
++	.open = ir_raw_open,
++	.release = ir_raw_release,
++	.write = ir_raw_write,
++	.unlocked_ioctl = ir_raw_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++	.llseek = noop_llseek,
++};
++
++static int ir_raw_probe(struct spi_device *spi)
++{
++	struct ir_raw *raw;
++	int ret;
++
++	if (spi->max_speed_hz < IR_RAW_HZ || !spi_is_bpw_supported(spi, 32))
++		return -EINVAL;
++
++	raw = kzalloc(sizeof(*raw), GFP_KERNEL);
++	if (!raw)
++		return -ENOMEM;
++	kref_init(&raw->refs);
++	mutex_init(&raw->lock);
++	raw->spi = spi;
++	raw->misc.minor = MISC_DYNAMIC_MINOR;
++	raw->misc.name = "ir_spi";
++	raw->misc.fops = &ir_raw_fops;
++	raw->misc.parent = &spi->dev;
++	spi_set_drvdata(spi, raw);
++	ret = misc_register(&raw->misc);
++	if (ret) {
++		spi_set_drvdata(spi, NULL);
++		kref_put(&raw->refs, ir_raw_free);
++	}
++	return ret;
++}
++
++static void ir_raw_remove(struct spi_device *spi)
++{
++	struct ir_raw *raw = spi_get_drvdata(spi);
++
++	/*
++	 * Stop new opens, wait for any in-flight SPI transfer, then detach.
++	 * File references outlive unbind and can still close safely.
++	 */
++	misc_deregister(&raw->misc);
++	mutex_lock(&raw->lock);
++	raw->spi = NULL;
++	mutex_unlock(&raw->lock);
++	spi_set_drvdata(spi, NULL);
++	kref_put(&raw->refs, ir_raw_free);
++}
++
+ static int ir_spi_probe(struct spi_device *spi)
+ {
+ 	int ret;
+ 	u8 dc;
+ 	struct ir_spi_data *idata;
++
++	if (spi->dev.of_node &&
++	    of_device_is_compatible(spi->dev.of_node, "ir-spi"))
++		return ir_raw_probe(spi);
+ 
+ 	idata = devm_kzalloc(&spi->dev, sizeof(*idata), GFP_KERNEL);
+ 	if (!idata)
+@@ -154,11 +345,14 @@
+ 
+ static int ir_spi_remove(struct spi_device *spi)
+ {
++	if (spi_get_drvdata(spi))
++		ir_raw_remove(spi);
+ 	return 0;
+ }
+ 
+ static const struct of_device_id ir_spi_of_match[] = {
+ 	{ .compatible = "ir-spi-led" },
++	{ .compatible = "ir-spi" },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, ir_spi_of_match);
+diff --git a/arch/arm64/boot/dts/vendor/qcom/zijin-sm7325.dtsi b/arch/arm64/boot/dts/vendor/qcom/zijin-sm7325.dtsi
+--- a/arch/arm64/boot/dts/vendor/qcom/zijin-sm7325.dtsi
++++ b/arch/arm64/boot/dts/vendor/qcom/zijin-sm7325.dtsi
+@@ -74,7 +74,7 @@
+ &qupv3_se15_spi {
+ 	status = "ok";
+ 	ir-spi@0 {
+-		compatible = "ir-spi-led";
++		compatible = "ir-spi";
+ 		reg = <0>;
+ 		spi-max-frequency = <19200000>;
+ 		status = "ok";

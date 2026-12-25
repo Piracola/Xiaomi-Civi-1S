@@ -17,8 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         profile: [builtin, modular]
+        radio: ['6750', '6490']
     env:
       PROFILE: ${{ matrix.profile }}
+      RADIO: ${{ matrix.radio }}
       ARCH: arm64
       LLVM: '1'
       LLVM_IAS: '1'
@@ -59,8 +61,8 @@ jobs:
       - name: Prepare the isolated source tree
         run: |
           set -euo pipefail
-          for change in display-thermal embms-linkage; do
-            git -C kernel apply --whitespace=error "../patches/$change.patch"
+          for change in display-thermal embms-linkage infrared wlan; do
+            git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 tests/display_thermal.py kernel
           test ! -e kernel/drivers/zijin
@@ -99,7 +101,7 @@ jobs:
             https://codeload.github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b/tar.gz/54220fd601050b350b2af7adc913089ebf0e7aed \
             | tar -xz -C "$RUNNER_TEMP/clang" --strip-components=1
           echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
-          echo "LOCALVERSION=-$PROFILE-${GITHUB_SHA:0:10}" >> "$GITHUB_ENV"
+          echo "LOCALVERSION=-$PROFILE-${GITHUB_SHA:0:10}-$RADIO" >> "$GITHUB_ENV"
           df -h .
 
       - name: Configure the selected hardware profile
@@ -122,7 +124,13 @@ jobs:
             make -C "$src" O="$out" olddefconfig
           done
           "$src/scripts/config" --file "$out/.config" -m HID_AKSYS_QRD -e AKSYS_QRD_FF -m USB_F_DTP
+          # A separate build for the other vendor radio. Never mix Module.symvers.
+          if [[ $RADIO == 6490 ]]; then
+            "$src/scripts/config" --file "$out/.config" -d CNSS_QCA6750 -e CNSS_QCA6490
+          fi
           make -C "$src" O="$out" olddefconfig
+          grep -Fx "CONFIG_CNSS_QCA${RADIO}=y" out/.config
+          test "$(grep -Ec '^CONFIG_CNSS_QCA(6750|6490)=y$' out/.config)" = 1
           grep -Fx "CONFIG_DRM_MSM_LAHAINA_TECHPACK=$linkage" out/.config
           for opt in HID_AKSYS_QRD USB_F_DTP; do
             grep -Fx "CONFIG_$opt=m" out/.config
@@ -154,11 +162,24 @@ jobs:
           /usr/bin/python3 tests/verify_modules.py out "$PROFILE" | tee report/verification.json
           (cd out/drivers/zijin && sha256sum *.ko) > report/modules.sha256
 
+      - name: Check wireless and infrared paths
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 tests/wlan.py kernel out --radio "$RADIO" | tee report/wlan.json
+          /usr/bin/python3 tests/infrared.py kernel out | tee report/infrared.log
+
+      - name: Verify all loadable modules and the complete stock inventory
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 tests/verify_inventory.py out "$PROFILE" "$RADIO" > report/inventory.json
+          (cd out && find . -type f -name '*.ko' -print0 | sort -z | xargs -0 sha256sum) > report/all-modules.sha256
+          test -s report/inventory.json
+
       - name: Retain diagnostics only
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: zijin-compat-${{ matrix.profile }}
+          name: zijin-compat-${{ matrix.profile }}-${{ matrix.radio }}
           path: report/
           retention-days: 14
           if-no-files-found: warn
