@@ -1,0 +1,170 @@
+--- a/techpack/display/msm/dsi/dsi_panel.c
++++ b/techpack/display/msm/dsi/dsi_panel.c
+@@ -12,6 +12,7 @@
+ #include <video/mipi_display.h>
+ 
+ #include "dsi_panel.h"
++#include "k9e_alpha_table.h"
+ #include "dsi_display.h"
+ #include "dsi_ctrl_hw.h"
+ #include "dsi_parser.h"
+@@ -774,6 +775,95 @@
+ 	return 0;
+ }
+ 
++#define DSI_K9E_PANEL_ID 0x004b394500420200ULL
++
++static int dsi_panel_parse_k9e_alpha(struct dsi_panel *panel)
++{
++	struct dsi_parser_utils *utils = &panel->utils;
++	struct dsi_k9e_alpha *cfg = &panel->k9e_alpha;
++	u64 id = 0;
++	bool named;
++	int rc;
++
++	named = panel->name &&
++		!strcmp(panel->name, "xiaomi 42 02 0a cmd mode dsc dsi panel");
++	rc = utils->read_u64(utils->data, "mi,panel-id", &id);
++	cfg->identified = named || (!rc && id == DSI_K9E_PANEL_ID);
++	cfg->valid = false;
++	if (!cfg->identified)
++		return 0;
++	if (rc || !named || id != DSI_K9E_PANEL_ID ||
++	    !utils->read_bool(utils->data, "mi,local-hbm-enabled"))
++		return -EINVAL;
++
++	if (utils->read_u32(utils->data, "mi,local-hbm-on-87-index",
++			    &cfg->normal_index) ||
++	    utils->read_u32(utils->data, "mi,local-hbm-hlpm-on-87-index",
++			    &cfg->hlpm_index) ||
++	    utils->read_u32(utils->data, "mi,doze-lbm-dbv-level",
++			    &cfg->doze_lbm) ||
++	    utils->read_u32(utils->data, "mi,doze-hbm-dbv-level",
++			    &cfg->doze_hbm))
++		return -EINVAL;
++
++	/* The K9E 60 and 120 Hz sequences have the same two AA slots. */
++	if (cfg->normal_index != 5 || cfg->hlpm_index != 10 ||
++	    !cfg->doze_lbm || cfg->doze_lbm > cfg->doze_hbm ||
++	    cfg->doze_hbm >= ARRAY_SIZE(k9e_alpha_table))
++		return -EINVAL;
++	cfg->valid = true;
++	return 0;
++}
++
++static int dsi_panel_update_k9e_alpha(struct dsi_panel *panel,
++				      enum dsi_cmd_set_type type)
++{
++	struct dsi_display_mode_priv_info *mode = panel->cur_mode->priv_info;
++	const struct dsi_k9e_alpha *cfg = &panel->k9e_alpha;
++	const struct dsi_panel_cmd_set *set;
++	struct dsi_cmd_desc *cmd;
++	u32 index, level, alpha;
++	u8 *payload;
++
++	if (!cfg->identified && mode->dsc.config.dsc_panel_id != DSI_K9E_PANEL_ID)
++		return 0;
++	if (!cfg->valid || !mode->dsc_enabled ||
++	    mode->dsc.config.dsc_panel_id != DSI_K9E_PANEL_ID)
++		return -EINVAL;
++
++	level = cfg->last_nonzero;
++	if (level >= ARRAY_SIZE(k9e_alpha_table))
++		return -ERANGE;
++	if (type == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT) {
++		index = cfg->normal_index;
++	} else if (type == DSI_CMD_SET_MI_LOCAL_HBM_HLPM_WHITE_1000NIT) {
++		index = cfg->hlpm_index;
++		if (panel->doze_mode_active == DSI_DOZE_MODE_LP_LBM)
++			level = min(level, cfg->doze_lbm);
++		else if (panel->doze_mode_active == DSI_DOZE_MODE_LP_HBM)
++			level = min(level, cfg->doze_hbm);
++		else
++			return -EINVAL;
++	} else {
++		return -EINVAL;
++	}
++
++	set = &mode->cmd_sets[type];
++	if (!set->cmds || index >= set->count)
++		return -EINVAL;
++	cmd = &set->cmds[index];
++	payload = (u8 *)cmd->msg.tx_buf;
++	if (!payload || cmd->msg.type != MIPI_DSI_DCS_LONG_WRITE ||
++	    cmd->msg.tx_len != 3 || payload[0] != 0x87)
++		return -EINVAL;
++
++	/* Only the selected three-byte AA command belongs to this table. */
++	alpha = k9e_alpha_table[level];
++	payload[1] = (alpha >> 8) & 0x0f;
++	payload[2] = alpha & 0xff;
++	return 0;
++}
++
+ static int dsi_panel_set_fod_hbm(struct dsi_panel *panel, bool status)
+ {
+ 	const struct dsi_panel_cmd_set *set;
+@@ -806,7 +896,13 @@
+ 	if (!set->count || !set->cmds)
+ 		return -EOPNOTSUPP;
+ 
+-	/* K9E has a fixed ON payload but a 12-bit OFF_TO_NORMAL placeholder. */
++	if (status) {
++		rc = dsi_panel_update_k9e_alpha(panel, type);
++		if (rc)
++			return rc;
++	}
++
++	/* K9E uses a 12-bit 0x51 placeholder only for OFF_TO_NORMAL. */
+ 	if ((type == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT &&
+ 	     panel->local_hbm_on_1000nit_51_index >= 0) ||
+ 	    (type == DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL &&
+@@ -921,6 +1017,9 @@
+ 	bl->real_bl_level = bl_lvl;
+ 	if (rc < 0)
+ 		return rc;
++	if (bl_lvl && panel->k9e_alpha.valid &&
++	    !atomic_read(&panel->esd_recovery_pending))
++		panel->k9e_alpha.last_nonzero = bl_lvl;
+ 
+ 	rc = dsi_panel_set_doze_status(panel, (panel->doze_mode_requested !=
+ 					       DSI_DOZE_MODE_NOLP));
+@@ -4099,6 +4198,11 @@
+ 	if (rc)
+ 		DSI_DEBUG("failed to parse doze, rc=%d", rc);
+ 
++	/* Invalid alpha metadata blocks local HBM, not ordinary scanout. */
++	rc = dsi_panel_parse_k9e_alpha(panel);
++	if (rc)
++		DSI_ERR("invalid K9E alpha data, rc=%d\n", rc);
++
+ 	rc = dsi_panel_parse_fod(panel);
+ 	if (rc) {
+ 		DSI_ERR("failed to parse fod, rc=%d\n", rc);
+--- a/techpack/display/msm/dsi/dsi_panel.h
++++ b/techpack/display/msm/dsi/dsi_panel.h
+@@ -212,6 +212,16 @@
+ 	DSI_DOZE_MODE_LP_HBM,
+ };
+ 
++struct dsi_k9e_alpha {
++	bool identified;
++	bool valid;
++	u32 normal_index;
++	u32 hlpm_index;
++	u32 doze_lbm;
++	u32 doze_hbm;
++	u32 last_nonzero;
++};
++
+ struct dsi_panel {
+ 	const char *name;
+ 	const char *type;
+@@ -288,6 +298,7 @@
+ 	int local_hbm_on_1000nit_51_index;
+ 	int local_hbm_off_to_normal_51_index;
+ 	bool fod_hbm_dirty;
++	struct dsi_k9e_alpha k9e_alpha;
+ };
+ 
+ static inline bool dsi_panel_ulps_feature_enabled(struct dsi_panel *panel)

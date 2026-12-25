@@ -1,0 +1,414 @@
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c
+@@ -43,6 +43,7 @@
+ //#define USE_DEFAULT_TOUCH_REPORT_CONFIG
+ 
+ #define TOUCH_REPORT_CONFIG_SIZE 128
++#define TOUCH_FOD_WIDTH_MAX 100U
+ 
+ enum touch_status {
+ 	LIFT = 0,
+@@ -147,6 +148,8 @@
+ 	unsigned int max_x;
+ 	unsigned int max_y;
+ 	unsigned int max_objects;
++	unsigned int fod_slot; /* max_objects when no slot owns the width axes */
++	unsigned int prev_overlap;
+ 	struct mutex report_mutex;
+ 	struct input_dev *input_dev;
+ 	struct touch_data touch_data;
+@@ -157,7 +160,6 @@
+ };
+ 
+ static struct touch_hcd *touch_hcd;
+-static unsigned int pre_overlap = 0;
+ 
+ #define CENTER_X_MONA 5400
+ #define CENTER_Y_MONA 21470
+@@ -198,12 +200,27 @@
+ 	}
+ }
+ 
++/* Serialized by report_mutex together with the contact state. */
++static void touch_clear_fod_width(void)
++{
++	if (touch_hcd->fod_slot < touch_hcd->input_params.max_objects) {
++#ifdef TYPE_B_PROTOCOL
++		input_mt_slot(touch_hcd->input_dev, touch_hcd->fod_slot);
++#endif
++		input_report_abs(touch_hcd->input_dev, ABS_MT_WIDTH_MAJOR, 0);
++		input_report_abs(touch_hcd->input_dev, ABS_MT_WIDTH_MINOR, 0);
++	}
++	touch_hcd->fod_slot = touch_hcd->input_params.max_objects;
++	touch_hcd->prev_overlap = 0;
++}
++
+ static void touch_fod_up_event(void)
+ {
+ 	struct syna_tcm_hcd *tcm_hcd = touch_hcd->tcm_hcd;
+ 
+ 	LOGI(tcm_hcd->pdev->dev.parent, "FOD UP Detected\n");
+ 	input_report_key(touch_hcd->input_dev, BTN_INFO, 0);
++	touch_clear_fod_width();
+ 	input_sync(touch_hcd->input_dev);
+ 	tcm_hcd->fod_display_enabled = false;
+ }
+@@ -214,13 +231,15 @@
+ 
+ 	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
+ 
+-	if (touch_hcd->input_dev == NULL)
++	mutex_lock(&touch_hcd->report_mutex);
++	if (!touch_hcd->input_dev) {
++		mutex_unlock(&touch_hcd->report_mutex);
+ 		return 0;
+-
+-	mutex_lock(&touch_hcd->report_mutex);
+-
++	}
++
++	touch_clear_fod_width();
+ 	/* finger down */
+-	for (idx = 0; idx < touch_hcd->max_objects; idx++) {
++	for (idx = 0; idx < touch_hcd->input_params.max_objects; idx++) {
+ #ifdef TYPE_B_PROTOCOL
+ 		input_mt_slot(touch_hcd->input_dev, idx);
+ 		input_mt_report_slot_state(touch_hcd->input_dev,
+@@ -230,8 +249,6 @@
+ 				BTN_TOUCH, 1);
+ 		input_report_key(touch_hcd->input_dev,
+ 				BTN_TOOL_FINGER, 1);
+-		input_report_abs(touch_hcd->input_dev,
+-				ABS_MT_TOUCH_MAJOR, 0);
+ 
+ #ifndef TYPE_B_PROTOCOL
+ 		input_mt_sync(touch_hcd->input_dev);
+@@ -247,6 +264,27 @@
+ 	LOGN(tcm_hcd->pdev->dev.parent, "-----exit-----%s\n", __func__);
+ 
+ 	return 0;
++}
++
++/* Called with report_mutex held. */
++static void touch_release_slots_locked(void)
++{
++#ifdef TYPE_B_PROTOCOL
++	unsigned int idx;
++
++	for (idx = 0; idx < touch_hcd->input_params.max_objects; idx++) {
++		input_mt_slot(touch_hcd->input_dev, idx);
++		input_mt_report_slot_state(touch_hcd->input_dev,
++				MT_TOOL_FINGER, 0);
++		touch_hcd->prev_status[idx] = LIFT;
++	}
++#endif
++	input_report_key(touch_hcd->input_dev, BTN_TOUCH, 0);
++	input_report_key(touch_hcd->input_dev, BTN_TOOL_FINGER, 0);
++#ifndef TYPE_B_PROTOCOL
++	input_mt_sync(touch_hcd->input_dev);
++#endif
++	input_sync(touch_hcd->input_dev);
+ }
+ 
+ /**
+@@ -256,16 +294,13 @@
+  */
+ int touch_free_objects(struct syna_tcm_hcd *tcm_hcd)
+ {
+-#ifdef TYPE_B_PROTOCOL
+-	unsigned int idx;
+-#endif
+-
+ 	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
+ 
+-	if (touch_hcd->input_dev == NULL)
++	mutex_lock(&touch_hcd->report_mutex);
++	if (!touch_hcd->input_dev) {
++		mutex_unlock(&touch_hcd->report_mutex);
+ 		return 0;
+-
+-	mutex_lock(&touch_hcd->report_mutex);
++	}
+ 
+ 	/* clear FOD finger flag */
+ 	if (tcm_hcd->fod_finger) {
+@@ -273,24 +308,11 @@
+ 		/*For FOD_STATUS_DELETED */
+ 		LOGN(tcm_hcd->pdev->dev.parent, "touch free FOD event\n");
+ 		touch_fod_up_event();
+-	}
+-
+-#ifdef TYPE_B_PROTOCOL
+-	for (idx = 0; idx < touch_hcd->max_objects; idx++) {
+-		input_mt_slot(touch_hcd->input_dev, idx);
+-		input_mt_report_slot_state(touch_hcd->input_dev,
+-				MT_TOOL_FINGER, 0);
+-	}
+-#endif
+-
+-	input_report_key(touch_hcd->input_dev,
+-			BTN_TOUCH, 0);
+-	input_report_key(touch_hcd->input_dev,
+-			BTN_TOOL_FINGER, 0);
+-#ifndef TYPE_B_PROTOCOL
+-	input_mt_sync(touch_hcd->input_dev);
+-#endif
+-	input_sync(touch_hcd->input_dev);
++	} else {
++		touch_clear_fod_width();
++	}
++
++	touch_release_slots_locked();
+ 
+ 	mutex_unlock(&touch_hcd->report_mutex);
+ 	LOGN(tcm_hcd->pdev->dev.parent, "-----exit-----%s\n", __func__);
+@@ -767,6 +789,68 @@
+ 	return 0;
+ }
+ 
++/* Compare raw coordinates before any board-specific axis transforms. */
++static void touch_update_fod_slot(void)
++{
++	struct syna_tcm_hcd *tcm_hcd = touch_hcd->tcm_hcd;
++	struct touch_data *data = &touch_hcd->touch_data;
++	unsigned int count = touch_hcd->input_params.max_objects;
++	unsigned int slot = count;
++	unsigned int idx, x, y;
++
++	if (tcm_hcd->fod_enabled && tcm_hcd->fod_finger &&
++	    tcm_hcd->finger_unlock_status) {
++		x = le2_to_uint(data->gesture_data.x_pos);
++		y = le2_to_uint(data->gesture_data.y_pos);
++		for (idx = 0; idx < count; idx++) {
++			struct object_data *obj = &data->object_data[idx];
++
++			if (obj->status != FINGER && obj->status != GLOVED_FINGER)
++				continue;
++			if (data->gesture_id != GESTURE_TOUCH_AND_HOLD_DOWN_EVENT &&
++			    data->gesture_id != GESTURE_TOUCH_AND_HOLD_MOVE_EVENT) {
++				/* No new area measurement. Retain a live slot only. */
++				if (idx == touch_hcd->fod_slot)
++					return;
++				continue;
++			}
++			if (obj->x_pos == x && obj->y_pos == y) {
++				if (idx == touch_hcd->fod_slot)
++					return;
++				if (slot == count)
++					slot = idx;
++			}
++		}
++	}
++
++	if (slot != touch_hcd->fod_slot) {
++		touch_clear_fod_width();
++		touch_hcd->fod_slot = slot;
++	}
++}
++
++static void touch_report_fod_width(unsigned int slot)
++{
++	struct touch_data *data = &touch_hcd->touch_data;
++	unsigned int overlap = data->gesture_data.area[0];
++	unsigned int major = data->gesture_data.area[1];
++
++	if (slot != touch_hcd->fod_slot ||
++	    (data->gesture_id != GESTURE_TOUCH_AND_HOLD_DOWN_EVENT &&
++	     data->gesture_id != GESTURE_TOUCH_AND_HOLD_MOVE_EVENT))
++		return;
++
++	/* Keep the vendor repeat indication within the advertised range. */
++	if (overlap && overlap == touch_hcd->prev_overlap &&
++	    overlap < TOUCH_FOD_WIDTH_MAX)
++		overlap++;
++	overlap = min(overlap, TOUCH_FOD_WIDTH_MAX);
++	touch_hcd->prev_overlap = overlap;
++	input_report_abs(touch_hcd->input_dev, ABS_MT_WIDTH_MINOR, overlap);
++	input_report_abs(touch_hcd->input_dev, ABS_MT_WIDTH_MAJOR,
++			 min(major, TOUCH_FOD_WIDTH_MAX));
++}
++
+ /**
+  * touch_report() - Report touch events
+  *
+@@ -779,7 +863,6 @@
+ 	unsigned int idx;
+ 	unsigned int x;
+ 	unsigned int y;
+-	unsigned int fod_overlap;
+ 	unsigned int temp;
+ 	unsigned int status;
+ 	unsigned int touch_count;
+@@ -788,10 +871,8 @@
+ 	struct syna_tcm_hcd *tcm_hcd = touch_hcd->tcm_hcd;
+ 	const struct syna_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
+ 
+-	if (!touch_hcd->init_touch_ok)
+-		return;
+-
+-	if (touch_hcd->input_dev == NULL)
++	/* Reconfiguration may be waiting for a reply on this same IRQ. */
++	if (!READ_ONCE(touch_hcd->init_touch_ok))
+ 		return;
+ 
+ 	if (tcm_hcd->in_suspending) {
+@@ -802,6 +883,8 @@
+ 		return;
+ 
+ 	mutex_lock(&touch_hcd->report_mutex);
++	if (!READ_ONCE(touch_hcd->init_touch_ok) || !touch_hcd->input_dev)
++		goto exit;
+ 
+ 	retval = touch_parse_report();
+ 	if (retval < 0) {
+@@ -816,13 +899,19 @@
+ #if WAKEUP_GESTURE
+ 	x = le2_to_uint(touch_data->gesture_data.x_pos);
+ 	y = le2_to_uint(touch_data->gesture_data.y_pos);
+-	fod_overlap = touch_data->gesture_data.area[0];
+ 	LOGD(tcm_hcd->pdev->dev.parent,
+ 			"Gesture Event:%02x, Gesture Data:x:%4d, y:%4d, major:%2d, fod_overlap:%2d\n",
+ 			touch_data->gesture_id, x, y, touch_data->gesture_data.area[1], touch_data->gesture_data.area[0]);
+ 	LOGD(tcm_hcd->pdev->dev.parent,
+ 			"fod_enabled: %d, finger_unlock_status:%d, fod_finger:%d\n",
+ 			tcm_hcd->fod_enabled, tcm_hcd->finger_unlock_status, tcm_hcd->fod_finger);
++	/* A disable request can stop hold reports before the final UP. */
++	if (!tcm_hcd->fod_enabled && tcm_hcd->fod_finger) {
++		tcm_hcd->fod_finger = false;
++		touch_fod_up_event();
++		if (tcm_hcd->in_suspend)
++			touch_release_slots_locked();
++	}
+ 	if (tcm_hcd->fod_enabled && (tcm_hcd->finger_unlock_status || tcm_hcd->fod_finger)) {
+ 		if (touch_data->gesture_id == GESTURE_TOUCH_AND_HOLD_DOWN_EVENT ||
+ 				touch_data->gesture_id == GESTURE_TOUCH_AND_HOLD_MOVE_EVENT) {
+@@ -834,6 +923,10 @@
+ 			if (tcm_hcd->fod_finger) {
+ 				tcm_hcd->fod_finger = false;
+ 				touch_fod_up_event();
++			}
++			if (tcm_hcd->in_suspend) {
++				touch_release_slots_locked();
++				goto exit;
+ 			}
+ 			goto finger_pos;
+ 		}
+@@ -861,6 +954,7 @@
+ 		goto exit;
+ 
+ finger_pos:
++	touch_update_fod_slot();
+ 	touch_count = 0;
+ 
+ 	for (idx = 0; idx < touch_hcd->max_objects; idx++) {
+@@ -920,15 +1014,7 @@
+ 			input_report_abs(touch_hcd->input_dev,
+ 					ABS_MT_POSITION_Y, y);
+ 
+-			if (tcm_hcd->fod_enabled && tcm_hcd->fod_finger && tcm_hcd->finger_unlock_status) {
+-				if (pre_overlap == fod_overlap)
+-					fod_overlap++;
+-				input_report_abs(touch_hcd->input_dev,
+-					ABS_MT_TOUCH_MINOR, fod_overlap);
+-				input_report_abs(touch_hcd->input_dev,
+-					ABS_MT_TOUCH_MAJOR, touch_data->gesture_data.area[1]);
+-
+-			}
++			touch_report_fod_width(idx);
+ 
+ #ifndef TYPE_B_PROTOCOL
+ 			input_mt_sync(touch_hcd->input_dev);
+@@ -958,8 +1044,6 @@
+ 	input_sync(touch_hcd->input_dev);
+ 
+ exit:
+-	if (tcm_hcd->fod_finger)
+-		pre_overlap = fod_overlap;
+ 	mutex_unlock(&touch_hcd->report_mutex);
+ 
+ 	return;
+@@ -975,18 +1059,23 @@
+ static int touch_set_input_params(void)
+ {
+ 	struct syna_tcm_hcd *tcm_hcd = touch_hcd->tcm_hcd;
++	int retval;
+ 
+ 	input_set_abs_params(touch_hcd->input_dev,
+ 			ABS_MT_POSITION_X, 0, touch_hcd->max_x, 0, 0);
+ 	input_set_abs_params(touch_hcd->input_dev,
+ 			ABS_MT_POSITION_Y, 0, touch_hcd->max_y, 0, 0);
+ 	input_set_abs_params(touch_hcd->input_dev,
+-			ABS_MT_TOUCH_MINOR, 0, 100, 0, 0);
++			ABS_MT_WIDTH_MAJOR, 0, TOUCH_FOD_WIDTH_MAX, 0, 0);
+ 	input_set_abs_params(touch_hcd->input_dev,
+-			ABS_MT_TOUCH_MAJOR, 0, 100, 0, 0);
+-
+-	input_mt_init_slots(touch_hcd->input_dev, touch_hcd->max_objects,
+-			INPUT_MT_DIRECT);
++			ABS_MT_WIDTH_MINOR, 0, TOUCH_FOD_WIDTH_MAX, 0, 0);
++
++	retval = input_mt_init_slots(touch_hcd->input_dev,
++				     touch_hcd->max_objects, INPUT_MT_DIRECT);
++	if (retval < 0)
++		return retval;
++	touch_hcd->fod_slot = touch_hcd->max_objects;
++	touch_hcd->prev_overlap = 0;
+ 
+ 	touch_hcd->input_params.max_x = touch_hcd->max_x;
+ 	touch_hcd->input_params.max_y = touch_hcd->max_y;
+@@ -1218,22 +1307,25 @@
+  */
+ static int touch_check_input_params(void)
+ {
+-	unsigned int size;
++	struct object_data *objects;
+ 	struct syna_tcm_hcd *tcm_hcd = touch_hcd->tcm_hcd;
+ 
+ 	if (touch_hcd->max_x == 0 && touch_hcd->max_y == 0)
+ 		return 0;
+ 
+-	if (touch_hcd->input_params.max_objects != touch_hcd->max_objects) {
+-		kfree(touch_hcd->touch_data.object_data);
+-		size = sizeof(*touch_hcd->touch_data.object_data);
+-		size *= touch_hcd->max_objects;
+-		touch_hcd->touch_data.object_data = kzalloc(size, GFP_KERNEL);
+-		if (!touch_hcd->touch_data.object_data) {
++	/* Registration can fail after resizing objects but before caching
++	 * the new slot count. Reallocate on retry even if the count reverted.
++	 */
++	if (!touch_hcd->input_dev || !touch_hcd->touch_data.object_data ||
++	    touch_hcd->input_params.max_objects != touch_hcd->max_objects) {
++		objects = kcalloc(touch_hcd->max_objects, sizeof(*objects), GFP_KERNEL);
++		if (!objects) {
+ 			LOGE(tcm_hcd->pdev->dev.parent,
+-					"Failed to allocate memory for touch_hcd->touch_data.object_data\n");
++			     "Failed to allocate touch objects\n");
+ 			return -ENOMEM;
+ 		}
++		kfree(touch_hcd->touch_data.object_data);
++		touch_hcd->touch_data.object_data = objects;
+ 		return 1;
+ 	}
+ 
+@@ -1267,7 +1359,7 @@
+ 		return 0;
+ 	}
+ 
+-	touch_hcd->init_touch_ok = false;
++	WRITE_ONCE(touch_hcd->init_touch_ok, false);
+ 
+ 	touch_free_objects(tcm_hcd);
+ 
+@@ -1311,9 +1403,9 @@
+ 	}
+ 
+ exit:
++	WRITE_ONCE(touch_hcd->init_touch_ok, !retval && touch_hcd->input_dev &&
++		   touch_hcd->max_objects && (touch_hcd->max_x || touch_hcd->max_y));
+ 	mutex_unlock(&touch_hcd->report_mutex);
+-
+-	touch_hcd->init_touch_ok = retval < 0 ? false : true;
+ 
+ 	return retval;
+ }

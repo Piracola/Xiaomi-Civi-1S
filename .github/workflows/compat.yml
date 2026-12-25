@@ -51,6 +51,7 @@ jobs:
           "$RUNNER_TEMP/compat"
           gcc -std=gnu11 -Wall -Wextra -Werror tests/ufs.c -o "$RUNNER_TEMP/ufs"
           "$RUNNER_TEMP/ufs"
+          python3 -B tests/camlog.py
 
       - name: Fetch the exact 5.4.302 baseline
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -65,11 +66,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for change in display-thermal embms-linkage infrared wlan ufs-health touch-fod panel charger media; do
+          for change in display-thermal embms-linkage infrared wlan ufs-health \
+                        touch-fod touch-modes touch-input gt9916 \
+                        panel panel-esd panel-alpha charger media; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 tests/display_thermal.py kernel
           python3 -B tests/touch_lifecycle.py kernel
+          python3 -B tests/touch_modes.py kernel
+          python3 -B tests/touch_input.py kernel
+          python3 -B tests/gt9916.py kernel
           python3 -B tests/media_route.py kernel
           test ! -e kernel/drivers/zijin
           cp -R drivers/zijin kernel/drivers/
@@ -85,6 +91,11 @@ jobs:
               "repos/$repo/contents/$file?ref=$revision" > "$dest"
           }
           micode=0091b8a2fe6600c7056a0c7f93e1e45af7492c3e
+          alpha="$RUNNER_TEMP/mi_disp_nvt_alpha_data.h"
+          fetch_source MiCode/Xiaomi_Kernel_OpenSource "$micode" \
+            techpack/display/msm/mi_disp/mi_disp_nvt_alpha_data.h "$alpha"
+          printf '%s  %s\n' e7e74f207871af35812a7b8dbcd6358da34a7675f7d46dc92ad89d5deeba0f8d "$alpha" | sha256sum -c -
+          python3 -B tests/panel_alpha.py --import kernel "$alpha"
           while read -r digest file; do
             dest="kernel/drivers/zijin/${file##*/}"
             if [[ $file == include/* ]]; then
@@ -196,6 +207,8 @@ jobs:
         run: |
           set -euo pipefail
           /usr/bin/python3 -B tests/panel.py kernel out | tee report/panel.log
+          /usr/bin/python3 -B tests/panel_esd.py kernel out | tee report/panel-esd.log
+          /usr/bin/python3 -B tests/panel_alpha.py kernel out | tee report/panel-alpha.log
 
       - name: Verify K8 power supply requests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

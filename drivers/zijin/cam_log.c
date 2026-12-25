@@ -5,6 +5,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/poll.h>
+#include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -19,11 +20,11 @@ static DECLARE_WAIT_QUEUE_HEAD(ready);
 static char record[CAMLOG_MAX_TEXT + 1];
 static size_t cursor, available;
 
-/* The public redwood producer takes no payload and emits only a debug log. */
+/* The stock ABI reports a debug event. Only /dev/camlog writes carry text. */
 void camlog_send_message(void);
 void camlog_send_message(void)
 {
-	pr_debug("cameralog: camlog_send_message\n");
+	printk(KERN_DEBUG KBUILD_MODNAME ":  camlog_send_message ss  \n");
 }
 EXPORT_SYMBOL(camlog_send_message);
 
@@ -70,9 +71,15 @@ static ssize_t camlog_write(struct file *file, const char __user *buf,
 	kfree(text);
 	if (len < 0)
 		return len;
-	if (len)
-		wake_up_interruptible(&ready);
-	return count;
+	wake_up_interruptible(&ready);
+	/* Stock write reports the text length, excluding the read delimiter. */
+	return len ? len - 1 : 0;
+}
+
+static int camlog_release(struct inode *inode, struct file *file)
+{
+	wake_up_interruptible(&ready);
+	return 0;
 }
 
 static __poll_t camlog_poll(struct file *file, poll_table *wait)
@@ -84,6 +91,7 @@ static __poll_t camlog_poll(struct file *file, poll_table *wait)
 static const struct file_operations camlog_fops = {
 	.owner = THIS_MODULE,
 	.open = nonseekable_open,
+	.release = camlog_release,
 	.llseek = no_llseek,
 	.poll = camlog_poll,
 	.read = camlog_read,

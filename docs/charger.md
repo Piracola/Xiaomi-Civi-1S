@@ -24,6 +24,14 @@
 
 六个新增属性位于 `/sys/class/qcom-battery/` 下，权限为 0444。原厂 `server_sn`、`server_result` 和 `adsp_result` 的配套认证服务未移植。基线多出的 `charging_enabled` 控制路径也保留原逻辑，不能认定全部 K8 行为已恢复。
 
+## 电量上报与低电保护
+
+公开 K8 模块中的[两项导入](stock-imports.csv)都只在 `battery_psy_get_prop` 读取电量时调用。用 pyelftools 和 Capstone 核对重定位表、数据和指令，`battery_prop_map[4]` 对应属性 0x2e，跳转表 .rodata+0xcd 将它分派到 .text+0x24f8。0x2524 和 0x2534 调用 `power_debug_print_enabled`，此版本未使用其返回值。0x252c 把电量传给 `mi_power_save_battery_cave`，0x2530 把返回值写回上报结果。两者均未出现在限流写入路径。小米 [lisa 源码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/57ee2b068000ac79caa7c076d0d9bb1a9260e8a4/drivers/power/supply/qti_battery_charger.c#L1736-L1746)和 [zijin 分支附带的 odin 驱动](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/drivers/power/supply/qti_battery_charger_odin.c#L1759-L1769)用前者控制日志，后者的调用没有实际的 USB 状态判断。公开调用点无法确认电量修正算法或生效条件，本轮未补入这两个接口。
+
+[小米 zijin 源码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/drivers/power/supply/qti_battery_charger.c#L1735-L1755)与原厂 K8 的 0x24f8、0x2554 一致。配置 BQ_FUEL_GAUGE 时，电量先整除 100，温度按有符号数整除 10。[5.4.302](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/power/supply/qti_battery_charger.c#L1044-L1052)两处均保留四舍五入。单看取整，原始电量值 9950 会分别得到 99% 和 100%，原厂后续修正仍未知。
+
+电量百分比同时供内核使用。[BCL](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/thermal/qcom/bcl_soc.c#L57-L100)按 100 减电量判断是否触发低电保护，[ICNSS2](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/soc/qcom/icnss2/power.c#L835-L889)可据此选择无线供电电压。两者均可能受一百分点的变化影响。公开设备树的 [bcl_soc 节点](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/arch/arm64/boot/dts/vendor/qcom/pm7325b.dtsi#L45-L49)标记为禁用，ICNSS2 还要求 [qcom,psf-supported](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/soc/qcom/icnss2/main.c#L3631-L3636)。编译配置无法证明原厂设备树已启用这两条路径。待核实最终设备树、上报电量与保护触发时机后再评估取整差异。
+
 ## 闪光灯和故障处理
 
 [闪光灯驱动](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/leds/leds-qti-flash.c#L885-L906)与公开样本的 `qti_flash_led_calc_max_avail_current` 均向 `qti_battery_charger_get_prop` 请求 battery 的内阻。公开样本调用位于闪光灯模块 .text 的 0x778，外部枚举为 0，充电模块在 0x770 调用传输函数，电池内部编号为 22，导出版本值为 `0x47653d56`。零值在调用方有特殊含义，传输错误需明确上报。

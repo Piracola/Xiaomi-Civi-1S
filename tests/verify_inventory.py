@@ -150,6 +150,21 @@ def linked_tables(image, addresses, profile):
     require(image.startswith(struct.pack("<QQQ376x", 0x10, 0, 1 << 3), ids),
             "QBT EV_ABS match")
     checked = ["fs-exfat", "qbt_touch_ids:EV_ABS"]
+    # The GKI ramdisk has pinctrl_msm pre: qcom-pdc. In the built-in
+    # configuration IRQCHIP_DECLARE is walked by init_IRQ before initcalls.
+    pdc = addresses["__of_table_pdc_yupik"]
+    start, end = addresses["__irqchip_of_table"], addresses["irqchip_of_match_end"]
+    require(base <= start <= pdc < end and end + 200 <= base + len(image) and
+            (end - start) % 200 == (pdc - start) % 200 == 0, "PDC early IRQ table")
+    for pos in range(start - base, end - base, 200):
+        require(any(image[pos + off] for off in (0, 32, 64)), "early IRQ table truncated")
+    require(image.startswith(bytes(200), end - base), "IRQ table terminator")
+    require(pdc >= base and image.startswith(struct.pack("<64x128s", b"qcom,yupik-pdc"),
+                                            pdc - base), "PDC OF match")
+    check_probe(pdc - base + 192)
+    require(pointer(pdc - base + 192, 4) ==
+            pointer(addresses["__of_table_qcom_pdc"] - base + 192, 4), "PDC initializer")
+    checked.append("IRQCHIP_DECLARE:qcom,yupik-pdc")
     if profile == "builtin":
         # spi_driver.id_table points to a struct spi_device_id starting with name.
         driver, = [addr - base for name, addr in addresses.items()
@@ -218,6 +233,40 @@ def match(rows, built, modules, image, layout, linked, radio="6750"):
     return results
 
 
+def load_plan(modules, rows, recovery):
+    """Describe the two separate graphs. This is not a file for init to run."""
+    def targets(group):
+        return [internal(Path(r["target"]).stem) for r in rows
+                if r["group"] == group and r["evidence"].startswith("module")]
+
+    early = targets("vendor_boot")
+    require(not targets("gki") and early in ([], ["msm_drm"]), "ramdisk targets")
+    first = order(modules, early)
+    require(first == early, ("additional early files required", first))
+    vendor = targets("vendor")
+    require(len(vendor) == len(set(vendor)) and vendor.count("wlan") == 1,
+            "duplicate or absent vendor driver")
+    normal = order(modules, early + vendor)
+    require(normal[:len(first)] == first, "early order")
+    extra = sorted(set(normal) - set(vendor) - set(first))
+    require(extra == ["mmhardware_sysfs_dlkm"], ("changed provider set", extra))
+    require(set(recovery) == set(targets("boot")) | set(extra), "recovery closure")
+    require(set(recovery) <= set(normal), "missing recovery provider")
+    for sequence in (normal, recovery):
+        done = set()
+        for name in sequence:
+            record = modules[name]
+            require(name not in done and set(record["depends"] + record["pre"]) <= done,
+                    ("order violation", name))
+            done.add(name)
+    require(normal.index("qti_battery_charger_main") < normal.index("leds_qti_flash") <
+            normal.index("camera"), "camera/flash/power order")
+    require(normal.index("mi_cnss_statistic") < normal.index("wlan"), "WLAN statistics order")
+    require(normal.index("bt_fm_slim") < normal.index("machine_dlkm"), "machine softdep")
+    return dict(early=first, vendor_after_early=normal[len(first):],
+                recovery=recovery, added=extra, not_requested=sorted(set(modules) - set(normal)))
+
+
 def verify(out, profile, radio):
     require(radio in ("6750", "6490"), radio)
     release = (out / "include/config/kernel.release").read_text().strip()
@@ -258,11 +307,12 @@ def verify(out, profile, radio):
             "Image and module release differ")
     tables = linked_tables(image, linked, profile)
     results = match(stock(), built, modules, image, symbols["module_layout"][0], linked, radio)
+    plan = load_plan(modules, results, recovery)
     # Never treat the two mutually exclusive radio variants as two working drivers.
     transports = {"icnss2", "cnss2"} & set(modules["wlan"]["depends"])
     require(transports == ({"icnss2"} if radio == "6750" else {"cnss2"}), "wrong radio transport")
     return dict(profile=profile, radio=radio, release=release, inventory=results, modules=modules,
-                builtin_tables=tables,
+                builtin_tables=tables, load_plan=plan,
                 dependency_order=load_order, recovery_dependency_order=recovery,
                 modules_checked=len(modules), imports_checked=sum(m["imports"] for m in modules.values()),
                 exports_checked=sum(m["exports"] for m in modules.values()))

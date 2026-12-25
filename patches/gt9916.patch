@@ -1,0 +1,1676 @@
+diff --git a/drivers/input/touchscreen/gt9916/goodix_ts_core.c b/drivers/input/touchscreen/gt9916/goodix_ts_core.c
+--- a/drivers/input/touchscreen/gt9916/goodix_ts_core.c
++++ b/drivers/input/touchscreen/gt9916/goodix_ts_core.c
+@@ -39,9 +39,6 @@
+ #define PINCTRL_STATE_SUSPEND		"pmx_ts_suspend"
+ #define PINCTRL_STATE_BOOT			"pmx_ts_boot"
+ 
+-#define TS_ID_DET1 (336+96)
+-#define TS_ID_DET2 (336+68)
+-
+ #ifdef CONFIG_TOUCH_BOOST
+ extern void touch_irq_boost(void);
+ #endif
+@@ -49,7 +46,6 @@
+ #define EVENT_INPUT 0x1
+ extern void lpm_disable_for_dev(bool on, char event_dev);
+ #endif
+-extern struct device *global_spi_parent_device;
+ struct goodix_module goodix_modules;
+ int core_module_prob_sate = CORE_MODULE_UNPROBED;
+ struct goodix_ts_core *goodix_core_data;
+@@ -237,7 +233,11 @@
+ 
+ static void goodix_ext_sysfs_release(struct kobject *kobj)
+ {
+-	ts_info("Kobject released!");
++	struct goodix_ext_module *module =
++		container_of(kobj, struct goodix_ext_module, kobj);
++
++	if (module->funcs->release)
++		module->funcs->release(module);
+ }
+ 
+ #define to_ext_module(kobj)	container_of(kobj,\
+@@ -1093,25 +1093,23 @@
+ 
+ static void goodix_ts_procfs_init(struct goodix_ts_core *core_data)
+ {
+-	if (!proc_mkdir("goodix_ts", NULL))
++	core_data->proc_dir = proc_mkdir("goodix_ts", NULL);
++	if (!core_data->proc_dir)
+ 		return;
+-	proc_create_data("tp_data_dump",
++
++	core_data->tp_data_dump_proc = proc_create_data("tp_data_dump",
+ 			0666, NULL, &rawdata_proc_fops, core_data);
+-	proc_create_data("goodix_ts/tp_capacitance_data",
+-			0666, NULL, &rawdata_proc_fops, core_data);
+-
+-	if (core_data->bus->ic_type == IC_TYPE_BERLIN_D) {
+-		proc_create_data("goodix_ts/get_frame_data",
+-				0666, NULL, &framedata_proc_fops, core_data);
+-	}
++	proc_create_data("tp_capacitance_data", 0666, core_data->proc_dir,
++			&rawdata_proc_fops, core_data);
++	if (core_data->bus->ic_type == IC_TYPE_BERLIN_D)
++		proc_create_data("get_frame_data", 0666, core_data->proc_dir,
++				&framedata_proc_fops, core_data);
+ }
+ 
+ static void goodix_ts_procfs_exit(struct goodix_ts_core *core_data)
+ {
+-	remove_proc_entry("goodix_ts/tp_capacitance_data", NULL);
+-	if (core_data->bus->ic_type == IC_TYPE_BERLIN_D)
+-		remove_proc_entry("goodix_ts/get_frame_data", NULL);
+-	remove_proc_entry("goodix_ts", NULL);
++	proc_remove(core_data->tp_data_dump_proc);
++	proc_remove(core_data->proc_dir);
+ }
+ 
+ /* event notifier */
+@@ -1210,15 +1208,14 @@
+ 	}
+ 
+ 	r = of_get_named_gpio(node, "goodix,avdd-gpio", 0);
+-	if (r < 0) {
+-		ts_info("can't find avdd-gpio, use other power supply");
+-		board_data->avdd_gpio = 0;
+-	} else {
+-		ts_info("get avdd-gpio[%d] from dt", r);
+-		board_data->avdd_gpio = r;
+-	}
++	/* brl_power_on always drives AVDD. Never fall back to an unowned GPIO. */
++	if (r < 0)
++		return r;
++	board_data->avdd_gpio = r;
+ 
+ 	r = of_get_named_gpio(node, "goodix,iovdd-gpio", 0);
++	if (r == -EPROBE_DEFER)
++		return r;
+ 	if (r < 0) {
+ 		ts_info("can't find iovdd-gpio, use other power supply");
+ 		board_data->iovdd_gpio = 0;
+@@ -1230,7 +1227,7 @@
+ 	r = of_get_named_gpio(node, "goodix,reset-gpio", 0);
+ 	if (r < 0) {
+ 		ts_err("invalid reset-gpio in dt: %d", r);
+-		return -EINVAL;
++		return r;
+ 	}
+ 	ts_info("get reset-gpio[%d] from dt", r);
+ 	board_data->reset_gpio = r;
+@@ -1238,7 +1235,7 @@
+ 	r = of_get_named_gpio(node, "goodix,irq-gpio", 0);
+ 	if (r < 0) {
+ 		ts_err("invalid irq-gpio in dt: %d", r);
+-		return -EINVAL;
++		return r;
+ 	}
+ 	ts_info("get irq-gpio[%d] from dt", r);
+ 	board_data->irq_gpio = r;
+@@ -1358,7 +1355,6 @@
+ 	struct goodix_ts_core *cd = input_get_drvdata(dev);
+ 	unsigned int touch_num = touch_data->touch_num;
+ 	int i;
+-	static int pre_finger_num;
+ 	int resolution_factor;
+ 	int report_x;
+ 	int report_y;
+@@ -1421,26 +1417,16 @@
+ 		}
+ 	}
+ 
+-	if (touch_num && !pre_finger_num) {
++	if (touch_num && !cd->pre_finger_num) {
+ 		input_report_key(dev, BTN_TOUCH, 1);
+ 		ts_info("BTN_TOUCH DOWN, touch num: %d", touch_num);
+ 		input_report_key(dev, BTN_TOOL_FINGER, 1);
+-		if (global_spi_parent_device != NULL) {
+-			pm_runtime_set_autosuspend_delay(global_spi_parent_device, 250);
+-			pm_runtime_use_autosuspend(global_spi_parent_device);
+-			pm_runtime_enable(global_spi_parent_device);
+-		}
+-	} else if (!touch_num && pre_finger_num) {
++	} else if (!touch_num && cd->pre_finger_num) {
+ 		input_report_key(dev, BTN_TOUCH, 0);
+ 		ts_info("BTN_TOUCH UP, touch num: %d", touch_num);
+ 		input_report_key(dev, BTN_TOOL_FINGER, 0);
+-		if (global_spi_parent_device != NULL) {
+-			pm_runtime_set_autosuspend_delay(global_spi_parent_device, 50);
+-			pm_runtime_use_autosuspend(global_spi_parent_device);
+-			pm_runtime_enable(global_spi_parent_device);
+-		}
+-	}
+-	pre_finger_num = touch_num;
++	}
++	cd->pre_finger_num = touch_num;
+ 
+ 	input_sync(dev);
+ 
+@@ -1493,7 +1479,7 @@
+ #endif
+ 	pm_stay_awake(core_data->bus->dev);
+ #ifdef CONFIG_PM
+-	if (core_data->tp_pm_suspend) {
++	if (READ_ONCE(core_data->tp_pm_suspend)) {
+ 		ts_info("device in suspend, wait to resume");
+ 		ret = wait_for_completion_timeout(&core_data->pm_resume_completion, msecs_to_jiffies(300));
+ 		if (!ret) {
+@@ -1600,7 +1586,7 @@
+ 			ret = PTR_ERR(core_data->avdd);
+ 			ts_err("Failed to get regulator avdd:%d", ret);
+ 			core_data->avdd = NULL;
+-			return ret;
++			return ret ? ret : -ENODEV;
+ 		}
+ 		ret = regulator_set_voltage(core_data->avdd, 3000000, 3000000);
+ 		ts_info("avdd regulator power set 3v");
+@@ -1619,6 +1605,7 @@
+ 			ret = PTR_ERR(core_data->iovdd);
+ 			ts_err("Failed to get regulator iovdd:%d", ret);
+ 			core_data->iovdd = NULL;
++			return ret ? ret : -ENODEV;
+ 		}
+ 		ret = regulator_set_voltage(core_data->iovdd, 1800000, 1800000);
+ 		ts_info("iovdd regulator power set 1.8v");
+@@ -1628,6 +1615,7 @@
+ 		}
+ 	} else {
+ 		ts_info("iovdd name is NULL");
++		return -EINVAL;
+ 	}
+ 
+ 	return ret;
+@@ -1752,7 +1740,7 @@
+ 		return r;
+ 	}
+ 
+-	if (ts_bdata->avdd_gpio > 0) {
++	if (gpio_is_valid(ts_bdata->avdd_gpio)) {
+ 		r = devm_gpio_request_one(&core_data->pdev->dev, ts_bdata->avdd_gpio,
+ 				GPIOF_OUT_INIT_LOW, "ts_avdd_gpio");
+ 		if (r < 0) {
+@@ -1822,12 +1810,13 @@
+ 			     0, ts_bdata->panel_max_w, 0, 0);
+  	input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR,
+ 			     0, 100, 0, 0);
+-	input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR,
++	input_set_abs_params(input_dev, ABS_MT_WIDTH_MINOR,
+ 			     0, 100, 0, 0);
+ #ifdef INPUT_TYPE_B_PROTOCOL
+ #if LINUX_VERSION_CODE > KERNEL_VERSION(3, 7, 0)
+-	input_mt_init_slots(input_dev, GOODIX_MAX_TOUCH,
+-			    INPUT_MT_DIRECT);
++	r = input_mt_init_slots(input_dev, GOODIX_MAX_TOUCH, INPUT_MT_DIRECT);
++	if (r)
++		goto free_input;
+ #else
+ 	input_mt_init_slots(input_dev, GOODIX_MAX_TOUCH);
+ #endif
+@@ -1840,11 +1829,14 @@
+ 	r = input_register_device(input_dev);
+ 	if (r < 0) {
+ 		ts_err("Unable to register input device");
+-		input_free_device(input_dev);
+-		return r;
+-	}
+-
++		goto free_input;
++	}
+ 	return 0;
++
++free_input:
++	input_free_device(input_dev);
++	core_data->input_dev = NULL;
++	return r;
+ }
+ 
+ static int goodix_ts_pen_dev_config(struct goodix_ts_core *core_data)
+@@ -1890,6 +1882,7 @@
+ 	if (r < 0) {
+ 		ts_err("Unable to register pen device");
+ 		input_free_device(pen_dev);
++		core_data->pen_dev = NULL;
+ 		return r;
+ 	}
+ 
+@@ -1901,7 +1894,6 @@
+ 	if (!core_data->input_dev)
+ 		return;
+ 	input_unregister_device(core_data->input_dev);
+-	input_free_device(core_data->input_dev);
+ 	core_data->input_dev = NULL;
+ }
+ 
+@@ -1910,7 +1902,6 @@
+ 	if (!core_data->pen_dev)
+ 		return;
+ 	input_unregister_device(core_data->pen_dev);
+-	input_free_device(core_data->pen_dev);
+ 	core_data->pen_dev = NULL;
+ }
+ 
+@@ -2038,7 +2029,7 @@
+ 	ts_esd->ts_core = cd;
+ 	atomic_set(&ts_esd->esd_on, 0);
+ 	ts_esd->esd_notifier.notifier_call = goodix_esd_notifier_callback;
+-	goodix_ts_register_notifier(&ts_esd->esd_notifier);
++	cd->esd_registered = !goodix_ts_register_notifier(&ts_esd->esd_notifier);
+ 	goodix_ts_esd_on(cd);
+ 
+ 	return 0;
+@@ -2316,11 +2307,11 @@
+ 
+ 	ts_info("%s enter", __func__);
+ 
+-	if (device_may_wakeup(dev) && core_data->gesture_enabled) {
+-		enable_irq_wake(core_data->irq);
+-	}
+-	core_data->tp_pm_suspend = true;
++	if (device_may_wakeup(dev) && core_data->gesture_enabled &&
++	    !core_data->pm_irq_wake && !enable_irq_wake(core_data->irq))
++		core_data->pm_irq_wake = true;
+ 	reinit_completion(&core_data->pm_resume_completion);
++	WRITE_ONCE(core_data->tp_pm_suspend, true);
+ 	return 0;
+ }
+ /**
+@@ -2333,11 +2324,10 @@
+ 		dev_get_drvdata(dev);
+ 	ts_info("%s enter.", __func__);
+ 
+-	if (device_may_wakeup(dev) && core_data->gesture_enabled) {
+-		disable_irq_wake(core_data->irq);
+-	}
+-	core_data->tp_pm_suspend = false;
+-	complete(&core_data->pm_resume_completion);
++	if (core_data->pm_irq_wake && !disable_irq_wake(core_data->irq))
++		core_data->pm_irq_wake = false;
++	WRITE_ONCE(core_data->tp_pm_suspend, false);
++	complete_all(&core_data->pm_resume_completion);
+ 	return 0;
+ }
+ #endif
+@@ -2398,7 +2388,6 @@
+ 	}
+ 
+ }
+-#endif
+ static int charger_status_event_callback(struct notifier_block *nb, unsigned long event, void *ptr)
+ {
+ 	struct goodix_ts_core *core_data = container_of(nb, struct goodix_ts_core, charger_notifier);
+@@ -2407,10 +2396,14 @@
+ 	queue_work(core_data->event_wq, &core_data->power_supply_work);
+ 	return 0;
+ }
++#endif
+ 
+ int goodix_ts_stage2_init(struct goodix_ts_core *cd)
+ {
+ 	int ret;
++
++	if (!cd->board_data.panel_max_x || !cd->ic_info.other.screen_max_x)
++		return -EINVAL;
+ 
+ 	/*init report mutex lock */
+ 	mutex_init(&cd->report_mutex);
+@@ -2428,14 +2421,6 @@
+ 			goto err_finger;
+ 		}
+ 	}
+-	/* request irq line */
+-	ret = goodix_ts_irq_setup(cd);
+-	if (ret < 0) {
+-		ts_info("failed set irq");
+-		goto exit;
+-	}
+-	ts_info("success register irq");
+-
+ 	cd->event_wq = alloc_workqueue("gtp-event-queue",
+ 					WQ_UNBOUND | WQ_HIGHPRI | WQ_CPU_INTENSIVE, 1);
+ 	if (!cd->event_wq) {
+@@ -2457,46 +2442,16 @@
+ 	/* register suspend and resume notifier callchain */
+ 	INIT_WORK(&cd->suspend_work, goodix_ts_suspend_work);
+ 	INIT_WORK(&cd->resume_work, goodix_ts_resume_work);
+-	cd->notifier.notifier_call = goodix_drm_state_change_callback;
+-#ifdef CONFIG_FB
+-	cd->fb_notifier.notifier_call = goodix_ts_fb_notifier_callback;
+-	if (fb_register_client(&cd->fb_notifier))
+-		ts_err("Failed to register fb notifier client:%d", ret);
+-#else
+-	if (mi_disp_register_client(&cd->notifier) < 0) {
+-		ts_err("ERROR: register notifier failed!\n");
+-	}
+-#endif
+-
+-
+-	/* register charger status change notifier */
+-#ifdef CONFIG_TOUCHSCREEN_QGKI_GOODIX
+-	INIT_WORK(&cd->power_supply_work, charger_power_supply_work);
+-#endif
+-	cd->charger_notifier.notifier_call = charger_status_event_callback;
+-	if(power_supply_reg_notifier(&cd->charger_notifier))
+-		ts_err("failed to register charger notifier client");
+-
+-	/* get ts lockdown info */
+-	goodix_ts_get_lockdown_info(cd);
+-
+-	/* create sysfs files */
+-	goodix_ts_sysfs_init(cd);
+-
+-	/* create procfs files */
+-	goodix_ts_procfs_init(cd);
+-
+-	/* esd protector */
+-	goodix_ts_esd_init(cd);
+-
+-	/* gesture init */
+-	gesture_module_init();
+-
+-	/* inspect init */
+-	inspect_module_init();
+-
++	/* No fallible allocations between IRQ publication and stage 2. */
++	ret = goodix_ts_irq_setup(cd);
++	if (ret)
++		goto exit;
+ 	return 0;
+ exit:
++	if (cd->gesture_wq)
++		destroy_workqueue(cd->gesture_wq);
++	if (cd->event_wq)
++		destroy_workqueue(cd->event_wq);
+ 	goodix_ts_pen_dev_remove(cd);
+ err_finger:
+ 	goodix_ts_input_dev_remove(cd);
+@@ -2604,11 +2559,27 @@
+ 	return ret;
+ }
+ 
++static void goodix_publish_clients(struct goodix_ts_core *core_data);
++
++static int goodix_later_init_worker(void *data)
++{
++	struct goodix_ts_core *cd = data;
++	int ret = goodix_later_init_thread(cd);
++
++	if (!ret)
++		goodix_publish_clients(cd);
++	else
++		core_module_prob_sate = CORE_MODULE_PROB_FAILED;
++
++	/* No return through module text after remove can proceed. */
++	complete_and_exit(&cd->init_done, ret);
++}
++
+ static int goodix_start_later_init(struct goodix_ts_core *ts_core)
+ {
+ 	struct task_struct *init_thrd;
+ 	/* create and run update thread */
+-	init_thrd = kthread_run(goodix_later_init_thread,
++	init_thrd = kthread_run(goodix_later_init_worker,
+ 				ts_core, "goodix_init_thread");
+ 	if (IS_ERR_OR_NULL(init_thrd)) {
+ 		ts_err("Failed to create update thread:%ld",
+@@ -2620,26 +2591,21 @@
+ static ssize_t goodix_lockdown_info_read(struct file *file, char __user *buf,
+ 							 size_t count, loff_t *pos)
+ {
+-	int cnt = 0, ret = 0;
++	int cnt;
+ #define TP_INFO_MAX_LENGTH 50
+ 	char tmp[TP_INFO_MAX_LENGTH];
+ 
+-	if (*pos != 0 || !goodix_core_data)
++	if (!goodix_core_data)
+ 		return 0;
+ 
+-	cnt = snprintf(tmp, TP_INFO_MAX_LENGTH,
++	cnt = scnprintf(tmp, TP_INFO_MAX_LENGTH,
+ 			"0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x,0x%02x\n",
+ 			goodix_core_data->lockdown_info[0], goodix_core_data->lockdown_info[1],
+ 			goodix_core_data->lockdown_info[2], goodix_core_data->lockdown_info[3],
+ 			goodix_core_data->lockdown_info[4], goodix_core_data->lockdown_info[5],
+ 			goodix_core_data->lockdown_info[6], goodix_core_data->lockdown_info[7]);
+ 
+-	ret = copy_to_user(buf, tmp, cnt);
+-	*pos += cnt;
+-	if (ret != 0)
+-		return 0;
+-	else
+-		return cnt;
++	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
+ }
+ static const struct file_operations goodix_lockdown_info_ops = {
+ 	.read = goodix_lockdown_info_read,
+@@ -2647,41 +2613,28 @@
+ static ssize_t goodix_fw_version_info_read(struct file *file, char __user *buf,
+ 		size_t count, loff_t *pos)
+ {
+-	struct goodix_ts_hw_ops *hw_ops = goodix_core_data->hw_ops;
++	struct goodix_ts_core *cd = goodix_core_data;
+ 	struct goodix_fw_version chip_ver;
+-	char k_buf[100] = {0};
+-	int ret = 0;
+-	int cnt = -EINVAL;
+-
+-	if (*pos != 0 || !hw_ops)
+-		return 0;
+-	if (hw_ops->read_version) {
+-		ret = hw_ops->read_version(goodix_core_data, &chip_ver);
+-		if (!ret) {
+-			cnt = snprintf(&k_buf[0], sizeof(k_buf),
+-					"patch_pid:%s\n",
+-					chip_ver.patch_pid);
+-			cnt += snprintf(&k_buf[cnt], sizeof(k_buf),
+-					"patch_vid:%02x%02x%02x%02x\n",
+-					chip_ver.patch_vid[0], chip_ver.patch_vid[1],
+-					chip_ver.patch_vid[2], chip_ver.patch_vid[3]);
+-		}
+-	}
+-
+-	if (hw_ops->get_ic_info) {
+-		ret = hw_ops->get_ic_info(goodix_core_data, &goodix_core_data->ic_info);
+-		if (!ret) {
+-			cnt += snprintf(&k_buf[cnt], sizeof(k_buf),
+-					"config_version:%x\n", goodix_core_data->ic_info.version.config_version);
+-		}
+-	}
+-	cnt = cnt > count ? count : cnt;
+-	ret = copy_to_user(buf, k_buf, cnt);
+-	*pos += cnt;
+-	if (ret != 0)
+-		return 0;
+-	else
+-		return cnt;
++	struct goodix_ic_info info;
++	char tmp[100];
++	int cnt, ret;
++
++	if (!cd || !cd->hw_ops->read_version || !cd->hw_ops->get_ic_info)
++		return -ENODEV;
++	ret = cd->hw_ops->read_version(cd, &chip_ver);
++	if (ret)
++		return ret;
++	ret = cd->hw_ops->get_ic_info(cd, &info);
++	if (ret)
++		return ret;
++
++	cnt = scnprintf(tmp, sizeof(tmp),
++			"patch_pid:%.*s\npatch_vid:%02x%02x%02x%02x\nconfig_version:%x\n",
++			(int)sizeof(chip_ver.patch_pid), chip_ver.patch_pid,
++			chip_ver.patch_vid[0], chip_ver.patch_vid[1],
++			chip_ver.patch_vid[2], chip_ver.patch_vid[3],
++			info.version.config_version);
++	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
+ }
+ static const struct file_operations goodix_fw_version_info_ops = {
+ 	.read = goodix_fw_version_info_read,
+@@ -2690,18 +2643,13 @@
+ static ssize_t goodix_selftest_read(struct file *file, char __user *buf,
+ 		size_t count, loff_t *pos)
+ {
+-	char tmp[5] = { 0 };
++	char tmp[16];
+ 	int cnt;
+ 
+-	if (*pos != 0 || !goodix_core_data)
+-		return 0;
+-	cnt = snprintf(tmp, sizeof(goodix_core_data->result_type), "%d\n",
+-			goodix_core_data->result_type);
+-	if (copy_to_user(buf, tmp, strlen(tmp))) {
+-		return -EFAULT;
+-	}
+-	*pos += cnt;
+-	return cnt;
++	if (!goodix_core_data)
++		return -ENODEV;
++	cnt = scnprintf(tmp, sizeof(tmp), "%d\n", goodix_core_data->result_type);
++	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
+ }
+ 
+ static int goodix_short_open_test(void)
+@@ -2742,33 +2690,33 @@
+ 	struct goodix_fw_version chip_ver;
+ 	struct goodix_ts_hw_ops *hw_ops;
+ 	int retval = 0;
+-	char tmp[6];
+-
+-	if (copy_from_user(tmp, buf, count)) {
+-		retval = -EFAULT;
+-		goto out;
+-	}
++	char tmp[7] = { 0 };
++
++	if (!count || count >= sizeof(tmp))
++		return -EINVAL;
+ 	if (!goodix_core_data)
+-		return GTP_RESULT_INVALID;
+-	else
+-		hw_ops = goodix_core_data->hw_ops;
+-
++		return -ENODEV;
++	if (copy_from_user(tmp, buf, count))
++		return -EFAULT;
++	hw_ops = goodix_core_data->hw_ops;
+ 	if (!strncmp("short", tmp, 5) || !strncmp("open", tmp, 4)) {
+ 		retval = goodix_short_open_test();
+ 	} else if (!strncmp("i2c", tmp, 3)) {
+-		hw_ops->read_version(goodix_core_data, &chip_ver);
++		retval = hw_ops->read_version(goodix_core_data, &chip_ver);
++		if (retval) {
++			goodix_core_data->result_type = GTP_RESULT_INVALID;
++			return retval;
++		}
+ 		if (chip_ver.sensor_id == 255)
+ 			retval = GTP_RESULT_PASS;
+ 		else
+ 			retval = GTP_RESULT_FAIL;
++	} else {
++		return -EINVAL;
+ 	}
+ 
+ 	goodix_core_data->result_type = retval;
+-out:
+-	if (retval >= 0)
+-		retval = count;
+-
+-	return retval;
++	return count;
+ }
+ static const struct file_operations goodix_selftest_ops = {
+ 	.read = goodix_selftest_read,
+@@ -2828,6 +2776,11 @@
+ }
+ 
+ static DEVICE_ATTR(fod_test, (S_IRUGO | S_IWUSR | S_IWGRP), NULL, goodix_ts_fod_test_store);
++static struct attribute *goodix_test_attrs[] = {
++	&dev_attr_fod_test.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(goodix_test);
+ 
+ #ifdef GOODIX_XIAOMI_TOUCHFEATURE
+ static struct xiaomi_touch_interface xiaomi_touch_interfaces;
+@@ -3200,20 +3153,7 @@
+ 			   \necho \"tp-suspend-en\" or \"tp-suspend-off\" to ctrl panel in or off suspend status\n \
+ 			   \necho \"tp-sd-en\" or \"tp-sd-off\" to ctrl panel in or off sleep status\n";
+ 
+-	loff_t pos = *ppos;
+-	int len = strlen(str);
+-
+-	if (pos < 0)
+-		return -EINVAL;
+-	if (pos >= len)
+-		return 0;
+-
+-	if (copy_to_user(buf, str, len))
+-		return -EFAULT;
+-
+-	*ppos = pos + len;
+-
+-	return len;
++	return simple_read_from_buffer(buf, size, ppos, str, strlen(str));
+ }
+ 
+ static ssize_t tpdbg_write(struct file *file, const char __user *buf,
+@@ -3221,18 +3161,13 @@
+ {
+ 	struct goodix_ts_core *core_data = file->private_data;
+ 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
+-	char *cmd = kzalloc(size + 1, GFP_KERNEL);
++	char cmd[16] = { 0 };
+ 	int ret = size;
+ 
+-	if (!cmd)
+-		return -ENOMEM;
+-
+-	if (copy_from_user(cmd, buf, size)) {
+-		ret = -EFAULT;
+-		goto out;
+-	}
+-
+-	cmd[size] = '\0';
++	if (!size || size >= sizeof(cmd))
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, size))
++		return -EFAULT;
+ 
+ 	if (!strncmp(cmd, "irq-disable", 11))
+ 		hw_ops->irq_enable(core_data, false);
+@@ -3246,9 +3181,8 @@
+ 		tpdbg_suspend(core_data, true);
+ 	else if (!strncmp(cmd, "tp-suspend-off", 14))
+ 		tpdbg_suspend(core_data, false);
+-out:
+-	kfree(cmd);
+-
++	else
++		return -EINVAL;
+ 	return ret;
+ }
+ 
+@@ -3268,6 +3202,27 @@
+ };
+ #endif
+ 
++static void goodix_release_board(struct goodix_ts_core *cd)
++{
++	goodix_ts_power_off(cd);
++	if (cd->pinctrl) {
++		pinctrl_select_state(cd->pinctrl, cd->pin_sta_suspend);
++		devm_pinctrl_put(cd->pinctrl);
++	}
++	/* These devres belong to the bus parent, not the core platform device. */
++	if (cd->iovdd)
++		devm_regulator_put(cd->iovdd);
++	if (cd->avdd)
++		devm_regulator_put(cd->avdd);
++	if (cd->bus_wakeup)
++		device_init_wakeup(cd->bus->dev, false);
++	if (cd->core_wakeup)
++		device_init_wakeup(&cd->pdev->dev, false);
++	platform_set_drvdata(cd->pdev, NULL);
++	goodix_modules.core_data = NULL;
++	WRITE_ONCE(goodix_core_data, NULL);
++}
++
+ /**
+  * goodix_ts_probe - called by kernel when Goodix touch
+  *  platform driver is added.
+@@ -3283,7 +3238,6 @@
+ 	bus_interface = pdev->dev.platform_data;
+ 	if (!bus_interface) {
+ 		ts_err("Invalid touch device");
+-		core_module_prob_sate = CORE_MODULE_PROB_FAILED;
+ 		return -ENODEV;
+ 	}
+ 
+@@ -3291,17 +3245,15 @@
+ 			sizeof(struct goodix_ts_core), GFP_KERNEL);
+ 	if (!core_data) {
+ 		ts_err("Failed to allocate memory for core data");
+-		core_module_prob_sate = CORE_MODULE_PROB_FAILED;
+ 		return -ENOMEM;
+ 	}
+-	goodix_core_data = core_data;
+ 	if (IS_ENABLED(CONFIG_OF) && bus_interface->dev->of_node) {
+ 		/* parse devicetree property */
+ 		ret = goodix_parse_dt(bus_interface->dev->of_node,
+ 				&core_data->board_data);
+ 		if (ret) {
+ 			ts_err("failed parse device info form dts, %d", ret);
+-			return -EINVAL;
++			return ret;
+ 		}
+ 	} else {
+ 		ts_err("no valid device tree node found");
+@@ -3311,9 +3263,10 @@
+ 	core_data->hw_ops = goodix_get_hw_ops();
+ 	if (!core_data->hw_ops) {
+ 		ts_err("hw ops is NULL");
+-		core_module_prob_sate = CORE_MODULE_PROB_FAILED;
+-		return -EINVAL;
+-	}
++		return -EINVAL;
++	}
++	if (cmpxchg(&goodix_core_data, NULL, core_data))
++		return -EBUSY;
+ 	goodix_core_module_init();
+ 	/* touch core layer is a platform driver */
+ 	core_data->pdev = pdev;
+@@ -3351,23 +3304,76 @@
+ 	ret = core_data->hw_ops->dev_confirm(core_data);
+ 	if (ret) {
+ 		ts_err("goodix device confirm failed");
++		goto err_out;
+ 	}
+ 
+ 	/* generic notifier callback */
+ 	core_data->ts_notifier.notifier_call = goodix_generic_noti_callback;
+-	goodix_ts_register_notifier(&core_data->ts_notifier);
++	ret = goodix_ts_register_notifier(&core_data->ts_notifier);
++	if (ret)
++		goto err_out;
+ 
+ 	core_data->init_stage = CORE_INIT_STAGE1;
+ 	goodix_modules.core_data = core_data;
+ 	core_module_prob_sate = CORE_MODULE_PROB_SUCCESS;
+-	/* Try start a thread to get config-bin info */
++	core_data->tp_pm_suspend = false;
++#ifdef CONFIG_FACTORY_BUILD
++	core_data->fod_status = 1;
++#else
++	core_data->fod_status = -1;
++#endif
++	init_completion(&core_data->pm_resume_completion);
++	core_data->charger_status = -1;
++	core_data->report_rate = 240;
++	init_completion(&core_data->init_done);
++	if (!device_can_wakeup(&pdev->dev))
++		core_data->core_wakeup = !device_init_wakeup(&pdev->dev, true);
++	if (!device_can_wakeup(core_data->bus->dev))
++		core_data->bus_wakeup = !device_init_wakeup(core_data->bus->dev, true);
++
++	/* Launch last. Every successfully bound device has a joinable worker. */
+ 	ret = goodix_start_later_init(core_data);
+-	if (ret) {
+-		ts_err("Failed start cfg_bin_proc, %d", ret);
+-		goto err_out;
+-	}
+-	device_init_wakeup(core_data->bus->dev, 1);
+-
++	if (!ret)
++		return 0;
++
++	goodix_ts_unregister_notifier(&core_data->ts_notifier);
++err_out:
++	core_data->init_stage = CORE_INIT_FAIL;
++	core_module_prob_sate = CORE_MODULE_PROB_FAILED;
++	goodix_release_board(core_data);
++	return ret;
++}
++
++static void goodix_publish_clients(struct goodix_ts_core *core_data)
++{
++	int ret;
++
++	goodix_ts_get_lockdown_info(core_data);
++	goodix_ts_esd_init(core_data);
++	gesture_module_init();
++	inspect_module_init();
++
++#ifdef CONFIG_FB
++	core_data->fb_notifier.notifier_call = goodix_ts_fb_notifier_callback;
++	ret = fb_register_client(&core_data->fb_notifier);
++#else
++	core_data->notifier.notifier_call = goodix_drm_state_change_callback;
++	ret = mi_disp_register_client(&core_data->notifier);
++#endif
++	core_data->display_registered = !ret;
++	if (ret)
++		ts_err("display notifier registration failed: %d", ret);
++#ifdef CONFIG_TOUCHSCREEN_QGKI_GOODIX
++	INIT_WORK(&core_data->power_supply_work, charger_power_supply_work);
++	core_data->charger_notifier.notifier_call = charger_status_event_callback;
++	ret = power_supply_reg_notifier(&core_data->charger_notifier);
++	core_data->charger_registered = !ret;
++	if (ret)
++		ts_err("charger notifier registration failed: %d", ret);
++#endif
++
++	core_data->sysfs_registered = !goodix_ts_sysfs_init(core_data);
++	goodix_ts_procfs_init(core_data);
+ 	core_data->tp_lockdown_info_proc =
+ 		proc_create("tp_lockdown_info", 0664, NULL, &goodix_lockdown_info_ops);
+ 	core_data->tp_fw_version_proc =
+@@ -3376,32 +3382,15 @@
+ 		proc_create("tp_selftest", 0664, NULL, &goodix_selftest_ops);
+ #ifdef GOODIX_DEBUGFS_ENABLE
+ 	core_data->debugfs = debugfs_create_dir("tp_debug", NULL);
+-	if (core_data->debugfs) {
++	if (!IS_ERR_OR_NULL(core_data->debugfs)) {
+ 		debugfs_create_file("switch_state", 0660, core_data->debugfs, core_data,
+ 					&tpdbg_operations);
+ 	}
+ #endif
+ 
+-	if (core_data->goodix_tp_class == NULL) {
+-#ifdef GOODIX_XIAOMI_TOUCHFEATURE
+-        core_data->goodix_tp_class = get_xiaomi_touch_class();
+-#else
+-        core_data->goodix_tp_class = class_create(THIS_MODULE, "touch");
+-#endif
+-    if (core_data->goodix_tp_class) {
+-            core_data->goodix_touch_dev = device_create(core_data->goodix_tp_class, NULL, 0x38, core_data, "tp_dev");
+-            if (IS_ERR(core_data->goodix_touch_dev)) {
+-                ts_err("Failed to create device !\n");
+-                goto err_class_create;
+-            }
+-            dev_set_drvdata(core_data->goodix_touch_dev, core_data);
+-            if (sysfs_create_file(&core_data->goodix_touch_dev->kobj, &dev_attr_fod_test.attr)) {
+-                ts_err("Failed to create fod_test sysfs group!\n");
+-                goto err_class_create;
+-            }
+-        }
+-    }
+-
++	ret = xiaomitouch_register_test_device(core_data, goodix_test_groups);
++	if (ret)
++		ts_err("failed to register tp_dev: %d", ret);
+ #ifdef GOODIX_XIAOMI_TOUCHFEATURE
+ 	core_data->game_wq = alloc_workqueue("gtp-game-queue",
+ 				WQ_UNBOUND | WQ_HIGHPRI | WQ_CPU_INTENSIVE, 1);
+@@ -3422,93 +3411,93 @@
+ 	xiaomi_touch_interfaces.palm_sensor_write = goodix_palm_sensor_write;
+ 
+ 	goodix_init_touchmode_data();
+-#endif
+-
+-	/* debug node init */
+-	goodix_tools_init();
+-	core_data->tp_pm_suspend = false;
+-#ifdef CONFIG_FACTORY_BUILD
+-	core_data->fod_status = 1;
+-#else
+-	core_data->fod_status = -1;
+-#endif
+-	init_completion(&core_data->pm_resume_completion);
+-	device_init_wakeup(&pdev->dev, 1);
+-	core_data->charger_status = -1;
+-	core_data->report_rate = 240;
+-
+-#ifdef GOODIX_XIAOMI_TOUCHFEATURE
+ 	if (core_data->game_wq) {
+ 		ret = xiaomitouch_register_modedata(0, &xiaomi_touch_interfaces);
+ 		if (ret)
+ 			ts_err("touch mode registration failed: %d", ret);
+ 	}
+ #endif
+-	ts_info("fod_status = %d, charger_status = %d, report_rate = %d",
+-			core_data->fod_status, core_data->charger_status, core_data->report_rate);
+-	ts_info("goodix_ts_core probe success");
+-	return 0;
+-
+-err_class_create:
+-
+-    class_destroy(core_data->goodix_tp_class);
+-    core_data->goodix_tp_class = NULL;
+-
+-err_out:
+-	core_data->init_stage = CORE_INIT_FAIL;
+-	core_module_prob_sate = CORE_MODULE_PROB_FAILED;
+-	if (core_data->pinctrl) {
+-			pinctrl_select_state(core_data->pinctrl,
+-					 core_data->pin_sta_suspend);
+-			devm_pinctrl_put(core_data->pinctrl);
+-		}
+-	core_data->pinctrl = NULL;
+-	ts_err("goodix_ts_core failed, ret:%d", ret);
+-	return ret;
++	core_data->tools_registered = !goodix_tools_init();
+ }
+ 
+ static int goodix_ts_remove(struct platform_device *pdev)
+ {
+ 	struct goodix_ts_core *core_data = platform_get_drvdata(pdev);
+-	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
+ 	struct goodix_ts_esd *ts_esd = &core_data->ts_esd;
+-
++	int i;
++
++	wait_for_completion(&core_data->init_done);
++	core_module_prob_sate = CORE_MODULE_REMOVED;
++	goodix_ts_unregister_notifier(&core_data->ts_notifier);
++	if (core_data->init_stage != CORE_INIT_STAGE2)
++		goto release_board;
++
++	/* Stop every callback source before draining any of its work. */
+ #ifdef GOODIX_XIAOMI_TOUCHFEATURE
+ 	xiaomitouch_unregister_modedata(0, &xiaomi_touch_interfaces);
++#endif
++	xiaomitouch_unregister_test_device(core_data);
++	if (core_data->display_registered) {
++#ifdef CONFIG_FB
++		fb_unregister_client(&core_data->fb_notifier);
++#else
++		mi_disp_unregister_client(&core_data->notifier);
++#endif
++	}
++#ifdef CONFIG_TOUCHSCREEN_QGKI_GOODIX
++	if (core_data->charger_registered)
++		power_supply_unreg_notifier(&core_data->charger_notifier);
++#endif
++	if (core_data->tools_registered)
++		goodix_tools_exit();
++#ifdef GOODIX_DEBUGFS_ENABLE
++	if (!IS_ERR_OR_NULL(core_data->debugfs))
++		debugfs_remove_recursive(core_data->debugfs);
++#endif
++	if (core_data->sysfs_registered)
++		goodix_ts_sysfs_exit(core_data);
++	proc_remove(core_data->tp_lockdown_info_proc);
++	proc_remove(core_data->tp_fw_version_proc);
++	proc_remove(core_data->tp_selftest_proc);
++	goodix_ts_procfs_exit(core_data);
++	inspect_module_exit();
++
++#ifdef CONFIG_TOUCHSCREEN_QGKI_GOODIX
++	cancel_work_sync(&core_data->power_supply_work);
++#endif
++	cancel_work_sync(&core_data->suspend_work);
++	cancel_work_sync(&core_data->resume_work);
++	destroy_workqueue(core_data->event_wq);
++#ifdef GOODIX_XIAOMI_TOUCHFEATURE
+ 	if (core_data->game_wq) {
+ 		cancel_work_sync(&core_data->game_work);
+ 		destroy_workqueue(core_data->game_wq);
+-		core_data->game_wq = NULL;
+-	}
+-#endif
+-	goodix_ts_unregister_notifier(&core_data->ts_notifier);
+-	goodix_tools_exit();
+-
+-	if (core_data->init_stage >= CORE_INIT_STAGE2) {
+-		goodix_ts_sysfs_exit(core_data);
+-#ifdef GOODIX_XIAOMI_TOUCHFEATURE
+-		cancel_work_sync(&core_data->gesture_work);
+-		destroy_workqueue(core_data->gesture_wq);
+-		core_data->gesture_wq = NULL;
+-#endif
+-		gesture_module_exit();
+-		inspect_module_exit();
+-		hw_ops->irq_enable(core_data, false);
+-	#ifdef CONFIG_FB
+-		fb_unregister_client(&core_data->fb_notifier);
+-	#endif
+-		core_module_prob_sate = CORE_MODULE_REMOVED;
+-		if (atomic_read(&core_data->ts_esd.esd_on))
+-			goodix_ts_esd_off(core_data);
++	}
++#endif
++	cancel_work_sync(&core_data->gesture_work);
++	destroy_workqueue(core_data->gesture_wq);
++	gesture_module_exit();
++	if (core_data->esd_registered)
+ 		goodix_ts_unregister_notifier(&ts_esd->esd_notifier);
+-
+-		goodix_fw_update_uninit();
+-		goodix_ts_input_dev_remove(core_data);
+-		goodix_ts_pen_dev_remove(core_data);
+-		goodix_ts_procfs_exit(core_data);
+-		goodix_ts_power_off(core_data);
+-	}
+-
++	if (ts_esd->ts_core) {
++		goodix_ts_esd_off(core_data);
++		cancel_delayed_work_sync(&ts_esd->esd_work);
++	}
++
++	goodix_fw_update_uninit();
++	core_data->hw_ops->irq_enable(core_data, false);
++	if (core_data->pm_irq_wake)
++		disable_irq_wake(core_data->irq);
++	if (core_data->gesture_irq_wake)
++		disable_irq_wake(core_data->irq);
++	devm_free_irq(&pdev->dev, core_data->irq, core_data);
++	goodix_ts_pen_dev_remove(core_data);
++	goodix_ts_input_dev_remove(core_data);
++	for (i = 0; i < GOODIX_MAX_CONFIG_GROUP; i++)
++		kfree(core_data->ic_configs[i]);
++
++release_board:
++	goodix_release_board(core_data);
+ 	return 0;
+ }
+ 
+@@ -3541,15 +3530,6 @@
+ static int __init goodix_ts_core_init(void)
+ {
+ 	int ret;
+-	int gpio_96;
+-	int gpio_68;
+-	gpio_direction_input(TS_ID_DET1);
+-	gpio_direction_input(TS_ID_DET2);
+-	gpio_96 = gpio_get_value(TS_ID_DET1);
+-	gpio_68 = gpio_get_value(TS_ID_DET2);
+-	pr_info("gpio_96 = %d\n",gpio_96);
+-	pr_info("gpio_68 = %d\n",gpio_68);
+-	pr_info("TP is goodix");
+ 
+ 	pr_info("Core layer init:%s", GOODIX_DRIVER_VERSION);
+ #ifdef CONFIG_TOUCHSCREEN_GOODIX_BRL_SPI
+@@ -3561,7 +3541,15 @@
+ 		ts_err("failed add bus driver");
+ 		return ret;
+ 	}
+-	return platform_driver_register(&goodix_ts_driver);
++	ret = platform_driver_register(&goodix_ts_driver);
++	if (ret) {
++#ifdef CONFIG_TOUCHSCREEN_GOODIX_BRL_SPI
++		goodix_spi_bus_exit();
++#else
++		goodix_i2c_bus_exit();
++#endif
++	}
++	return ret;
+ }
+ 
+ static void __exit goodix_ts_core_exit(void)
+diff --git a/drivers/input/touchscreen/gt9916/goodix_ts_core.h b/drivers/input/touchscreen/gt9916/goodix_ts_core.h
+--- a/drivers/input/touchscreen/gt9916/goodix_ts_core.h
++++ b/drivers/input/touchscreen/gt9916/goodix_ts_core.h
+@@ -500,8 +500,19 @@
+ 	struct goodix_ts_hw_ops *hw_ops;
+ 	struct input_dev *input_dev;
+ 	struct input_dev *pen_dev;
+-	struct class *goodix_tp_class;
+-	struct device *goodix_touch_dev;
++	struct completion init_done;
++	bool display_registered;
++	bool charger_registered;
++	bool esd_registered;
++	bool sysfs_registered;
++	bool tools_registered;
++	bool core_wakeup;
++	bool bus_wakeup;
++	bool pm_irq_wake;
++	bool gesture_irq_wake;
++	unsigned int pre_finger_num;
++	struct proc_dir_entry *proc_dir;
++	struct proc_dir_entry *tp_data_dump_proc;
+  	/* TODO counld we remove this from core data? */
+ 	struct goodix_ts_event ts_event;
+ 	unsigned long touch_id;
+@@ -589,6 +600,7 @@
+ struct goodix_ext_module;
+ /* external module's operations callback */
+ struct goodix_ext_module_funcs {
++	void (*release)(struct goodix_ext_module *module);
+ 	int (*init)(struct goodix_ts_core *core_data,
+ 		    struct goodix_ext_module *module);
+ 	int (*exit)(struct goodix_ts_core *core_data,
+diff --git a/drivers/input/touchscreen/gt9916/goodix_ts_gesture.c b/drivers/input/touchscreen/gt9916/goodix_ts_gesture.c
+--- a/drivers/input/touchscreen/gt9916/goodix_ts_gesture.c
++++ b/drivers/input/touchscreen/gt9916/goodix_ts_gesture.c
+@@ -363,7 +363,8 @@
+ 		ts_info("enter gesture mode");
+ 
+ 	hw_ops->irq_enable(cd, true);
+-	enable_irq_wake(cd->irq);
++	if (!cd->gesture_irq_wake && !enable_irq_wake(cd->irq))
++		cd->gesture_irq_wake = true;
+ 
+ 	return EVT_CANCEL_SUSPEND;
+ }
+@@ -374,13 +375,20 @@
+ 	const struct goodix_ts_hw_ops *hw_ops = cd->hw_ops;
+ 
+ 	hw_ops->irq_enable(cd, false);
+-	disable_irq_wake(cd->irq);
++	if (cd->gesture_irq_wake && !disable_irq_wake(cd->irq))
++		cd->gesture_irq_wake = false;
+ 	hw_ops->reset(cd, GOODIX_NORMAL_RESET_DELAY_MS);
+ 
+ 	return EVT_CANCEL_RESUME;
+ }
+ 
++static void gsx_gesture_release(struct goodix_ext_module *module)
++{
++	kfree(module->priv_data);
++}
++
+ static struct goodix_ext_module_funcs gsx_gesture_funcs = {
++	.release = gsx_gesture_release,
+ 	.irq_event = gsx_gesture_ist,
+ 	.init = gsx_gesture_init,
+ 	.exit = gsx_gesture_exit,
+@@ -424,7 +432,6 @@
+ 			sysfs_remove_file(&gsx_gesture->module.kobj,
+ 					&gesture_attrs[i].attr);
+ 
+-		kobject_put(&gsx_gesture->module.kobj);
+ 		goto err_out;
+ 	}
+ 
+@@ -435,7 +442,8 @@
+ 
+ err_out:
+ 	ts_err("gesture module init failed!");
+-	kfree(gsx_gesture);
++	kobject_put(&gsx_gesture->module.kobj);
++	gsx_gesture = NULL;
+ 	return ret;
+ }
+ 
+@@ -446,15 +454,14 @@
+ 	ts_info("gesture module exit");
+ 	if (!module_initialized)
+ 		return;
+-
+-	goodix_gesture_enable(0);
+ 
+ 	/* deinit sysfs */
+ 	for (i = 0; i < ARRAY_SIZE(gesture_attrs); i++)
+ 		sysfs_remove_file(&gsx_gesture->module.kobj,
+ 					&gesture_attrs[i].attr);
+ 
++	goodix_gesture_enable(0);
+ 	kobject_put(&gsx_gesture->module.kobj);
+-	kfree(gsx_gesture);
++	gsx_gesture = NULL;
+ 	module_initialized = false;
+ }
+diff --git a/drivers/input/touchscreen/gt9916/goodix_ts_tools.c b/drivers/input/touchscreen/gt9916/goodix_ts_tools.c
+--- a/drivers/input/touchscreen/gt9916/goodix_ts_tools.c
++++ b/drivers/input/touchscreen/gt9916/goodix_ts_tools.c
+@@ -16,6 +16,7 @@
+   * General Public License for more details.
+   *
+   */
++#include <linux/kref.h>
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/atomic.h>
+@@ -65,6 +66,7 @@
+  * @in_use: device in use
+  */
+ struct goodix_tools_dev {
++	struct kref refs;
+ 	struct goodix_ts_core *ts_core;
+ 	struct list_head head;
+ 	unsigned int ops_mode;
+@@ -75,6 +77,7 @@
+ 	struct goodix_ext_module module;
+ } *goodix_tools_dev;
+ 
++static DEFINE_MUTEX(tools_lifetime_lock);
+ 
+ /* read data asynchronous,
+  * success return data length, otherwise return < 0
+@@ -258,7 +261,7 @@
+  * @arg: Command data
+  * Returns >=0 - succeed, else failed
+  */
+-static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
++static long goodix_tools_ioctl_locked(struct file *filp, unsigned int cmd,
+ 					unsigned long arg)
+ {
+ 	int ret = 0;
+@@ -374,6 +377,18 @@
+ 	return ret;
+ }
+ 
++static long goodix_tools_ioctl(struct file *filp, unsigned int cmd,
++			       unsigned long arg)
++{
++	long ret = -ENODEV;
++
++	mutex_lock(&tools_lifetime_lock);
++	if (goodix_tools_dev && filp->private_data == goodix_tools_dev)
++		ret = goodix_tools_ioctl_locked(filp, cmd, arg);
++	mutex_unlock(&tools_lifetime_lock);
++	return ret;
++}
++
+ #ifdef CONFIG_COMPAT
+ static long goodix_tools_compat_ioctl(struct file *file, unsigned int cmd,
+ 				unsigned long arg)
+@@ -386,32 +401,52 @@
+ }
+ #endif
+ 
++static void goodix_tools_free(struct kref *refs)
++{
++	kfree(container_of(refs, struct goodix_tools_dev, refs));
++}
++
+ static int goodix_tools_open(struct inode *inode, struct file *filp)
+ {
++	struct goodix_tools_dev *dev;
++	int ret = -ENODEV;
++
++	mutex_lock(&tools_lifetime_lock);
++	dev = goodix_tools_dev;
++	if (!dev)
++		goto out;
++	if (!atomic_read(&dev->in_use)) {
++		ret = goodix_register_ext_module_no_wait(&dev->module);
++		if (ret)
++			goto out;
++		goodix_ts_blocking_notify(NOTIFY_ESD_OFF, NULL);
++	}
++	kref_get(&dev->refs);
++	atomic_inc(&dev->in_use);
++	filp->private_data = dev;
++	ret = 0;
++out:
++	mutex_unlock(&tools_lifetime_lock);
++	return ret;
++}
++
++static int goodix_tools_disconnect(struct goodix_tools_dev *dev)
++{
++	dev->ts_core->tools_ctrl_sync = false;
++	goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
++	return goodix_unregister_ext_module(&dev->module);
++}
++
++static int goodix_tools_release(struct inode *inode, struct file *filp)
++{
++	struct goodix_tools_dev *dev = filp->private_data;
+ 	int ret = 0;
+ 
+-	ts_info("try open tool");
+-	/* Only the first time open device need to register module */
+-	ret = goodix_register_ext_module_no_wait(&goodix_tools_dev->module);
+-	if (ret) {
+-		ts_info("failed register to core module");
+-		return -EFAULT;
+-	}
+-	ts_info("success open tools");
+-	goodix_ts_blocking_notify(NOTIFY_ESD_OFF, NULL);
+-	filp->private_data = goodix_tools_dev;
+-	atomic_set(&goodix_tools_dev->in_use, 1);
+-	return 0;
+-}
+-
+-static int goodix_tools_release(struct inode *inode, struct file *filp)
+-{
+-	int ret = 0;
+-	/* when the last close this dev node unregister the module */
+-	goodix_tools_dev->ts_core->tools_ctrl_sync = false;
+-	atomic_set(&goodix_tools_dev->in_use, 0);
+-	goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
+-	ret = goodix_unregister_ext_module(&goodix_tools_dev->module);
++	mutex_lock(&tools_lifetime_lock);
++	if (dev == goodix_tools_dev && atomic_dec_and_test(&dev->in_use))
++		ret = goodix_tools_disconnect(dev);
++	mutex_unlock(&tools_lifetime_lock);
++	kref_put(&dev->refs, goodix_tools_free);
+ 	return ret;
+ }
+ 
+@@ -468,38 +503,56 @@
+  */
+ int goodix_tools_init(void)
+ {
++	struct goodix_tools_dev *dev;
+ 	int ret;
+ 
+-	goodix_tools_dev = kzalloc(sizeof(struct goodix_tools_dev), GFP_KERNEL);
+-	if (goodix_tools_dev == NULL) {
++	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
++	if (dev == NULL) {
+ 		ts_err("Memory allco err");
+ 		return -ENOMEM;
+ 	}
+ 
+-	INIT_LIST_HEAD(&goodix_tools_dev->head);
+-	goodix_tools_dev->ops_mode = 0;
+-	goodix_tools_dev->ops_mode |= IRQ_FALG;
+-	init_waitqueue_head(&goodix_tools_dev->wq);
+-	mutex_init(&goodix_tools_dev->mutex);
+-	atomic_set(&goodix_tools_dev->in_use, 0);
+-
+-	goodix_tools_dev->module.funcs = &goodix_tools_module_funcs;
+-	goodix_tools_dev->module.name = GOODIX_TOOLS_NAME;
+-	goodix_tools_dev->module.priv_data = goodix_tools_dev;
+-	goodix_tools_dev->module.priority = EXTMOD_PRIO_DBGTOOL;
+-
++	INIT_LIST_HEAD(&dev->head);
++	dev->ops_mode = 0;
++	dev->ops_mode |= IRQ_FALG;
++	init_waitqueue_head(&dev->wq);
++	mutex_init(&dev->mutex);
++	atomic_set(&dev->in_use, 0);
++
++	dev->module.funcs = &goodix_tools_module_funcs;
++	dev->module.name = GOODIX_TOOLS_NAME;
++	dev->module.priv_data = dev;
++	dev->module.priority = EXTMOD_PRIO_DBGTOOL;
++	goodix_tools_miscdev.minor = MISC_DYNAMIC_MINOR;
++
++	kref_init(&dev->refs);
++	mutex_lock(&tools_lifetime_lock);
++	goodix_tools_dev = dev;
++	mutex_unlock(&tools_lifetime_lock);
+ 	ret = misc_register(&goodix_tools_miscdev);
+-	if (ret)
++	if (ret) {
++		mutex_lock(&tools_lifetime_lock);
++		goodix_tools_dev = NULL;
++		mutex_unlock(&tools_lifetime_lock);
++		kref_put(&dev->refs, goodix_tools_free);
+ 		ts_err("Debug tools miscdev register failed");
+-	else
+-		ts_info("Debug tools miscdev register success");
++	}
+ 
+ 	return ret;
+ }
+ 
+ void goodix_tools_exit(void)
+ {
++	struct goodix_tools_dev *dev;
++
++	/* misc_open takes misc_mtx before entering our open callback. */
+ 	misc_deregister(&goodix_tools_miscdev);
+-	kfree(goodix_tools_dev);
+-	ts_info("Debug tools miscdev exit");
+-}
++	mutex_lock(&tools_lifetime_lock);
++	dev = goodix_tools_dev;
++	goodix_tools_dev = NULL;
++	if (atomic_xchg(&dev->in_use, 0))
++		goodix_tools_disconnect(dev);
++	dev->ts_core = NULL;
++	mutex_unlock(&tools_lifetime_lock);
++	kref_put(&dev->refs, goodix_tools_free);
++}
+diff --git a/drivers/input/touchscreen/gt9916/goodix_brl_hw.c b/drivers/input/touchscreen/gt9916/goodix_brl_hw.c
+--- a/drivers/input/touchscreen/gt9916/goodix_brl_hw.c
++++ b/drivers/input/touchscreen/gt9916/goodix_brl_hw.c
+@@ -186,16 +186,20 @@
+ 		}
+ 		ts_info("iovdd regulator enbaled success");
+ 		usleep_range(3000, 3100);
+-		gpio_direction_output(avdd_gpio, 1);
++		ret = gpio_direction_output(avdd_gpio, 1);
++		if (ret)
++			goto disable_iovdd;
+ 		ts_info("avdd gpio init success");
+ 		usleep_range(15000, 15100);
+-		gpio_direction_output(reset_gpio, 1);
++		ret = gpio_direction_output(reset_gpio, 1);
++		if (ret)
++			goto disable_avdd;
+ 		ts_info("reset gpio init success");
+ 		ret = brl_reset_after(cd);
+ 		if (ret < 0) {
+ 			ts_err("reset_after process failed");
+-			gpio_direction_output(avdd_gpio, 0);
+-			return ret;
++			gpio_direction_output(reset_gpio, 0);
++			goto disable_avdd;
+ 		}
+ 		msleep(GOODIX_NORMAL_RESET_DELAY_MS);
+ 		return 0;
+@@ -209,6 +213,13 @@
+ 	gpio_direction_output(avdd_gpio, 0);
+ 	usleep_range(10000, 11000);
+ 	
++	return ret;
++
++disable_avdd:
++	gpio_direction_output(avdd_gpio, 0);
++disable_iovdd:
++	if (regulator_disable(cd->iovdd))
++		ts_err("Failed to unwind iovdd enable");
+ 	return ret;
+ 
+ }
+diff --git a/drivers/input/touchscreen/gt9916/goodix_brl_spi.c b/drivers/input/touchscreen/gt9916/goodix_brl_spi.c
+--- a/drivers/input/touchscreen/gt9916/goodix_brl_spi.c
++++ b/drivers/input/touchscreen/gt9916/goodix_brl_spi.c
+@@ -36,9 +36,6 @@
+ #define SPI_WRITE_FLAG  0xF0
+ #define SPI_READ_FLAG   0xF1
+ 
+-static struct platform_device *goodix_pdev;
+-struct goodix_bus_interface goodix_spi_bus;
+-struct device *global_spi_parent_device;
+ bool display_name_status = false;
+ 
+ /**
+@@ -193,11 +190,6 @@
+ 	return ret;
+ }
+ 
+-static void goodix_pdev_release(struct device *dev)
+-{
+-	ts_info("goodix pdev released");
+-	kfree(goodix_pdev);
+-}
+ static struct drm_panel *active_panel;
+ static int ts_check_panel(struct device_node *np)
+ {
+@@ -223,6 +215,8 @@
+ 
+ static int goodix_spi_probe(struct spi_device *spi)
+ {
++	struct goodix_bus_interface bus = { 0 };
++	struct platform_device *pdev;
+ 	int ret = 0;
+ 	struct device_node *dp = spi->dev.of_node;
+ 
+@@ -246,45 +240,27 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	goodix_spi_bus.ic_type = ret;
+-	goodix_spi_bus.bus_type = GOODIX_BUS_TYPE_SPI;
+-	goodix_spi_bus.dev = &spi->dev;
+-	if (goodix_spi_bus.ic_type == IC_TYPE_BERLIN_A)
+-		goodix_spi_bus.read = goodix_spi_read_bra;
++	bus.ic_type = ret;
++	bus.bus_type = GOODIX_BUS_TYPE_SPI;
++	bus.dev = &spi->dev;
++	if (bus.ic_type == IC_TYPE_BERLIN_A)
++		bus.read = goodix_spi_read_bra;
+ 	else
+-		goodix_spi_bus.read = goodix_spi_read;
+-	goodix_spi_bus.write = goodix_spi_write;
+-	global_spi_parent_device = spi->controller->dev.parent;
+-	/* ts core device */
+-	goodix_pdev = kzalloc(sizeof(struct platform_device), GFP_KERNEL);
+-	if (!goodix_pdev)
+-		return -ENOMEM;
+-
+-	goodix_pdev->name = GOODIX_CORE_DRIVER_NAME;
+-	goodix_pdev->id = 0;
+-	goodix_pdev->num_resources = 0;
+-
+-	goodix_pdev->dev.platform_data = &goodix_spi_bus;
+-	goodix_pdev->dev.release = goodix_pdev_release;
+-
+-	ret = platform_device_register(goodix_pdev);
+-	if (ret) {
+-		ts_err("failed register goodix platform device, %d", ret);
+-		goto err_pdev;
+-	}
+-	ts_info("spi probe out");
++		bus.read = goodix_spi_read;
++	bus.write = goodix_spi_write;
++
++	pdev = platform_device_register_data(&spi->dev, GOODIX_CORE_DRIVER_NAME,
++					     0, &bus, sizeof(bus));
++	if (IS_ERR(pdev))
++		return PTR_ERR(pdev);
++	spi_set_drvdata(spi, pdev);
+ 	return 0;
+-
+-err_pdev:
+-	kfree(goodix_pdev);
+-	goodix_pdev = NULL;
+-	ts_info("spi probe out, %d", ret);
+-	return ret;
+ }
+ 
+ static int goodix_spi_remove(struct spi_device *spi)
+ {
+-	platform_device_unregister(goodix_pdev);
++	platform_device_unregister(spi_get_drvdata(spi));
++	spi_set_drvdata(spi, NULL);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/input/touchscreen/gt9916/goodix_brl_i2c.c b/drivers/input/touchscreen/gt9916/goodix_brl_i2c.c
+--- a/drivers/input/touchscreen/gt9916/goodix_brl_i2c.c
++++ b/drivers/input/touchscreen/gt9916/goodix_brl_i2c.c
+@@ -27,8 +27,6 @@
+ #define GOODIX_BUS_RETRY_TIMES		3
+ #define GOODIX_REG_ADDR_SIZE		4
+ 
+-static struct platform_device *goodix_pdev;
+-struct goodix_bus_interface goodix_i2c_bus;
+ 
+ static int goodix_i2c_read(struct device *dev, unsigned int reg,
+ 			 unsigned char *data, unsigned int len)
+@@ -159,15 +157,11 @@
+ 	return r;
+ }
+ 
+-static void goodix_pdev_release(struct device *dev)
+-{
+-	ts_info("goodix pdev released");
+-	kfree(goodix_pdev);
+-}
+-
+ static int goodix_i2c_probe(struct i2c_client *client,
+ 	const struct i2c_device_id *dev_id)
+ {
++	struct goodix_bus_interface bus = { 0 };
++	struct platform_device *pdev;
+ 	int ret = 0;
+ 
+ 	ts_info("goodix i2c probe in");
+@@ -181,41 +175,24 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	goodix_i2c_bus.ic_type = ret;
+-	goodix_i2c_bus.bus_type = GOODIX_BUS_TYPE_I2C;
+-	goodix_i2c_bus.dev = &client->dev;
+-	goodix_i2c_bus.read = goodix_i2c_read;
+-	goodix_i2c_bus.write = goodix_i2c_write;
+-	/* ts core device */
+-	goodix_pdev = kzalloc(sizeof(struct platform_device), GFP_KERNEL);
+-	if (!goodix_pdev)
+-		return -ENOMEM;
+-
+-	goodix_pdev->name = GOODIX_CORE_DRIVER_NAME;
+-	goodix_pdev->id = 0;
+-	goodix_pdev->num_resources = 0;
+-
+-	goodix_pdev->dev.platform_data = &goodix_i2c_bus;
+-	goodix_pdev->dev.release = goodix_pdev_release;
+-
+-	ret = platform_device_register(goodix_pdev);
+-	if (ret) {
+-		ts_err("failed register goodix platform device, %d", ret);
+-		goto err_pdev;
+-	}
+-	ts_info("i2c probe out");
+-	return ret;
+-
+-err_pdev:
+-	kfree(goodix_pdev);
+-	goodix_pdev = NULL;
+-	ts_info("i2c probe out, %d", ret);
+-	return ret;
++	bus.ic_type = ret;
++	bus.bus_type = GOODIX_BUS_TYPE_I2C;
++	bus.dev = &client->dev;
++	bus.read = goodix_i2c_read;
++	bus.write = goodix_i2c_write;
++
++	pdev = platform_device_register_data(&client->dev, GOODIX_CORE_DRIVER_NAME,
++					     0, &bus, sizeof(bus));
++	if (IS_ERR(pdev))
++		return PTR_ERR(pdev);
++	i2c_set_clientdata(client, pdev);
++	return 0;
+ }
+ 
+ static int goodix_i2c_remove(struct i2c_client *client)
+ {
+-	platform_device_unregister(goodix_pdev);
++	platform_device_unregister(i2c_get_clientdata(client));
++	i2c_set_clientdata(client, NULL);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/input/touchscreen/xiaomi/xiaomi_touch.h b/drivers/input/touchscreen/xiaomi/xiaomi_touch.h
+--- a/drivers/input/touchscreen/xiaomi/xiaomi_touch.h
++++ b/drivers/input/touchscreen/xiaomi/xiaomi_touch.h
+@@ -180,6 +180,9 @@
+ struct xiaomi_touch *xiaomi_touch_dev_get(int minor);
+ 
+ extern struct class *get_xiaomi_touch_class(void);
++int xiaomitouch_register_test_device(void *owner,
++				     const struct attribute_group **groups);
++void xiaomitouch_unregister_test_device(void *owner);
+ 
+ extern struct device *get_xiaomi_touch_dev(void);
+ 
+diff --git a/drivers/input/touchscreen/xiaomi/xiaomi_touch.c b/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
+--- a/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
++++ b/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
+@@ -236,6 +236,67 @@
+ }
+ EXPORT_SYMBOL_GPL(get_xiaomi_touch_class);
+ 
++/* touch_binding_lock serializes both class and optional tp_dev lifetimes. */
++static struct device *touch_test_dev;
++static void *touch_test_owner;
++static const struct attribute_group **touch_test_groups;
++
++static int xiaomi_touch_create_test_device(void)
++{
++	struct device *dev;
++
++	if (!touch_test_owner || !xiaomi_touch_dev.class)
++		return 0;
++	dev = device_create_with_groups(xiaomi_touch_dev.class, NULL, 0x38,
++					touch_test_owner, touch_test_groups, "tp_dev");
++	if (IS_ERR(dev))
++		return PTR_ERR(dev);
++	touch_test_dev = dev;
++	return 0;
++}
++
++static void xiaomi_touch_drop_test_device(void)
++{
++	if (touch_test_dev) {
++		device_unregister(touch_test_dev);
++		touch_test_dev = NULL;
++	}
++}
++
++int xiaomitouch_register_test_device(void *owner,
++				     const struct attribute_group **groups)
++{
++	int ret = -EBUSY;
++
++	if (!owner || !groups)
++		return -EINVAL;
++	mutex_lock(&touch_binding_lock);
++	if (!touch_test_owner) {
++		touch_test_owner = owner;
++		touch_test_groups = groups;
++		ret = xiaomi_touch_create_test_device();
++		if (ret) {
++			touch_test_owner = NULL;
++			touch_test_groups = NULL;
++		}
++	}
++	mutex_unlock(&touch_binding_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(xiaomitouch_register_test_device);
++
++void xiaomitouch_unregister_test_device(void *owner)
++{
++	mutex_lock(&touch_binding_lock);
++	if (touch_test_owner == owner) {
++		xiaomi_touch_drop_test_device();
++		touch_test_owner = NULL;
++		touch_test_groups = NULL;
++	}
++	mutex_unlock(&touch_binding_lock);
++}
++EXPORT_SYMBOL_GPL(xiaomitouch_unregister_test_device);
++
+ struct device *get_xiaomi_touch_dev(void)
+ {
+ 	return xiaomi_touch_dev.dev;
+@@ -1214,6 +1275,8 @@
+ 	if (ret)
+ 		goto remove_files;
+ 	platform_set_drvdata(pdev, pdata);
++	if (xiaomi_touch_create_test_device())
++		dev_warn(&pdev->dev, "cannot restore tp_dev\n");
+ 	goto out;
+ 
+ remove_files:
+@@ -1238,6 +1301,7 @@
+ 	struct xiaomi_touch_pdata *pdata = platform_get_drvdata(pdev);
+ 
+ 	mutex_lock(&touch_binding_lock);
++	xiaomi_touch_drop_test_device();
+ 	misc_deregister(&xiaomi_touch_dev.misc_dev);
+ 	sysfs_remove_group(&xiaomi_touch_dev.dev->kobj, &xiaomi_touch_dev.attrs);
+ 	proc_remove(pdata->last_touch_events_proc);

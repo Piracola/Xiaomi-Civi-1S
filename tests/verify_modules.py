@@ -27,7 +27,7 @@ EXPECTED = {
 
 MARKERS = {
     "mi_cnss_statistic": ["cnss_statistic", "events"],
-    "cameralog": ["camlog"],
+    "cameralog": ["camlog", "camlog_send_message ss  \n"],
     "mi_memory": ["ddr_size", "ddr_id", "ddr_vendor", "mi_memory_device",
                   "ufshcd0", "dump_health_desc", "dump_device_desc", "show_hba",
                   "err_state", "err_reason", "mv"],
@@ -126,7 +126,8 @@ def inspect_module(path, release, symbols):
                           "proc_create_single_data", "proc_remove", "seq_printf",
                           "sysfs_emit_at"},
             "mi_cnss_statistic": {"genl_register_family", "genl_unregister_family"},
-            "cameralog": {"__register_chrdev", "simple_read_from_buffer"},
+            "cameralog": {"__register_chrdev", "simple_read_from_buffer",
+                          "__wake_up", "memdup_user_nul", "printk"},
             "sla": {"nf_register_net_hooks", "nf_unregister_net_hooks"},
             "hid-aksys": {"hid_hw_start", "input_ff_create_memless"},
             "usb_f_dtp": {"usb_function_register", "usb_function_unregister"},
@@ -158,8 +159,13 @@ def main(out, profile):
     require(release.startswith("5.4.302-"), release)
     check_hardware(out, profile)
     cfg = (out / ".config").read_text().splitlines()
-    require("CONFIG_MODVERSIONS=y" in cfg, "CONFIG_MODVERSIONS")
-    require("CONFIG_MODULE_FORCE_LOAD=y" not in cfg, "force loading")
+    for flag in ("MODVERSIONS", "CFI_CLANG", "SECURITY_SELINUX", "RANDOMIZE_BASE",
+                 "STACKPROTECTOR_STRONG", "SHADOW_CALL_STACK", "HARDENED_USERCOPY",
+                 "STRICT_KERNEL_RWX", "STRICT_MODULE_RWX"):
+        require("CONFIG_" + flag + "=y" in cfg, flag)
+    for flag in ("MODULE_FORCE_LOAD", "MODULE_FORCE_UNLOAD", "CFI_PERMISSIVE"):
+        require("# CONFIG_" + flag + " is not set" in cfg and
+                "CONFIG_" + flag + "=y" not in cfg, flag)
     symbols = {}
     for line in (out / "Module.symvers").read_text().splitlines():
         crc, name, owner, *_ = line.split()
