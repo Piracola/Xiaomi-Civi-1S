@@ -14,8 +14,20 @@ from verify_modules import check_exports, require
 
 
 MANIFEST = Path(__file__).resolve().parents[1] / "docs/stock-manifest.csv"
-MANIFEST_SHA256 = "3f3a9d8c4ff09fbb2c90d138eb0d311bdfe2c4aaf190b545fb2e826aad6789e8"
-GROUP_SIZE = {"vendor": 111, "vendor_boot": 1, "gki": 45, "boot": 5}
+MANIFEST_SHA256 = "2bed5dffc8cfc0c5ee8a371414cfe8f26e0bc95ad523f21ea245c80246ef0c2f"
+GROUP_SIZE = {"vendor": 111, "vendor_boot": 1, "gki": 45, "boot": 5, "vendor_gki": 230}
+LOAD_HASH = {
+    "vendor": "5f1c81ccbef3690d774dc1903089f0bcf15cd0739ddf8e134c2e32e566d453d1",
+    "vendor_gki": "17ee31f50bbdf1ba5d7c95d5f1ea416fccde90fa17005ef151a4271668bbc785",
+}
+# These techpacks use lowercase obj-y in their own .conf files. Kbuild links
+# them but scripts/Makefile.modbuiltin only records the obj-Y form.
+TECHPACK = {
+    "ipa_clientsm": ("ipa_mhi_register", "ipa_clients_manager_init4"),
+    "msm_vidc": ("msm_vidc_open", "msm_vidc_init6"),
+    "gsim": ("gsi_register_device", "gsi_init3"),
+    "rndisipam": ("rndis_ipa_init", "rndis_ipa_init_module7"),
+}
 RECOVERY = ("q6_pdr_dlkm", "q6_notifier_dlkm", "snd_event_dlkm",
             "mmhardware_sysfs_dlkm", "apr_dlkm", "adsp_loader_dlkm")
 
@@ -30,14 +42,17 @@ def stock():
     with MANIFEST.open(encoding="utf-8", newline="") as stream:
         rows = list(csv.DictReader(stream))
     require(Counter(r["group"] for r in rows) == GROUP_SIZE, "manifest size")
-    require(len({r["sha256"] for r in rows}) == 157, "distinct stock files")
-    require(len({r["target_path"] for r in rows}) == 155, "distinct build targets")
+    require(len({r["sha256"] for r in rows}) == 387, "distinct stock files")
+    require(len({r["target_path"] for r in rows}) == 319, "distinct build targets")
     for group, size in GROUP_SIZE.items():
         subset = [r for r in rows if r["group"] == group]
         positions = [int(r["position"]) for r in subset]
         expected = [1, 2, 3, 5, 6] if group == "boot" else list(range(1, size + 1))
         require(positions == expected, (group, "load order"))
         require(len({r["stock_file"] for r in subset}) == size, group)
+        if group in LOAD_HASH:
+            listing = "".join(r["stock_file"] + "\n" for r in subset).encode()
+            require(hashlib.sha256(listing).hexdigest() == LOAD_HASH[group], group)
     for row in rows:
         name = row["stock_name"]
         file = row["stock_file"]
@@ -88,7 +103,10 @@ def inspect(stream, path, symbols, release):
     require(deps == owners, (name, "declared dependencies", deps, owners))
     exports = {s: v for s, (v, p) in symbols.items() if p + ".ko" == path}
     check_exports(obj, name, exports)
+    touch = {s: f"0x{imports[s]:08x}" for s in sorted(needed)
+             if s.startswith("xiaomitouch_")}
     return dict(path=path, depends=sorted(deps), pre=pre, aliases=sorted(aliases), magic=magic,
+                touch_imports=touch,
                 imports=len(imports), exports=len(exports))
 
 
@@ -193,19 +211,31 @@ def linked_tables(image, addresses, profile):
 
 def match(rows, built, modules, image, layout, linked, radio="6750"):
     results = []
+    # LLVM appends private symbol hashes or clone suffixes. Keep exact
+    # matching for the original inventory and every exported symbol.
+    canonical = {re.split(r"[.$]", s, maxsplit=1)[0] for s in linked}
     for r in rows:
         path = r["target_path"]
         name = internal(Path(path).stem)
         group = r["group"]
-        in_kernel = path in built
+        techpack = group == "vendor_gki" and name in TECHPACK
+        in_kernel = path in built or techpack
         require(in_kernel != (name in modules), (group, name, "missing or duplicate"))
-        aliases = set(r["stock_aliases"].split())
+        aliases = set(r["stock_aliases"].split("|")) - {""}
         # Built-ins do not necessarily emit MODULE_DEVICE_TABLE aliases.
         # These literal checks supplement modules.builtin, not a hardware test.
         evidence = "built-in+symbol"
         if in_kernel:
-            require(r["builtin_symbol"] in linked, (path, "missing linked symbol",
-                                                   r["builtin_symbol"]))
+            anchor = r["builtin_symbol"]
+            literal = group != "vendor_gki" or anchor.startswith("__ksymtab_")
+            require(anchor and anchor in (linked if literal else canonical),
+                    (path, "missing linked symbol", anchor))
+            if techpack:
+                symbol, initializer = TECHPACK[name]
+                require(anchor == "__ksymtab_" + symbol and
+                        any(s.startswith("__initcall_") and s.endswith("_" + initializer)
+                            for s in linked), (path, "missing built-in initializer"))
+                evidence = "built-in+export+initcall"
             compatibles = {a[len("of:N*T*C"):].removesuffix("C*")
                            for a in aliases if a.startswith("of:N*T*C") and a != "of:N*T*C*"}
             for tag in compatibles:
@@ -214,14 +244,14 @@ def match(rows, built, modules, image, layout, linked, radio="6750"):
                 driver = "ufs_qcom_phy_qmp_v4_" + name.rsplit("_", 1)[1]
                 require(driver.encode() + b"\0" in image, (name, "platform driver"))
             if compatibles:
-                evidence = "built-in+symbol+compatible"
+                evidence += "+compatible"
         else:
             record = modules[name]
             require(record["path"] == path, (name, path, record["path"]))
             missing = aliases - set(record["aliases"])
             require(not missing, (path, "missing aliases", missing))
             evidence = "module+aliases" if aliases else "module"
-        if group == "gki":
+        if group == "gki" or r["coverage"] in ("vendor-gki-builtin", "vendor-gki-kbuild"):
             require(in_kernel, (path, "early GKI dependency"))
         if name == "wlan":
             selected = "qca_cld3_qca6750.ko" if radio == "6750" else "qca_cld3_wlan.ko"
@@ -267,6 +297,19 @@ def load_plan(modules, rows, recovery):
                 recovery=recovery, added=extra, not_requested=sorted(set(modules) - set(normal)))
 
 
+def touch_links(profile, symbols, modules):
+    owner = "vmlinux" if profile == "builtin" else "drivers/input/touchscreen/xiaomi/xiaomi_touch"
+    modes = {"xiaomitouch_register_modedata", "xiaomitouch_unregister_modedata"}
+    controls = {"xiaomitouch_register_test_device", "xiaomitouch_unregister_test_device"}
+    for sym in modes | controls:
+        require(sym in symbols and symbols[sym][1] == owner, (sym, "touch provider"))
+    require(modes | controls <= modules["goodix_core"]["touch_imports"].keys(),
+            "GT9916 must import the lifetime-managed interface")
+    if profile == "modular":
+        require(modes <= modules["synaptics_tcm_core_module"]["touch_imports"].keys(),
+                "K9E must bind and unbind its modes")
+
+
 def verify(out, profile, radio):
     require(radio in ("6750", "6490"), radio)
     release = (out / "include/config/kernel.release").read_text().strip()
@@ -287,6 +330,7 @@ def verify(out, profile, radio):
         with file.open("rb") as stream:
             modules[name] = inspect(stream, path, symbols, release)
     require(len({m["magic"] for m in modules.values()}) == 1, "mixed kernels")
+    touch_links(profile, symbols, modules)
     products = {m["path"] for m in modules.values()}
     for _, owner in symbols.values():
         require(owner == "vmlinux" or owner + ".ko" in products, ("absent exporter", owner))
@@ -307,6 +351,9 @@ def verify(out, profile, radio):
             "Image and module release differ")
     tables = linked_tables(image, linked, profile)
     results = match(stock(), built, modules, image, symbols["module_layout"][0], linked, radio)
+    for symbol, _ in TECHPACK.values():
+        require(symbol in symbols and symbols[symbol][1] == "vmlinux",
+                (symbol, "wrong techpack owner"))
     plan = load_plan(modules, results, recovery)
     # Never treat the two mutually exclusive radio variants as two working drivers.
     transports = {"icnss2", "cnss2"} & set(modules["wlan"]["depends"])

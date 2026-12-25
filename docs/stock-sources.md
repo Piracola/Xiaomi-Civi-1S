@@ -1,0 +1,43 @@
+# 原厂驱动清单的来源
+
+目标为 Xiaomi Civi 1S（zijin），Android 14，HyperOS V816.0.12.0.ULPCNXM。项目用[逐文件清单](stock-manifest.csv)固定来源和顺序。原厂样本均为 5.4.274，目标内核为 5.4.302。清单中的路径是构建目标，不能作为手机上的加载命令。
+
+| 组名 | 原厂路径 | 位置数 | 版本化导入数 |
+| --- | --- | ---: | ---: |
+| vendor | vendor 分区 lib/modules | 111 | 7,126 |
+| vendor_gki | vendor 分区 lib/modules/5.4-gki | 230 | 13,844 |
+| vendor_boot | 厂商启动盘 lib/modules | 1 | 736 |
+| gki | 厂商启动盘 lib/modules/5.4-gki | 45 | 1,688 |
+| boot | 恢复环境实际存在的模块 | 5 | 137 |
+
+合计 392 个文件位置、387 种文件内容、320 个文件名、319 个目标路径。23,531 条版本化导入按文件位置累计，包括重复的恢复模块和每个模块的 `module_layout`。在两份 WLAN 文件都叫 `wlan` 的情况下，目标路径相同，芯片配置不同。表内同一文件在不同位置出现时都保留。设备别名用竖线分隔，保留别名内的空格。原始加载清单的顺序与实际探测顺序可能不同。
+
+## 固定输入
+
+从[小米官方完整更新包](https://bn.d.miui.com/OS1.0.12.0.ULPCNXM/miui_ZIJIN_OS1.0.12.0.ULPCNXM_cac67dee4a_14.0.zip)按 HTTP Range 读取 ZIP 元数据及所需的 payload 分块。清单起点为 ZIP 文件偏移 3850，含签名区的元数据长度 214093 字节。解读分区表和写入区间后，按每个操作的 SHA-256 核对压缩数据，解压对应块，从 [EROFS](https://docs.kernel.org/filesystems/erofs.html) 读取目录、两个加载清单和全部 341 份 vendor 模块。仅按需读取，没有下载整包或重算整个 vendor 分区摘要。下表的分区目标值来自 payload 元数据，本地已有的两份启动盘也已逐字节计算摘要并比对。
+
+| 输入 | SHA-256 |
+| --- | --- |
+| 完整包 payload 元数据 | `7a1a25ce7c6f16ed2cf19490e7620fab2c2f0d225096cbb5f849a8ffc615a751` |
+| boot | `f255135df8442f144431320ec6600171649d18f42f03a50024cf59e462e173c2` |
+| vendor_boot | `d827e55dec4cde302a314ae65f54fdb8bc4514dfa2ab356ace520d7f0463500a` |
+| vendor | `3c50559bcaf295c6b7ea2ea858742e3cc6feb38e8a9913f2dcbff3da58ca1e83` |
+| vendor 常规 modules.load | `5f1c81ccbef3690d774dc1903089f0bcf15cd0739ddf8e134c2e32e566d453d1` |
+| vendor 5.4-gki/modules.load | `17ee31f50bbdf1ba5d7c95d5f1ea416fccde90fa17005ef151a4271668bbc785` |
+
+[从 0.11.0 到 0.12.0 的官方差分包](https://bn.d.miui.com/OS1.0.12.0.ULPCNXM/miui-blockota-zijin-OS1.0.11.0.ULPCNXM-OS1.0.12.0.ULPCNXM-21f51b36c4-14.0.zip) SHA-256 为 `a2c9a59324f97116c0c0c8b70d995892fca5a6941d1f90f98f02d3c5fd4a9fa7`，其目标分区摘要与完整包一致。常规 111 份模块与[同机型公开样本](https://github.com/mseoje05-cell/civi1s/tree/dec45d95f5ca563cc1614532ea6d150a5be75807/vendor_modules)逐个摘要相同。对于[相邻版本公开 GKI 目录](https://github.com/gm-stuffs/xiaomi_zijin_dump/tree/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/lib/modules/5.4-gki)，230 个名称都相同，222 个位置的文件名有变化。229 个模块内容相同，GKI 的 `msm_drm.ko` 在目标版本多出 `vfree`、`vzalloc` 两条导入。以目标版本为准。
+
+## 判定规则
+
+[核验程序](../tests/verify_inventory.py)检查清单整体摘要、位置、两个 vendor 加载清单摘要、内核版本和每个 ELF 在同次构建的导入、导出、依赖、别名与版本值。每个内置候选还要有链接符号，存在 OF 匹配串时还在 Image 中查找。部分内部函数在 LTO 后有后缀，在 vendor_gki 组对私有符号使用去后缀形式。对早期 PDC、UFS PHY、exFAT、QBT 和内置触控 SPI 另查实际注册表。上述静态证据均不能证明真实探测或中断、供电、休眠功能。
+
+vendor_gki 中有 164 个文件名未出现在其余四组。160 项有 `modules.builtin` 记录，另 4 项由 [dataipa](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/dataipa/config) 和 [video](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/video/config) 设置小写 `obj-y`，未进入[只收集 obj-Y 的清单](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/scripts/Makefile.modbuiltin#L12-L36)。对这四项同时核查内核导出、初始化入口和符号提供者。下列位置按 0.12.0 原厂清单，从 1 开始。
+
+| 位置 | 模块名 | vmlinux 导出 | 初始化入口 |
+| ---: | --- | --- | --- |
+| 7 | gsim | gsi_register_device | gsi_init |
+| 14 | ipa_clientsm | ipa_mhi_register | ipa_clients_manager_init |
+| 116 | msm-vidc | msm_vidc_open | msm_vidc_init |
+| 183 | rndisipam | rndis_ipa_init | rndis_ipa_init_module |
+
+原厂 qGKI 与 GKI 的 `module_layout` 分别为 `0xba39cbb8` 和 `0x1e5b7ab7`。本机历史运行记录为 qGKI。GKI 目录用于源码覆盖核对，不会把两套清单合并加载。恢复脚本的第 4 项 `mmhardware_dlkm.ko` 在两处原厂目录均无文件，故 boot 位置只记 1、2、3、5、6。重编后的 APR 明确需要 `mmhardware_sysfs_dlkm`，核验程序单独检查其依赖顺序。项目不分发原厂二进制、升级包或任何手机内容。
