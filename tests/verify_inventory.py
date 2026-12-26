@@ -14,7 +14,7 @@ from verify_modules import check_exports, require
 
 
 MANIFEST = Path(__file__).resolve().parents[1] / "docs/stock-manifest.csv"
-MANIFEST_SHA256 = "2bed5dffc8cfc0c5ee8a371414cfe8f26e0bc95ad523f21ea245c80246ef0c2f"
+MANIFEST_SHA256 = "fb9fc9f740ead518f6094a1ba5a15174ecc391f1cd3c8c6b43a5bbe8b22771d2"
 GROUP_SIZE = {"vendor": 111, "vendor_boot": 1, "gki": 45, "boot": 5, "vendor_gki": 230}
 LOAD_HASH = {
     "vendor": "5f1c81ccbef3690d774dc1903089f0bcf15cd0739ddf8e134c2e32e566d453d1",
@@ -160,6 +160,7 @@ def linked_tables(image, addresses, profile):
 
     # fs.h file_system_type.name and mod_devicetable.h input_device_id.
     require(points_to(addresses["exfat_fs_type"] - base, "exfat"), "fs-exfat")
+    require(points_to(addresses["incfs_fs_type"] - base, "incremental-fs"), "incremental-fs")
     handler = addresses["qbt_touch_handler"] - base
     require(points_to(handler + 72, "qbt_touch"), "QBT handler name")
     ids = pointer(handler + 80, 400)
@@ -167,7 +168,7 @@ def linked_tables(image, addresses, profile):
     # Reject additional input bit requirements and a missing terminator.
     require(image.startswith(struct.pack("<QQQ376x", 0x10, 0, 1 << 3), ids),
             "QBT EV_ABS match")
-    checked = ["fs-exfat", "qbt_touch_ids:EV_ABS"]
+    checked = ["fs-exfat", "incremental-fs", "qbt_touch_ids:EV_ABS"]
     # The GKI ramdisk has pinctrl_msm pre: qcom-pdc. In the built-in
     # configuration IRQCHIP_DECLARE is walked by init_IRQ before initcalls.
     pdc = addresses["__of_table_pdc_yupik"]
@@ -199,13 +200,27 @@ def linked_tables(image, addresses, profile):
     # and of_match_table. of_device_id.compatible follows name[32], type[32].
     drivers = [addr - base for name, addr in addresses.items()
                if name.split(".")[0] == "ufs_qcom_phy_qmp_v4_driver"]
-    for soc in ("lahaina", "yupik"):
-        label = "ufs_qcom_phy_qmp_v4_" + soc
+    for soc in ("lahaina", "yupik", ""):
+        label = "ufs_qcom_phy_qmp_v4" + ("_" + soc if soc else "")
         driver, = [d for d in drivers if points_to(d + 40, label)]
-        tag = "qcom,ufs-phy-qmp-v4-" + soc
+        tag = "qcom,ufs-phy-qmp-v4" + ("-" + soc if soc else "")
         check_of(driver + 80, tag, True)
         check_probe(driver)
         checked.append(tag)
+    # The generic and QTI regulators share a static probe name, but each
+    # OF row in the QTI table carries its own non-null driver data.
+    regulator, = [addr - base for name, addr in addresses.items()
+                  if name.split(".")[0] == "regulator_fixed_voltage_driver" and
+                  points_to(addr - base + 40, "qti-reg-fixed-voltage")]
+    check_probe(regulator)
+    table = pointer(regulator + 80, 800)
+    for tag in ("qti-regulator-fixed", "regulator-fixed", "regulator-fixed-clock"):
+        require(image.startswith(struct.pack("<64x128s", tag.encode()), table), tag)
+        data = pointer(table + 192, 1)
+        require(image[data] == int(tag == "regulator-fixed-clock"), (tag, "enable clock"))
+        table += 200
+    require(image.startswith(bytes(200), table), "QTI regulator table terminator")
+    checked.append("qti-reg-fixed-voltage")
     return checked
 
 
@@ -276,7 +291,16 @@ def load_plan(modules, rows, recovery):
     vendor = targets("vendor")
     require(len(vendor) == len(set(vendor)) and vendor.count("wlan") == 1,
             "duplicate or absent vendor driver")
-    normal = order(modules, early + vendor)
+    # The factory batch skips the stress driver and defers CNSS2. The
+    # comparison-only QCA6490 transport and consumer are paired separately.
+    deferred = ["cnss2"]
+    if "cnss2" in modules["wlan"]["depends"]:
+        deferred.append("wlan")
+    require("fragmentize" in vendor and all(n in vendor for n in deferred), "vendor subset")
+    batch = [n for n in vendor if n not in deferred and n != "fragmentize"]
+    normal = order(modules, early + batch + deferred)
+    require("fragmentize" not in normal, "stress module is not an automatic boot target")
+    require(normal[-len(deferred):] == deferred, "unexpected early radio dependency")
     require(normal[:len(first)] == first, "early order")
     extra = sorted(set(normal) - set(vendor) - set(first))
     require(extra == ["mmhardware_sysfs_dlkm"], ("changed provider set", extra))
@@ -293,7 +317,7 @@ def load_plan(modules, rows, recovery):
             normal.index("camera"), "camera/flash/power order")
     require(normal.index("mi_cnss_statistic") < normal.index("wlan"), "WLAN statistics order")
     require(normal.index("bt_fm_slim") < normal.index("machine_dlkm"), "machine softdep")
-    return dict(early=first, vendor_after_early=normal[len(first):],
+    return dict(early=first, vendor_after_early=normal[len(first):], deferred=deferred,
                 recovery=recovery, added=extra, not_requested=sorted(set(modules) - set(normal)))
 
 

@@ -195,6 +195,15 @@ jobs:
           /usr/bin/python3 tests/verify_modules.py out "$PROFILE" | tee report/verification.json
           (cd out/drivers/zijin && sha256sum *.ko) > report/modules.sha256
 
+      - name: Apply the K9E overlay and verify the effective board wiring
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          dt=out/arch/arm64/boot/dts/vendor/qcom
+          fdtoverlay -i "$dt/yupik.dtb" -o "$RUNNER_TEMP/zijin.dtb" "$dt/zijin-sm7325-overlay.dtbo"
+          /usr/bin/python3 -B tests/board.py "$RUNNER_TEMP/zijin.dtb" | tee report/board.json
+          (cd "$RUNNER_TEMP" && sha256sum zijin.dtb) > report/merged.sha256
+
       - name: Check wireless and infrared paths
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |

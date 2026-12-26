@@ -2,7 +2,7 @@
 
 ## 面板身份与证据
 
-在 [5.4.302 基线](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa) 的双配置产物中，对照 [公开 Civi 1S 的 dtbo.img](https://github.com/mseoje05-cell/civi1s/blob/dec45d95f5ca563cc1614532ea6d150a5be75807/dtbo.img) 第 8 号条目（从 0 起算）。整份公开镜像的 SHA-256 为 `3eda69942e20bceff4c62041681869b850993a9a61cd985bbc3f44a63aebedcd`。该样本的版本与本机 HyperOS 是否完全一致仍待核实。
+在 [5.4.302 基线](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa) 的双配置产物中，对照 [公开 Civi 1S 的 dtbo.img](https://github.com/mseoje05-cell/civi1s/blob/dec45d95f5ca563cc1614532ea6d150a5be75807/dtbo.img) 第 8 号条目（从 0 起算）。整份公开镜像的 SHA-256 为 `3eda69942e20bceff4c62041681869b850993a9a61cd985bbc3f44a63aebedcd`。该摘要与 [HyperOS 0.12.0 目标分区记录](stock-sources.md)一致。从已校验的原厂 vendor_boot 取第 7 个索引的 Yupik 基础设备树，与覆盖层索引 8 在主机上实际合并。默认面板为模拟屏，K9E 依赖启动参数传入面板名。原厂组合和 5.4.302 均如此。
 
 两边均为 `zijin based Qualcomm Technologies, Inc. SM7325`，兼容串为 `qcom,yupik-idp`、`qcom,yupik`、`qcom,idp`，`xiaomi,board-id` 为 `<12 0>`。按 `mi,panel-id=0x004B394500420200` 唯一定位 `qcom,mdss_dsi_k9e_42_02_0a_dsc_cmd`，面板名为 `xiaomi 42 02 0a cmd mode dsc dsi panel`。公开样本和编译产物分别落在 fragment 35 和 39，复核时应按标识定位。
 
