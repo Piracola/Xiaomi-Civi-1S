@@ -188,7 +188,7 @@ jobs:
           make -C kernel O="$PWD/out" -j"$(nproc)" dtbs 2>&1 | tee report/dtbs.log
           test -s out/techpack/display/msm/mi_disp/k9e_display.o
           test -s out/techpack/display/msm/mi_disp/k9e_aod.o
-          if grep -E 'k9e_(display|aod)\.[ch]:.*warning:' report/candidates.log report/build.log; then exit 1; fi
+          if grep -E '(k9e_(display|aod)|k8_capacity)\.[ch]:.*warning:' report/candidates.log report/build.log; then exit 1; fi
           dt=out/arch/arm64/boot/dts/vendor/qcom
           sha256sum "$dt/yupik.dtb" "$dt/zijin-sm7325-overlay.dtbo" > report/trees.sha256
           grep -w embms_tm_multicast_recv out/Module.symvers
@@ -248,6 +248,7 @@ jobs:
           /usr/bin/python3 tests/verify_inventory.py out "$PROFILE" "$RADIO" > report/inventory.json
           (cd out && find . -type f -name '*.ko' -print0 | sort -z | xargs -0 sha256sum) > report/all-modules.sha256
           test -s report/inventory.json
+          /usr/bin/python3 -B tests/load_metadata.py out report/inventory.json > report/kmod.json
 
       - name: Retain diagnostics only
         if: always()
