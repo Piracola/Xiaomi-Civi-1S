@@ -1,6 +1,6 @@
 # Civi 1S 原厂 HyperOS 配套镜像离线验收
 
-**暂不可刷。** 只在电脑上验证了文件间的匹配关系。手机的当前状态、启动策略、选屏和独立恢复能力仍需确认。主线保留原厂 OS1.0.12.0.ULPCNXM 的用户空间和固件。
+**暂不可刷。** 只在电脑上验证了文件间的匹配关系。原厂包和两套签名链已核对，SELinux 严格编译未通过。手机的当前状态、启动策略、选屏和独立恢复能力仍需确认。主线保留原厂 OS1.0.12.0.ULPCNXM 的用户空间和固件。
 
 [四组模块目录验证](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51936209411)使用 `94ef4dd9c3`。[补齐充电和存储接口后的四组验证](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51939362824)使用 [0433615840](https://github.com/Piracola/Xiaomi-Civi-1S/commit/043361584089552d2636329e150ca9712c02c7ed07340f859f20a23305e9fcd0)。各组都以 [5.4.302 qGKI](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa) 为基线。[九份记录](assembly.csv)区分上述八个作业和一次独立本地构建。只有末行使用本地版本串，整套镜像都取自这一行。CI 只保留诊断文件。不同版本串的模块不可混用。两轮 CI 均通过四组构建与 392 个原厂位置的逐项核对。每组保留两条 Binder 函数未使用的警告。`module_layout` 从 `0xa0ec35a1` 变为 `0xef2c4a24`。本地构建首次在 LTO 链接阶段中断，降到两路并行后完成。
 
@@ -23,7 +23,7 @@
 
 [充电补丁和试验](charger.md)覆盖了电池认证的请求与错误路径。实际固件与服务回应、温控动作仍未测。[存储和统计配置](../patches/hyperos-io.patch)恢复原厂开启的写回限流、ZRAM 回写、任务延迟统计及网络连接计数匹配。原厂 init.target.rc 向 wbt_lat_usec 写入 75000，未启用限流实现时，[默认处理](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/block/blk-wbt.h#L108-L111)会返回错误。普通 [ZRAM 回写](https://docs.kernel.org/admin-guide/blockdev/zram.html)仍需用户空间设置后备设备。
 
-小米相机脚本的 memory.cache 和 memory.zram_writeback_control 仍缺少对应实现。[小米公开代码的同名入口](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/mm/memcontrol.c#L5248-L5254)受 MIMISC_MC 控制，原厂这版内核没有启用它。MIGT 调度节点与部分内存回收扩展也有差异。原厂静态内核助手指向 micd，候选沿用基线的空路径。显式模块加载与固件 uevent 不走这一路径，崩溃转储和主动关机仍需核对。双方保留 10 秒热保护延时路径，不能用配置值推断实际保护动作。
+小米相机脚本的 memory.cache 和 memory.zram_writeback_control 仍缺少对应实现。[小米公开代码的同名入口](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/mm/memcontrol.c#L5248-L5254)受 MIMISC_MC 控制，原厂这版内核没有启用它。MIGT 调度节点与部分内存回收扩展也有差异。原厂静态内核助手指向 /system/bin/micd。同版文件带有 micd_exec 标签和崩溃转储路径，系统策略含 kernel 到 micd 的转换。候选沿用基线的空路径。显式模块加载与固件 uevent 不走这一路径。[空路径会返回成功](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/kernel/umh.c#L417-L449)，[主动关机失败回退](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/kernel/reboot.c#L460-L475)和崩溃转储仍需核对。双方保留 10 秒热保护延时路径，不能用配置值推断实际保护动作。
 
 ## 本地镜像的验收范围
 
@@ -39,7 +39,22 @@
 
 第一次使用 erofs-utils 1.7.1 的 tar 输入方式重建 vendor 时，解码 libsn100u_fw.so 失败，已舍弃该版本。改用 [erofs-utils 1.8.10](https://github.com/erofs/erofs-utils/commit/51b5939b5f783221310d25146e6a2019ba8129b6) 和 LZ4HC，块长 4,096。两版 fsck 都通过全量解码。原厂 5,611 个路径变为 5,370 个，主要变化为用同批文件替换两套旧模块目录。对最终分区只读挂载，逐项比对内容、类型、属主、权限、秒级时间戳、链接和扩展属性，覆盖 5,370 份 SELinux 标签、272 个符号链接和 10 份文件能力属性。文件系统、12,976,128 字节校验树与 13,123,584 字节纠错区均能装入原分区。
 
-从最终 boot 提取的内核配置与本地构建文件逐字节相同。原厂 yupik 的设备和内核清单均指定等级 5。对照 [AOSP Android R 5.4 配置要求](https://android.googlesource.com/kernel/configs/+/refs/tags/android-14.0.0_r1/r/android-5.4/)，核对 247 项基础要求、13 项适用条件和正式版对 debugfs 的限制，均符合要求。把缺失的选项视作未启用后，最终内核与原厂仍有 204 项配置值不同，包括编译器版本、内置和模块选择、平台私有扩展。此范围不包括全部 VINTF、CTS 或运行期兼容性。
+从最终 boot 提取的内核配置与本地构建文件逐字节相同。原厂 yupik 的设备和内核清单均指定等级 5。对照 [AOSP Android R 5.4 配置要求](https://android.googlesource.com/kernel/configs/+/refs/tags/android-14.0.0_r1/r/android-5.4/)，核对 247 项基础要求、13 项适用条件和正式版对 debugfs 的限制，均符合要求。把缺失的选项视作未启用后，最终内核与原厂仍有 204 项配置值不同，包括编译器版本、内置和模块选择、平台私有扩展。这组配置对比独立于下述系统检查。
+
+## 原厂系统与候选内核的对照
+
+从签名更新包还原系统分区，只读挂载，分别搭配原厂和重建的 vendor。使用 [Android 14 GSI 主机工具](https://ci.android.com/builds/submitted/17174556/aosp_arm64-userdebug/latest)中的 checkvintf 和 secilc。没有执行手机里的程序。
+
+| 检查项 | 原厂 5.4.274 | 候选 5.4.302 |
+| --- | --- | --- |
+| 系统与厂商接口清单，含 boot 内的版本和配置 | COMPATIBLE | COMPATIBLE |
+| 顶层与系统 AVB 签名链、分区哈希及校验树 | 通过 | 测试公钥下通过 |
+| 6 个逻辑分区全量解码、纠错区重算 | 通过 | 通过，5 份未改动 |
+| SELinux 额外严格编译 | 未通过，202 条诊断 | 未通过，同样的 202 条诊断 |
+
+**接口兼容性**　按 [AOSP 的检查方法](https://android.googlesource.com/platform/build/+/refs/tags/android-14.0.0_r1/tools/releasetools/check_target_files_vintf.py)选择 zijin、yupik 和出厂 API 31。工具读取两个启动盘各自的内核版本和配置。设备清单中的硬件接口均在框架兼容性矩阵（FCM）等级 5 或更早的版本中声明。日志中的运行时内核等级字段为空。另以 5.4.0 作低版本对照，工具按预期拒绝。上述结果不覆盖 CTS、硬件探测或服务实际启动。
+
+**策略限制**　原厂 ODM 预编译策略的三份摘要均与随包 system、system_ext、product 不符。[Android 启动流程](https://source.android.com/docs/security/features/selinux/build)在此情况下需重新编译。用 [Android 14 策略版本 30](https://android.googlesource.com/platform/system/sepolicy/+/refs/tags/android-14.0.0_r1/Android.bp)和厂商映射 30.0 做额外严格检查，保留 neverallow。两套 10 份 CIL 输入逐一相同，编译均退出 255。只统一挂载路径后，日志逐字相同。例如原厂的 vold 与 keystore 规则发生冲突。没有修改策略或放宽校验。这个检查比 [Android 14 init 的运行期编译](https://android.googlesource.com/platform/system/core/+/refs/tags/android-14.0.0_r1/init/selinux.cpp)更严格，不能凭它断言原厂无法启动，也不能拿旧 ODM 策略证明当前权限。106 份常规模块均保持 vendor_file 标签，实际加载域和拒绝日志仍待核查。
 
 ## 哪一项需要签名
 
@@ -51,9 +66,11 @@
 
 ## 恢复与实机准入
 
-原厂 boot 的 recovery 证书与历史原厂备份逐字节核对。已用该证书验证同版本 OTA 的分区清单签名，按大小和 SHA-256 核对 boot、vendor_boot、vendor、dtbo、vbmeta、vbmeta_system、odm、mi_ext。整包仍在下载，整包签名、全部分区和完整系统校验链尚未验证。原厂文件和测试材料只保留在本地。
+用历史原厂 boot 中的 recovery 证书验证了[同版本完整更新包](stock-sources.md#完整更新包复核)。28 个分区的大小和哈希均符合签名清单。两套 AVB 验证都跟随 vbmeta_system，覆盖 11 份镜像，包括 2 份 vbmeta、3 份哈希分区和 6 份校验树分区。7 份不同的 EROFS 镜像全部通过 fsck.erofs 1.8.10 全量解码和纠错区逐字节复算。原厂文件和测试材料只保留在本地。
 
 同版 OTA 清单声明快照支持，6 个逻辑分区的目标大小合计 7,158,583,296 字节。这个数字不能推断当前 super 的余量或快照状态。按 [Virtual A/B 的更新流程](https://source.android.com/docs/core/ota/virtual_ab)，旧槽和共享动态分区不能被当作两台独立系统。官方更新包也不含这台机器的现场备份和个人数据。
+
+**更新未完成时禁止试验。** 原厂 care_map.pb 要求读取 vendor 的前 409,978 个 4 KiB 块，候选数据区有 402,128 块，少 7,850 块。两份 vendor 的构建指纹相同。若槽位尚未标记成功且[系统更新验证程序](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-14.0.0_r1/update_verifier/update_verifier.cpp)按原厂清单读取，范围会越过候选数据区。尚无设备正在执行该流程的证据，不能把原厂更新清单套用于候选镜像。
 
 **先决条件**　当前无法证明设备的实时版本、活动槽与两个槽的可用性、更新合并状态、分区映射和接受清单的策略。还需要确认同批工作状态备份、独立的数据备份，以及不依赖 Android 正常启动的恢复路径。回到原厂和回到试验前状态是两个不同目标。未获单独授权前不连接或操作手机。
 

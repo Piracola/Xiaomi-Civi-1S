@@ -29,7 +29,7 @@
 
 ### 集成复核
 
-本次离线集成评估另行补齐了完整 vendor 分区，未下载整份 ZIP。六份本地原厂参考的完整 SHA-256 均与目标分区表相符。除上表中的 boot、vendor_boot 和 vendor，下列三项也已复核。
+早期离线集成先补齐了完整 vendor 分区。整包复核结果见下文。六份本地原厂参考的完整 SHA-256 均与目标分区表相符。除上表中的 boot、vendor_boot 和 vendor，下列三项也已复核。
 
 | 输入 | SHA-256 |
 | --- | --- |
@@ -37,7 +37,19 @@
 | vbmeta | `4aa243f0beb4d43f2ea9e49ee7b4eca5008d32ed0aac0152720986b00e7f44b4` |
 | vbmeta_system | `406a35417b43b87f3052485f4814ed61263e53fa317b88d7bf319e3bacc2f3ee` |
 
-按 [AVB 格式](https://android.googlesource.com/platform/external/avb/+/refs/heads/main/README.md)使用内嵌公钥验证了两个 vbmeta 文件的签名，并核对了主表至 vbmeta_system 的链式公钥。boot、vendor_boot、dtbo 按签名描述符复算的摘要均相符。vendor 完整长度 1,723,322,368 字节。[Android 14 avbtool](https://android.googlesource.com/platform/external/avb/+/refs/tags/android-14.0.0_r1/avbtool.py) 的哈希树验证对 1,679,269,888 字节数据复算根摘要，并核对了 13,230,080 字节的树。未独立检验纠错数据的纠错能力。这里仅证明参考文件内部一致，未从独立可信根验证整包签名、其余分区、设备信任锚或回滚索引。
+按 [AVB 格式](https://android.googlesource.com/platform/external/avb/+/refs/heads/main/README.md)使用内嵌公钥验证了两个 vbmeta 文件的签名，并核对了主表至 vbmeta_system 的链式公钥。boot、vendor_boot、dtbo 按签名描述符复算的摘要均相符。vendor 完整长度 1,723,322,368 字节。[Android 14 avbtool](https://android.googlesource.com/platform/external/avb/+/refs/tags/android-14.0.0_r1/avbtool.py) 的哈希树验证对 1,679,269,888 字节数据复算根摘要，并核对了 13,230,080 字节的树。后续重算纠错区并比对字节，没有注入损坏来测试纠错能力。
+
+### 完整更新包复核
+
+同版[小米完整更新包](https://cdnorg.d.miui.com/OS1.0.12.0.ULPCNXM/miui_ZIJIN_OS1.0.12.0.ULPCNXM_cac67dee4a_14.0.zip)共 5,736,294,926 字节。用本地历史原厂 boot 内的 recovery 证书核对签名者，检查整个 ZIP 的 CRC 和外层 CMS 签名。外层采用旧式 SHA-1，另验 payload 元数据与内容的 RSA/SHA-256 签名和 payload_properties.txt 中的两项哈希。按清单核验全部 3,735 个操作的压缩数据、目标位置与解压长度，重建 28 个分区，大小和 SHA-256 全部匹配。
+
+| 输入 | SHA-256 |
+| --- | --- |
+| 完整 ZIP | `6524e7f8ce4a7b87dcc8c0f4c3fb2bbe3167b566b391df9329d1b6c0e77a827d` |
+| payload.bin | `e0f030fce644c45763fee9dae69903e15a7ba5931d31c4657b342730466e9ce0` |
+| recovery 证书 DER | `d45f076fe23a1a5b7f486e3ff41547a2023dbfe1fe73353b1e48ebdfed72cc6f` |
+
+这些证据固定了本地原厂参考，无法证明手机现在接受的公钥、回滚索引、槽位和恢复条件。详见[配套验收](assembly.md#恢复与实机准入)。
 
 将完整 vendor 中的 341 份模块和两个加载清单再次逐项核对，另从两个启动盘复核 51 个位置，均与原清单相符。压缩前，普通 vendor 模块共 52,553,000 字节，GKI 模块共 70,526,424 字节。两组文件数据分别占 4,600 和 6,096 个 4 KiB 块，合计 43,810,816 字节，未计目录和索引。
 
