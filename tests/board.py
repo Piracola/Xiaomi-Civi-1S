@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Validate the effective K9E hardware graph after a real libfdt overlay merge."""
+"""Validate K9E wiring after a libfdt merge and, when supplied, an AOSP libufdt merge."""
+import argparse
 import hashlib
 import json
 import struct
-import sys
 from pathlib import Path
 
 from infrared import read_fdt, require
@@ -24,7 +24,11 @@ def available(tree, path):
     return True
 
 
-def check_power(tree, active, pdc):
+def children(tree, path):
+    return [p for p in tree if p.rpartition("/")[0] == path]
+
+
+def check_power(tree, active, pdc, order):
     # The matched board has PSCI, but no qcom,pshold device. Compiling
     # msm-poweroff alone does not establish a power-off handler.
     psci = active("/soc/psci", "arm,psci-1.0")
@@ -75,8 +79,7 @@ def check_power(tree, active, pdc):
     require(cell(adc["reg"]) == 0x3100 and cell(adc["#io-channel-cells"]) == 1 and
             adc["interrupt-names"] == b"eoc-int-en-set\0", "ADC7")
     irq(adc, 0, 0x31, 1)
-    channels = [node["reg"] for p, node in tree.items()
-                if p.rpartition("/")[0] == adc_path and available(tree, p)]
+    channels = [tree[p]["reg"] for p in children(tree, adc_path) if available(tree, p)]
     sensors = {}
     for sid, name in enumerate(("pm7325", "pm8350c", "pm7325b", "pmr735a"), 1):
         path = pmic_path(name, sid) + "/qcom,temp-alarm@a00"
@@ -104,19 +107,21 @@ def check_power(tree, active, pdc):
                     (name, "die ADC"))
 
         # The SPMI driver takes the first valid critical trip in FDT order.
-        # Compare the actual libfdt merge with the stock merge, without sorting.
+        # Compare against the stock merge from the same library, without sorting.
         trips = zone_path + "/trips"
-        children = [p for p in tree if p.rpartition("/")[0] == trips]
-        require(children == [f"{trips}/trip{i}" for i in (2, 1, 0)], (name, "trip order"))
-        for child, temp, kind in zip(children, (145000, 115000, 95000),
-                                     (b"critical\0", b"critical\0", b"passive\0")):
+        require(children(tree, trips) == [f"{trips}/trip{i}" for i in order],
+                (name, "trip order"))
+        for i, temp in enumerate((95000, 115000, 145000)):
+            kind = b"critical\0" if i else b"passive\0"
+            child = f"{trips}/trip{i}"
             trip = active(child)
             require(trip["type"] == kind and cell(trip["temperature"]) == temp and
                     cell(trip["hysteresis"]) == 0, (child, "thermal trip"))
     return sensors
 
 
-def check(tree):
+def check(tree, *, merger="libfdt"):
+    order = {"libfdt": (2, 1, 0), "libufdt": (0, 1, 2)}[merger]
     handles = {}
     for path, node in tree.items():
         if "phandle" in node:
@@ -190,7 +195,7 @@ def check(tree):
     active("/soc/qcom,spmi@c440000/qcom,pm8350c@2/qcom,flash_led@ee00",
            "qcom,pm8350c-flash-led")
 
-    sensors = check_power(tree, active, pdc)
+    sensors = check_power(tree, active, pdc, order)
     spmi = "/soc/qcom,spmi@c440000"
     zone_path = "/soc/thermal-zones/pm7325b_tz"
 
@@ -238,7 +243,11 @@ def check(tree):
     entries = target(config["qcom,panel-supply-entries"])
     require(entries == "/soc/dsi_panel_pwr_supply_k9e", entries)
     rails = (("vddio", "ldoc12", 1800000), ("dvdd", "ldob16", 1230000), ("vdd", "ldoc13", 3000000))
-    require(sum(p.rsplit("/", 1)[0] == entries for p in tree) == len(rails), "panel supply count")
+    require(children(tree, entries) == [f"{entries}/qcom,panel-supply-entry@{i}" for i in order],
+            "K9E panel supply order")
+    timings = panel + "/qcom,mdss-dsi-display-timings"
+    require(children(tree, timings) == [f"{timings}/timing@{i}" for i in order if i < 2],
+            "K9E panel timing order")
     for i, (name, resource, uv) in enumerate(rails):
         entry = active(f"{entries}/qcom,panel-supply-entry@{i}")
         require(cell(entry["reg"]) == i and entry["qcom,supply-name"] == name.encode() + b"\0" and
@@ -253,5 +262,28 @@ def check(tree):
                 board_radio="WCN6750")
 
 
+def check_pair(native, android):
+    report = check(native)
+    require(report == check(android, merger="libufdt"), "board summary mismatch")
+    require(native.keys() == android.keys(), "overlay node paths differ")
+    for path in native:
+        # Android's merger does not export all overlay source labels. Check
+        # the materialized nodes, phandles and references, including pinctrl.
+        if path != "/__symbols__":
+            require(native[path] == android[path], ("overlay properties differ", path))
+    report["mergers"] = ["libfdt", "libufdt"]
+    return report
+
+
 if __name__ == "__main__":
-    print(json.dumps(check(read_fdt(Path(sys.argv[1]))), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("merged", type=Path)
+    parser.add_argument("--ufdt", type=Path)
+    args = parser.parse_args()
+    native = read_fdt(args.merged)
+    if args.ufdt:
+        report = check_pair(native, read_fdt(args.ufdt))
+        report["ufdt_sha256"] = hashlib.sha256(args.ufdt.read_bytes()).hexdigest()
+    else:
+        report = check(native)
+    print(json.dumps(report, indent=2))

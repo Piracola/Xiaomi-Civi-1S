@@ -129,7 +129,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev \
-            lz4 device-tree-compiler dwarves cpio rsync binutils kmod erofs-utils python3-pyelftools
+            lz4 device-tree-compiler libfdt-dev dwarves cpio rsync binutils kmod erofs-utils python3-pyelftools
           mkdir "$RUNNER_TEMP/clang"
           curl -fsSL --retry 3 \
             https://codeload.github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b/tar.gz/54220fd601050b350b2af7adc913089ebf0e7aed \
@@ -218,7 +218,23 @@ jobs:
           set -euo pipefail
           dt=out/arch/arm64/boot/dts/vendor/qcom
           fdtoverlay -i "$dt/yupik.dtb" -o "$RUNNER_TEMP/zijin.dtb" "$dt/zijin-sm7325-overlay.dtbo"
-          /usr/bin/python3 -B tests/board.py "$RUNNER_TEMP/zijin.dtb" | tee report/board.json
+          # Android 14 libufdt and libfdt insert overlay children in different orders.
+          ufdt="$RUNNER_TEMP/libufdt"
+          revision=4cc0d8f7e5d26ed1f7b98aa8f325f51e5bb1dcbd
+          git init -q --object-format=sha1 "$ufdt"
+          git -C "$ufdt" fetch --no-tags --depth=1 https://android.googlesource.com/platform/system/libufdt "$revision"
+          git -C "$ufdt" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$ufdt" rev-parse HEAD)" = "$revision"
+          (
+            cd "$ufdt"
+            gcc -std=gnu11 -O2 -Iinclude -Isysdeps/include \
+              ufdt_convert.c ufdt_node.c ufdt_node_pool.c ufdt_overlay.c ufdt_prop_dict.c \
+              sysdeps/libufdt_sysdeps_posix.c tests/src/ufdt_overlay_test_app.c tests/src/util.c \
+              -lfdt -o "$RUNNER_TEMP/ufdt_overlay_test"
+          )
+          "$RUNNER_TEMP/ufdt_overlay_test" "$dt/yupik.dtb" "$dt/zijin-sm7325-overlay.dtbo" "$RUNNER_TEMP/zijin-ufdt.dtb"
+          /usr/bin/python3 -B tests/board.py "$RUNNER_TEMP/zijin.dtb" \
+            --ufdt "$RUNNER_TEMP/zijin-ufdt.dtb" | tee report/board.json
           (cd "$RUNNER_TEMP" && sha256sum zijin.dtb) > report/merged.sha256
 
       - name: Check wireless and infrared paths
