@@ -132,6 +132,7 @@ enum dsi_doze_mode_type {DSI_DOZE_MODE_NOLP, DSI_DOZE_MODE_LP_LBM, DSI_DOZE_MODE
 struct dsi_panel {
     struct mutex panel_lock;
     bool panel_initialized, esd_recovery_pending, fod_hbm_enabled, fod_hbm_dirty;
+    bool fod_hbm_requested, fod_ui, k9e_icon_ready;
     enum dsi_doze_mode_type doze_mode_active, doze_mode_requested;
 };
 struct dsi_display { struct dsi_panel *panel; u32 rate; };
@@ -214,7 +215,18 @@ int main(void) {
     e.base.disp_id=1;
     assert(call(&a,REGISTER_EVENT,&e)==-EINVAL);
     e.base.disp_id=0; e.type=MI_DISP_EVENT_FOD;
-    assert(call(&a,REGISTER_EVENT,&e)==-EOPNOTSUPP);
+    assert(!call(&a,REGISTER_EVENT,&e));
+    k9e_update_icon(&p,true);
+    assert(!feature_ready(a.private_data));
+    p.fod_hbm_requested=p.fod_hbm_enabled=p.fod_ui=true;
+    k9e_update_icon(&p,true);
+    k9e_update_icon(&p,true);
+    p.fod_hbm_dirty=true;
+    k9e_update_icon(&p,true);
+    assert(feature_read(&a,(char *)r,sizeof(r),NULL)==32);
+    assert(r[0].header.type==2 && r[0].value==3 && r[1].header.type==2 && !r[1].value);
+    assert(!feature_ready(b.private_data));
+    p.fod_hbm_requested=p.fod_hbm_enabled=p.fod_ui=p.fod_hbm_dirty=false;
     e.type=32;
     assert(call(&a,REGISTER_EVENT,&e)==-EOPNOTSUPP);
     assert(feature_read(&a,(char *)r,sizeof(r),NULL)==-EAGAIN);
@@ -286,7 +298,10 @@ def check(root):
         raise ValueError("unexpected MiCode ABI")
     header = raw.decode()
     # Use the unmodified declarations and ioctl expressions on both hosts.
-    header = header[header.index("enum disp_display_type"):header.index("#if defined(__cplusplus)", header.index("#define MI_DISP_IOCTL_VERSION"))]
+    start = header.index("enum disp_display_type")
+    macros = header.index("#define MI_DISP_FLAG_BLOCK")
+    header = (header[start:header.index("#if defined(__KERNEL__)", start)] +
+              header[macros:header.index("#if defined(__cplusplus)", macros)])
     text = (folder / "k9e_display.c").read_text()
     code = text[text.index("#define K9E_MAX_CLONE"):text.index("static __poll_t feature_poll")]
     code += text[text.index("static ssize_t feature_read"):text.index("static const struct file_operations")]

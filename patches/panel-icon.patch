@@ -1,0 +1,234 @@
+diff --git a/techpack/display/msm/msm_drv.h b/techpack/display/msm/msm_drv.h
+--- a/techpack/display/msm/msm_drv.h
++++ b/techpack/display/msm/msm_drv.h
+@@ -176,6 +176,7 @@
+ 	CRTC_PROP_IDLE_PC_STATE,
+ 	CRTC_PROP_CACHE_STATE,
+ 	CRTC_PROP_VM_REQ_STATE,
++	CRTC_PROP_MI_FOD_SYNC_INFO,
+ 
+ 	/* total # of properties */
+ 	CRTC_PROP_COUNT
+diff --git a/techpack/display/msm/sde/sde_crtc.h b/techpack/display/msm/sde/sde_crtc.h
+--- a/techpack/display/msm/sde/sde_crtc.h
++++ b/techpack/display/msm/sde/sde_crtc.h
+@@ -436,6 +436,7 @@
+  */
+ struct sde_crtc_state {
+ 	struct drm_crtc_state base;
++	bool k9e_frame_sent;
+ 
+ 	struct drm_connector *connectors[MAX_CONNECTORS];
+ 	int num_connectors;
+diff --git a/techpack/display/msm/sde/sde_crtc.c b/techpack/display/msm/sde/sde_crtc.c
+--- a/techpack/display/msm/sde/sde_crtc.c
++++ b/techpack/display/msm/sde/sde_crtc.c
+@@ -3728,6 +3728,7 @@
+ 	struct sde_kms *sde_kms;
+ 	struct sde_crtc_state *cstate;
+ 	bool is_error = false;
++	bool had_reset = false;
+ 	unsigned long flags;
+ 	enum sde_crtc_idle_pc_state idle_pc_state;
+ 	struct sde_encoder_kickoff_params params = { 0 };
+@@ -3746,6 +3747,7 @@
+ 	}
+ 
+ 	cstate = to_sde_crtc_state(crtc->state);
++	cstate->k9e_frame_sent = false;
+ 
+ 	/*
+ 	 * If no mixers has been allocated in sde_crtc_atomic_check(),
+@@ -3783,6 +3785,7 @@
+ 	 * preparing for the kickoff
+ 	 */
+ 	if (sde_crtc->needs_hw_reset) {
++		had_reset = true;
+ 		sde_crtc->frame_trigger_mode = params.frame_trigger_mode;
+ 		if (sde_crtc->frame_trigger_mode
+ 					!= FRAME_DONE_WAIT_POSTED_START &&
+@@ -3820,6 +3823,7 @@
+ 			continue;
+ 
+ 		sde_encoder_kickoff(encoder, false, true);
++		cstate->k9e_frame_sent = !is_error && !had_reset;
+ 	}
+ 	sde_crtc->kickoff_in_progress = false;
+ 
+@@ -3923,6 +3927,7 @@
+ 
+ 	/* duplicate base helper */
+ 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
++	cstate->k9e_frame_sent = false;
+ 
+ 	return &cstate->base;
+ }
+@@ -5428,6 +5433,9 @@
+ 	}
+ 
+ 	sde_crtc_setup_capabilities_blob(info, catalog);
+ 
++	msm_property_install_range(&sde_crtc->property_info,
++		"mi_fod_sync_info", 0, 0, U32_MAX, 0, CRTC_PROP_MI_FOD_SYNC_INFO);
++
+ 	msm_property_install_range(&sde_crtc->property_info,
+ 		"input_fence_timeout", 0x0, 0,
+diff --git a/techpack/display/msm/sde/sde_connector.h b/techpack/display/msm/sde/sde_connector.h
+--- a/techpack/display/msm/sde/sde_connector.h
++++ b/techpack/display/msm/sde/sde_connector.h
+@@ -1116,6 +1116,6 @@
+  */
+ int sde_connector_esd_status(struct drm_connector *connector);
+ 
+-void sde_connector_fod_post_kickoff(struct drm_connector *connector);
++void sde_connector_fod_post_kickoff(struct drm_connector *connector, bool committed);
+ 
+ #endif /* _SDE_CONNECTOR_H_ */
+diff --git a/techpack/display/msm/sde/sde_kms.c b/techpack/display/msm/sde/sde_kms.c
+--- a/techpack/display/msm/sde/sde_kms.c
++++ b/techpack/display/msm/sde/sde_kms.c
+@@ -1454,6 +1454,30 @@
+ 	return rc;
+ }
+ 
++/* A layer-only commit may omit the unchanged connector. */
++static void sde_kms_k9e_crtc_events(struct drm_atomic_state *state)
++{
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *next;
++	int i, j;
++
++	for_each_new_crtc_in_state(state, crtc, next, i) {
++		struct sde_crtc_state *cs = to_sde_crtc_state(next);
++
++		if (!next->enable || !next->active)
++			continue;
++		for (j = 0; j < cs->num_connectors; j++) {
++			struct drm_connector *conn = cs->connectors[j];
++
++			if (!conn || drm_atomic_get_new_connector_state(state, conn) ||
++			    conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
++			    !conn->state || conn->state->crtc != crtc)
++				continue;
++			sde_connector_fod_post_kickoff(conn, cs->k9e_frame_sent);
++		}
++	}
++}
++
+ static void sde_kms_complete_commit(struct msm_kms *kms,
+ 		struct drm_atomic_state *old_state)
+ {
+@@ -1508,7 +1532,8 @@
+ 					 rc);
+ 		}
+ 
+-		sde_connector_fod_post_kickoff(connector);
++		sde_connector_fod_post_kickoff(connector, !rc);
+ 	}
++	sde_kms_k9e_crtc_events(old_state);
+ 
+ 	vm_ops = sde_vm_get_ops(sde_kms);
+@@ -1578,5 +1603,6 @@
+ 		ret = sde_encoder_wait_for_event(encoder, MSM_ENC_COMMIT_DONE);
+ 		if (ret && ret != -EWOULDBLOCK) {
++			to_sde_crtc_state(crtc->state)->k9e_frame_sent = false;
+ 			SDE_ERROR("wait for commit done returned %d\n", ret);
+ 			sde_crtc_request_frame_reset(crtc, encoder);
+ 			break;
+diff --git a/techpack/display/msm/dsi/dsi_panel.h b/techpack/display/msm/dsi/dsi_panel.h
+--- a/techpack/display/msm/dsi/dsi_panel.h
++++ b/techpack/display/msm/dsi/dsi_panel.h
+@@ -295,6 +295,7 @@
+ 	bool fod_hbm_enabled;
+ 	bool fod_hbm_requested;
+ 	bool fod_ui;
++	bool k9e_icon_ready;
+ 	int local_hbm_on_1000nit_51_index;
+ 	int local_hbm_off_to_normal_51_index;
+ 	bool fod_hbm_dirty;
+diff --git a/techpack/display/msm/dsi/dsi_panel.c b/techpack/display/msm/dsi/dsi_panel.c
+--- a/techpack/display/msm/dsi/dsi_panel.c
++++ b/techpack/display/msm/dsi/dsi_panel.c
+@@ -980,6 +980,7 @@
+ 	if (panel->fod_ui && (!panel->fod_hbm_requested ||
+ 			      !panel->fod_hbm_enabled || panel->fod_hbm_dirty)) {
+ 		panel->fod_ui = false;
++		k9e_update_icon(panel, false);
+ 		notify = true;
+ 	}
+ 	mutex_unlock(&panel->panel_lock);
+@@ -4063,6 +4064,8 @@
+ 		return;
+ 	}
+ 	panel->fod_ui = status;
++	if (!status)
++		k9e_update_icon(panel, false);
+ 	mutex_unlock(&panel->panel_lock);
+ 
+ 	sysfs_notify(&panel->parent->kobj, NULL, "fod_ui");
+@@ -5435,6 +5438,7 @@
+ 	panel->fod_hbm_dirty = false;
+ 	if (panel->fod_ui) {
+ 		panel->fod_ui = false;
++		k9e_update_icon(panel, false);
+ 		sysfs_notify(&panel->parent->kobj, NULL, "fod_ui");
+ 	}
+ 
+diff --git a/techpack/display/msm/sde/sde_connector.c b/techpack/display/msm/sde/sde_connector.c
+--- a/techpack/display/msm/sde/sde_connector.c
++++ b/techpack/display/msm/sde/sde_connector.c
+@@ -971,12 +971,25 @@
+ 		dsi_panel_set_fod_ui(panel, 0);
+ }
+ 
+-void sde_connector_fod_post_kickoff(struct drm_connector *connector)
++static bool sde_k9e_icon_visible(struct drm_connector *connector)
++{
++	struct drm_crtc *crtc = connector->state ? connector->state->crtc : NULL;
++	struct sde_crtc_state *state;
++
++	if (!crtc || !crtc->state || !crtc->state->active ||
++	    !to_sde_crtc(crtc)->num_mixers || to_sde_crtc(crtc)->needs_hw_reset)
++		return false;
++	state = to_sde_crtc_state(crtc->state);
++	return state->k9e_frame_sent &&
++	       !!(sde_crtc_get_property(state, CRTC_PROP_MI_FOD_SYNC_INFO) & BIT(1));
++}
++
++void sde_connector_fod_post_kickoff(struct drm_connector *connector, bool committed)
+ {
+ 	struct sde_connector *c_conn;
+ 	struct dsi_display *display;
+ 	struct dsi_panel *panel;
+-	bool notify;
++	bool notify, icon;
+ 
+ 	if (!connector)
+ 		return;
+@@ -997,10 +1010,14 @@
+ 		return;
+ 
++	icon = committed && sde_k9e_icon_visible(connector);
+ 	mutex_lock(&panel->panel_lock);
+-	notify = panel->fod_hbm_requested && panel->fod_hbm_enabled &&
+-		 !panel->fod_hbm_dirty && !panel->fod_ui &&
++	notify = committed && panel->fod_hbm_requested && panel->fod_hbm_enabled &&
++		 !panel->fod_hbm_dirty &&
+ 		 panel->panel_initialized &&
+ 		 !atomic_read(&panel->esd_recovery_pending);
++	if (!notify || !icon)
++		k9e_update_icon(panel, false);
++	notify = notify && (!panel->fod_ui || (icon && !panel->k9e_icon_ready));
+ 	mutex_unlock(&panel->panel_lock);
+ 	if (!notify)
+ 		return;
+@@ -1010,6 +1027,9 @@
+ 	if (sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_VBLANK))
+ 		return;
+ 	dsi_panel_set_fod_ui(panel, true);
++	mutex_lock(&panel->panel_lock);
++	k9e_update_icon(panel, icon && sde_k9e_icon_visible(connector));
++	mutex_unlock(&panel->panel_lock);
+ }
+ 
+ int sde_connector_pre_kickoff(struct drm_connector *connector)

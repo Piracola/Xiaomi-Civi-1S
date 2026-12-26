@@ -112,7 +112,7 @@ struct dsi_panel {
     int panel_lock;
     enum dsi_doze_mode_type doze_mode_active, doze_mode_requested;
     bool aod_nolp_command_enabled;
-    bool fod_hbm_enabled, fod_hbm_requested, fod_hbm_dirty, fod_ui, panel_initialized;
+    bool fod_hbm_enabled, fod_hbm_requested, fod_hbm_dirty, fod_ui, panel_initialized, k9e_icon_ready;
     int esd_recovery_pending;
     struct dsi_backlight_config bl_config;
 };
@@ -133,8 +133,22 @@ struct dsi_display {
     bool panel_node, fw;
     struct boot_entry *boot_disp;
 };
-struct sde_connector_state { int property_state; };
-struct drm_connector { struct sde_connector_state *state; };
+struct sde_crtc_state {
+    bool enable, active; unsigned int layers; bool k9e_frame_sent;
+    int num_connectors; struct drm_connector *connectors[2];
+};
+struct drm_crtc { struct sde_crtc_state *state; bool num_mixers, needs_hw_reset; };
+struct sde_connector_state { int property_state; struct drm_crtc *crtc; };
+struct drm_atomic_state { struct drm_crtc *display; struct drm_connector *included; };
+#define for_each_new_crtc_in_state(st,c,next,i) \
+    for ((i)=0,(c)=(st)->display,(next)=(c)->state; (i)<1; ++(i))
+#define drm_atomic_get_new_connector_state(st,c) ((st)->included == (c))
+#define drm_crtc_state sde_crtc_state
+#define to_sde_crtc(x) (x)
+#define to_sde_crtc_state(x) (x)
+#define sde_crtc_get_property(s, prop) ((s)->layers)
+#define BIT(n) (1U << (n))
+struct drm_connector { struct sde_connector_state *state; int connector_type; };
 struct sde_connector {
     struct drm_connector base;
     int connector_type, dpms_mode, lp_mode, last_panel_power_mode;
@@ -186,6 +200,14 @@ static int wait_frame(struct dsi_panel *p, int event) {
     assert(!p->panel_lock);
     if (cancel) p->fod_hbm_requested = false;
     return event == wait_error ? -ETIMEDOUT : 0;
+}
+static int icon_changes;
+static void k9e_update_icon(struct dsi_panel *p, bool visible) {
+    assert(p->panel_lock);
+    bool ready = visible && p->fod_ui && p->fod_hbm_enabled && p->fod_hbm_requested &&
+                 !p->fod_hbm_dirty && p->panel_initialized && !p->esd_recovery_pending;
+    if (ready != p->k9e_icon_ready) icon_changes++;
+    p->k9e_icon_ready = ready;
 }
 static int doze_events;
 static void k9e_doze_event(struct dsi_panel *p) {
@@ -321,7 +343,7 @@ int main(void) {
     p.esd_recovery_pending = esd_on_transfer = 0;
     tx_result = -EIO;
     assert(dsi_panel_apply_requested_fod_hbm(&p) == -EIO && !p.fod_hbm_enabled);
-    sde_connector_fod_post_kickoff(&conn);
+    sde_connector_fod_post_kickoff(&conn, true);
     assert(!p.fod_ui && !notifications && bytes[1] == 7 && bytes[2] == 0xff);
     /* A partial ON transfer followed by cancellation still requires OFF. */
     p.fod_hbm_requested = false;
@@ -349,37 +371,74 @@ int main(void) {
     sde_connector_fod_pre_kickoff(&conn);
     assert(p.fod_hbm_enabled && last == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT);
     p.esd_recovery_pending = 1;
-    sde_connector_fod_post_kickoff(&conn);
+    sde_connector_fod_post_kickoff(&conn, true);
     assert(!p.fod_ui);
     p.esd_recovery_pending = 0;
     wait_error = MSM_ENC_TX_COMPLETE;
-    sde_connector_fod_post_kickoff(&conn);
+    sde_connector_fod_post_kickoff(&conn, true);
     assert(!p.fod_ui);
     wait_error = MSM_ENC_VBLANK;
-    sde_connector_fod_post_kickoff(&conn);
+    sde_connector_fod_post_kickoff(&conn, true);
     assert(!p.fod_ui);
     wait_error = 0;
     cancel = true;
-    sde_connector_fod_post_kickoff(&conn);
+    sde_connector_fod_post_kickoff(&conn, true);
     assert(!p.fod_ui && !notifications);
     cancel = false;
     p.fod_hbm_requested = true;
-    sde_connector_fod_post_kickoff(&conn);
-    sde_connector_fod_post_kickoff(&conn);
-    assert(p.fod_ui && notifications == 1);
+    sde_connector_fod_post_kickoff(&conn, true);
+    sde_connector_fod_post_kickoff(&conn, true);
+    assert(p.fod_ui && notifications == 1 && !p.k9e_icon_ready && !icon_changes);
+    struct sde_crtc_state frame = { .active=true, .layers=1 };
+    struct drm_crtc crtc = { .state=&frame, .num_mixers=true };
+    struct sde_connector_state current = { .crtc=&crtc };
+    conn.state = &current;
+    conn.connector_type = DRM_MODE_CONNECTOR_DSI;
+    frame.connectors[0] = &conn;
+    frame.num_connectors = 1;
+    struct drm_atomic_state atomic = { .display=&crtc, .included=&conn };
+    sde_connector_fod_post_kickoff(&conn, true);
+    frame.layers = 2;
+    sde_connector_fod_post_kickoff(&conn, false);
+    sde_connector_fod_post_kickoff(&conn, true);
+    assert(!icon_changes);
+    frame.k9e_frame_sent = true;
+    crtc.needs_hw_reset = true;
+    sde_connector_fod_post_kickoff(&conn, true);
+    crtc.needs_hw_reset = false;
+    wait_error = MSM_ENC_VBLANK;
+    sde_connector_fod_post_kickoff(&conn, true);
+    assert(!icon_changes);
+    wait_error = 0;
+    sde_kms_k9e_crtc_events(&atomic);
+    assert(!icon_changes);
+    atomic.included = NULL;
+    sde_kms_k9e_crtc_events(&atomic);
+    assert(!icon_changes);
+    frame.enable = true;
+    sde_kms_k9e_crtc_events(&atomic);
+    sde_kms_k9e_crtc_events(&atomic);
+    assert(p.k9e_icon_ready && icon_changes == 1 && notifications == 1);
+    frame.layers = 4;
+    sde_kms_k9e_crtc_events(&atomic);
+    assert(!p.k9e_icon_ready && icon_changes == 2 && notifications == 1);
+    frame.layers = 2;
+    sde_connector_fod_post_kickoff(&conn, true);
+    assert(p.k9e_icon_ready && icon_changes == 3);
     p.fod_hbm_requested = false;
     tx_result = -EIO;
     sde_connector_fod_pre_kickoff(&conn);
     assert(p.fod_hbm_enabled && p.fod_hbm_dirty && !p.fod_ui && notifications == 2);
+    assert(!p.k9e_icon_ready && icon_changes == 4);
     tx_result = 0;
     p.fod_hbm_requested = true;
     sde_connector_fod_pre_kickoff(&conn);
     assert(!p.fod_hbm_dirty && last == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT);
     wait_error = MSM_ENC_VBLANK;
-    sde_connector_fod_post_kickoff(&conn);
+    sde_connector_fod_post_kickoff(&conn, true);
     assert(!p.fod_ui && notifications == 2);
     wait_error = 0;
-    sde_connector_fod_post_kickoff(&conn);
+    sde_connector_fod_post_kickoff(&conn, true);
     assert(p.fod_ui && notifications == 3);
     p.fod_hbm_requested = false;
     p.bl_config.bl_max_level = 2047;
@@ -450,8 +509,11 @@ def check_callbacks(root):
                  "update_k9e_alpha", "set_fod_hbm", "is_fod_hbm_applied",
                  "get_fod_hbm", "apply_requested_fod_hbm", "set_fod_ui"):
         code += extract(panel, rf"^(?:static )?(?:int|void) dsi_panel_{name}\(.*?^\}}")
+    code += extract(connector, r"^static bool sde_k9e_icon_visible\(.*?^\}")
     for when in ("pre", "post"):
         code += extract(connector, rf"^void sde_connector_fod_{when}_kickoff\(.*?^\}}")
+    kms = (root / "techpack/display/msm/sde/sde_kms.c").read_text()
+    code += extract(kms, r"^static void sde_kms_k9e_crtc_events\(.*?^\}")
     for name in ("power_locked", "dirty_properties"):
         code += extract(connector, rf"^static int _sde_connector_update_{name}\(.*?^\}}")
     with tempfile.TemporaryDirectory() as work:

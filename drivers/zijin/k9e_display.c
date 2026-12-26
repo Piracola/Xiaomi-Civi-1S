@@ -70,6 +70,7 @@ static int subscribe(struct k9e_reader *reader, const struct disp_event_req *req
 	switch (req->type) {
 	case MI_DISP_EVENT_POWER:
 	case MI_DISP_EVENT_BACKLIGHT:
+	case MI_DISP_EVENT_FOD:
 	case MI_DISP_EVENT_FPS:
 	case MI_DISP_EVENT_DOZE:
 	case MI_DISP_EVENT_BRIGHTNESS_CLONE:
@@ -144,6 +145,25 @@ void k9e_doze_event(struct dsi_panel *panel)
 	spin_lock_irqsave(&events_lock, flags);
 	if (primary && primary->panel == panel && value >= 0)
 		emit_locked(MI_DISP_EVENT_DOZE, value);
+	spin_unlock_irqrestore(&events_lock, flags);
+}
+
+/* Called with panel_lock. Only the white 1000 nit template is in use.
+ * The compositor icon alone can neither request HBM nor report readiness.
+ */
+void k9e_update_icon(struct dsi_panel *panel, bool visible)
+{
+	unsigned long flags;
+	bool ready = visible && panel->fod_ui && panel->fod_hbm_enabled &&
+		     panel->fod_hbm_requested && !panel->fod_hbm_dirty &&
+		     panel->panel_initialized && !atomic_read(&panel->esd_recovery_pending);
+
+	if (panel->k9e_icon_ready == ready)
+		return;
+	panel->k9e_icon_ready = ready;
+	spin_lock_irqsave(&events_lock, flags);
+	if (primary && primary->panel == panel)
+		emit_locked(MI_DISP_EVENT_FOD, ready ? 3 : 0);
 	spin_unlock_irqrestore(&events_lock, flags);
 }
 

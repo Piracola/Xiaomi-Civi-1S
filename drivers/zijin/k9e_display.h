@@ -11,6 +11,7 @@ void k9e_backlight_event(struct dsi_display *display, u32 value);
 void k9e_power_event(struct dsi_display *display, u32 value);
 void k9e_fps_event(struct dsi_display *display, u32 value);
 void k9e_doze_event(struct dsi_panel *panel);
+void k9e_update_icon(struct dsi_panel *panel, bool visible);
 int dsi_display_get_fps(struct dsi_display *display, u32 *fps);
 
 #endif

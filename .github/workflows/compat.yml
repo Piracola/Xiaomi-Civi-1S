@@ -68,7 +68,7 @@ jobs:
           set -euo pipefail
           for change in display-thermal embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 \
-                        panel panel-esd panel-alpha display-feature charger media; do
+                        panel panel-esd panel-alpha display-feature panel-icon charger media; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 tests/display_thermal.py kernel
