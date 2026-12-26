@@ -82,12 +82,26 @@ def check_exports(elf, name, advertised):
     require(values == advertised, (name, "ELF export CRCs", values))
 
 
-def check_hardware(out, profile):
+def check_hardware(out, profile, builtin):
     require(profile in ("modular", "builtin"), profile)
-    builtin = set((out / "modules.builtin").read_text().splitlines())
     for path in HARDWARE:
         require((path in builtin) == (profile == "builtin"), (profile, path))
         require((out / path).is_file() == (profile == "modular"), (profile, path))
+
+
+def check_power(cfg, builtin):
+    for flag in ("THERMAL", "THERMAL_OF", "THERMAL_GOV_STEP_WISE", "QTI_THERMAL",
+                 "ARM_PSCI_FW", "ARM_GIC_V3", "QCOM_PDC", "SPMI",
+                 "SPMI_MSM_PMIC_ARB", "MFD_SPMI_PMIC", "QCOM_SPMI_ADC5",
+                 "QCOM_SPMI_TEMP_ALARM", "INPUT_QPNP_POWER_ON"):
+        require("CONFIG_" + flag + "=y" in cfg, flag)
+    require("CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS=10000" in cfg,
+            "thermal shutdown fallback delay")
+    for path in ("drivers/irqchip/qcom-pdc.ko", "drivers/spmi/spmi-pmic-arb.ko",
+                 "drivers/mfd/qcom-spmi-pmic.ko",
+                 "drivers/iio/adc/qcom-spmi-adc5.ko", "drivers/input/misc/qpnp-power-on.ko",
+                 "drivers/thermal/qcom/qcom-spmi-temp-alarm.ko"):
+        require(path in builtin, ("power driver not built in", path))
 
 
 def inspect_module(path, release, symbols):
@@ -157,8 +171,10 @@ def inspect_module(path, release, symbols):
 def main(out, profile):
     release = (out / "include/config/kernel.release").read_text().strip()
     require(release.startswith("5.4.302-"), release)
-    check_hardware(out, profile)
+    builtin = set((out / "modules.builtin").read_text().splitlines())
+    check_hardware(out, profile, builtin)
     cfg = (out / ".config").read_text().splitlines()
+    check_power(cfg, builtin)
     for flag in ("MODVERSIONS", "CFI_CLANG", "SECURITY_SELINUX", "RANDOMIZE_BASE",
                  "STACKPROTECTOR_STRONG", "SHADOW_CALL_STACK", "HARDENED_USERCOPY",
                  "STRICT_KERNEL_RWX", "STRICT_MODULE_RWX"):

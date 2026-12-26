@@ -16,6 +16,106 @@ def cell(value):
     return struct.unpack(">I", value)[0]
 
 
+def available(tree, path):
+    while path:
+        if tree[path].get("status", b"okay\0") not in (b"okay\0", b"ok\0"):
+            return False
+        path = path.rsplit("/", 1)[0]
+    return True
+
+
+def check_power(tree, active, pdc):
+    # The matched board has PSCI, but no qcom,pshold device. Compiling
+    # msm-poweroff alone does not establish a power-off handler.
+    psci = active("/soc/psci", "arm,psci-1.0")
+    psci_ids = {b"arm,psci", b"arm,psci-0.2", b"arm,psci-1.0"}
+    matches = [p for p, node in tree.items()
+               if psci_ids.intersection(node.get("compatible", b"").split(b"\0"))]
+    require(matches == ["/soc/psci"] and psci["compatible"].startswith(b"arm,psci-1.0\0") and
+            psci["method"] == b"smc\0", "PSCI provider and conduit")
+    require(not any(b"qcom,pshold" in node.get("compatible", b"").split(b"\0") and
+                    available(tree, p) for p, node in tree.items()), "unexpected power-off provider")
+    gic = active("/soc/interrupt-controller@17a00000", "arm,gic-v3")
+    ranges = pdc["qcom,pdc-ranges"]
+    require("interrupt-controller" in gic and cell(gic["#interrupt-cells"]) == 3 and
+            pdc["interrupt-parent"] == gic["phandle"] and
+            len(ranges) % 12 == 0 and ranges[:12] == struct.pack(">3I", 0, 480, 40),
+            "PDC parent and first interrupt range")
+    spmi = "/soc/qcom,spmi@c440000"
+    bus = active(spmi, "qcom,spmi-pmic-arb")
+    require("interrupt-controller" in bus and cell(bus["#interrupt-cells"]) == 4 and
+            bus["interrupt-names"] == b"periph_irq\0" and
+            bus["interrupts-extended"] == pdc["phandle"] + struct.pack(">II", 1, 4) and
+            cell(bus["qcom,channel"]) == cell(bus["qcom,ee"]) == 0,
+            "SPMI interrupt controller")
+
+    def pmic_path(name, sid):
+        path = f"{spmi}/qcom,{name}@{sid}"
+        node = active(path, "qcom,spmi-pmic")
+        require(node["reg"] == struct.pack(">II", sid, 0) and
+                node.get("interrupt-parent", bus["phandle"]) == bus["phandle"] and
+                "#interrupt-cells" not in node,
+                (name, "SPMI address or interrupt routing"))
+        return path
+
+    pmk = pmic_path("pmk8350", 0)
+    reset = pmk + "/pon_pbs@800"
+    require(cell(active(reset, "qcom,qpnp-power-on")["reg"]) == 0x800 and
+            [p for p, node in tree.items() if "qcom,system-reset" in node] == [reset],
+            "primary PMIC reset provider")
+
+    def irq(node, sid, peripheral, trigger):
+        require("interrupts-extended" not in node and
+                node.get("interrupt-parent", bus["phandle"]) == bus["phandle"] and
+                node["interrupts"] == struct.pack(">4I", sid, peripheral, 0, trigger),
+                ("SPMI interrupt", sid, peripheral))
+
+    adc_path = pmk + "/vadc@3100"
+    adc = active(adc_path, "qcom,spmi-adc7")
+    require(cell(adc["reg"]) == 0x3100 and cell(adc["#io-channel-cells"]) == 1 and
+            adc["interrupt-names"] == b"eoc-int-en-set\0", "ADC7")
+    irq(adc, 0, 0x31, 1)
+    channels = [node["reg"] for p, node in tree.items()
+                if p.rpartition("/")[0] == adc_path and available(tree, p)]
+    sensors = {}
+    for sid, name in enumerate(("pm7325", "pm8350c", "pm7325b", "pmr735a"), 1):
+        path = pmic_path(name, sid) + "/qcom,temp-alarm@a00"
+        sensors[name] = path
+        sensor = active(path, "qcom,spmi-temp-alarm")
+        irq(sensor, sid, 0xa, 3)
+        zone_path = f"/soc/thermal-zones/{name}_tz"
+        zone = active(zone_path)
+        require(cell(sensor["reg"]) == 0xa00 and cell(sensor["#thermal-sensor-cells"]) == 0 and
+                zone["thermal-sensors"] == sensor["phandle"] and
+                zone["thermal-governor"] == b"step_wise\0" and
+                cell(zone["polling-delay-passive"]) == 100 and cell(zone["polling-delay"]) == 0,
+                (name, "thermal zone"))
+        if name == "pm8350c":
+            require("io-channels" not in sensor and "io-channel-names" not in sensor,
+                    "PM8350C uses alarm stages without a die ADC")
+        else:
+            die = active(f"{adc_path}/{name}_die_temp")
+            require(cell(die["reg"]) == ((sid << 8) | 3) and
+                    channels.count(die["reg"]) == 1 and
+                    die["qcom,pre-scaling"] == struct.pack(">II", 1, 1) and
+                    {"qcom,scale-fn-type", "qcom,no-cal", "qcom,ratiometric"}.isdisjoint(die) and
+                    sensor["io-channel-names"] == b"thermal\0" and
+                    sensor["io-channels"] == adc["phandle"] + die["reg"],
+                    (name, "die ADC"))
+
+        # The SPMI driver takes the first valid critical trip in FDT order.
+        # Compare the actual libfdt merge with the stock merge, without sorting.
+        trips = zone_path + "/trips"
+        children = [p for p in tree if p.rpartition("/")[0] == trips]
+        require(children == [f"{trips}/trip{i}" for i in (2, 1, 0)], (name, "trip order"))
+        for child, temp, kind in zip(children, (145000, 115000, 95000),
+                                     (b"critical\0", b"critical\0", b"passive\0")):
+            trip = active(child)
+            require(trip["type"] == kind and cell(trip["temperature"]) == temp and
+                    cell(trip["hysteresis"]) == 0, (child, "thermal trip"))
+    return sensors
+
+
 def check(tree):
     handles = {}
     for path, node in tree.items():
@@ -28,10 +128,7 @@ def check(tree):
         node = tree[path]
         if compatible:
             require(compatible.encode() in node["compatible"].split(b"\0"), (path, compatible))
-        while path:
-            require(tree[path].get("status", b"okay\0") in (b"okay\0", b"ok\0"),
-                    ("disabled path", path))
-            path = path.rsplit("/", 1)[0]
+        require(available(tree, path), ("disabled path", path))
         return node
 
     def target(data):
@@ -93,24 +190,9 @@ def check(tree):
     active("/soc/qcom,spmi@c440000/qcom,pm8350c@2/qcom,flash_led@ee00",
            "qcom,pm8350c-flash-led")
 
-    # Follow the zone to the die sensor. A valid cooling map alone does
-    # not ensure that the thermal core can obtain a PM7325B reading.
+    sensors = check_power(tree, active, pdc)
     spmi = "/soc/qcom,spmi@c440000"
     zone_path = "/soc/thermal-zones/pm7325b_tz"
-    zone = active(zone_path)
-    sensor_path = spmi + "/qcom,pm7325b@3/qcom,temp-alarm@a00"
-    sensor = active(sensor_path, "qcom,spmi-temp-alarm")
-    require(zone["thermal-sensors"] == sensor["phandle"] and
-            cell(sensor["#thermal-sensor-cells"]) == 0 and
-            zone["thermal-governor"] == b"step_wise\0" and
-            cell(zone["polling-delay-passive"]) == 100 and cell(zone["polling-delay"]) == 0,
-            "PM7325B thermal zone")
-    adc_path = spmi + "/qcom,pmk8350@0/vadc@3100"
-    adc = active(adc_path, "qcom,spmi-adc7")
-    die = active(adc_path + "/pm7325b_die_temp")
-    require(cell(adc["#io-channel-cells"]) == 1 and cell(die["reg"]) == 0x303 and
-            sensor["io-channel-names"] == b"thermal\0" and
-            sensor["io-channels"] == adc["phandle"] + die["reg"], "PM7325B ADC channel")
 
     # Preserve the stock passive trip, charger mapping and 20 mitigation levels.
     charger = "/soc/qcom,pmic_glink/qcom,battery_charger"
@@ -123,9 +205,6 @@ def check(tree):
             "charger cooling map")
     require(target(cooling["trip"]) == zone_path + "/trips/trip0",
             "cooling trip belongs to the wrong zone")
-    trip = active(target(cooling["trip"]))
-    require(trip["type"] == b"passive\0" and cell(trip["temperature"]) == 95000 and
-            cell(trip["hysteresis"]) == 0, "PM7325B passive trip")
     wlan = active("/soc/qcom,wcn6750", "qcom,wcn6750")
     bcl = tree[spmi + "/qcom,pm7325b@3/bcl-soc"]
     require(bcl["status"] == b"disabled\0" and "qcom,psf-supported" not in wlan,
@@ -168,7 +247,8 @@ def check(tree):
         regulator(display, name, resource, uv)
     return dict(nodes=len(tree), phandles=len(handles), ufs=ufs, phy=phy,
                 k9e_panel=panel, dsi_fallback=fallback, boot_panel_selection_verified=False,
-                thermal_sensor=sensor_path, thermal_levels=len(mitigation) // 4,
+                thermal_sensor=sensors["pm7325b"], pmic_alarm_sources=sensors,
+                thermal_levels=len(mitigation) // 4,
                 cooling_trip=target(cooling["trip"]), panel_supplies=entries,
                 board_radio="WCN6750")
 
