@@ -12,6 +12,9 @@ import shutil
 import subprocess
 import tempfile
 
+from elftools.elf.elffile import ELFFile
+from verify_inventory import inspect
+
 
 def require(ok, detail):
     if not ok:
@@ -78,6 +81,64 @@ def run(cmd):
     require(result.returncode == 0 and not result.stderr.strip(),
             (cmd[0], cmd[-1], result.returncode, result.stderr[:1024]))
     return result.stdout
+
+
+def module_sections(path, *, stripped=False):
+    # Preserve loadable section contents, including code and version records.
+    with path.open("rb") as f:
+        marker = b"~Module signature appended~\n"
+        f.seek(-len(marker), os.SEEK_END)
+        require(f.read() != marker, ("unexpected signed input", path.name))
+        obj = ELFFile(f)
+        sections = []
+        for s in obj.iter_sections():
+            if stripped:
+                require(not s.name.startswith((".debug_", ".zdebug_")),
+                        (path.name, "remaining debug section", s.name))
+            if s["sh_flags"] & 2 or s.name in (".modinfo", "__versions"):
+                sections.append((s.name, s["sh_type"], s["sh_flags"], s["sh_addralign"],
+                                 s["sh_size"], hashlib.sha256(s.data()).digest()))
+        require(sections, path.name)
+        return sorted(sections)
+
+
+def install_copies(out, info, root):
+    """Model INSTALL_MOD_STRIP=1 on unsigned build outputs, before any signing."""
+    symbols = {}
+    for line in (out / "Module.symvers").read_text().splitlines():
+        crc, name, owner, *_ = line.split()
+        require(name not in symbols, ("duplicate export", name))
+        symbols[name] = (int(crc, 16), owner)
+    installed = {}
+    for key, mod in info["modules"].items():
+        rel = Path(mod["path"])
+        require(not rel.is_absolute() and ".." not in rel.parts and rel.suffix == ".ko" and
+                rel.stem.replace("-", "_") == key, (key, rel))
+        src = (out / rel).resolve(strict=True)
+        require(src.is_relative_to(out), src)
+        before = module_sections(src)
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        run(["llvm-strip", "--strip-debug", "-o", dst, src])
+        require(module_sections(dst, stripped=True) == before, (key, "loadable sections changed"))
+        with dst.open("rb") as stream:
+            require(inspect(stream, mod["path"], symbols, info["release"]) == mod,
+                    (key, "installed module no longer matches inventory"))
+        installed[key] = {"build_bytes": src.stat().st_size, "bytes": dst.stat().st_size,
+                          "sha256": digest(dst)}
+    return installed
+
+
+def erofs_size(root):
+    # Only lib/modules plus its four text indexes. Never package the vendor OS.
+    image = root.parent / "modules.erofs"
+    for cmd in (["mkfs.erofs", "-zlz4hc", image, root / "vendor"],
+                ["fsck.erofs", "--extract", image]):
+        result = subprocess.run(cmd, cwd=root.parent, capture_output=True, timeout=120)
+        require(result.returncode == 0, (cmd[0], result.stderr[-1024:], result.stdout[-512:]))
+    size = image.stat().st_size
+    require(size > 0 and size % 4096 == 0, ("EROFS size", size))
+    return size
 
 
 def dry_order(base, folder, conf, release, paths, key):
@@ -158,8 +219,8 @@ def partition_view(folder, info, paths, group):
                    for key in plan["vendor_after_early"] if closure(mods, key, True) & early}
         require(set(paths.values()) == early | set(targets) | set(plan["deferred"]),
                 "unaccounted vendor entry")
-        result.update(missing_without_early_copy=missing, mirror={key: digest(
-            dest / Path(mods[key]["path"]).name) for key in early})
+        result.update(erofs_bytes=erofs_size(root), missing_without_early_copy=missing,
+                      mirror={key: digest(dest / Path(mods[key]["path"]).name) for key in early})
         return result
 
     # Measure only the module subtree. A complete ramdisk includes other
@@ -178,7 +239,7 @@ def partition_view(folder, info, paths, group):
     return result
 
 
-def check_set(out, info, requested, group):
+def check_set(out, info, requested, group, installed_root):
     mods = info["modules"]
     release = info["release"]
     require(requested and len(set(requested)) == len(requested), "empty or repeated module")
@@ -194,8 +255,8 @@ def check_set(out, info, requested, group):
             rel = Path(mods[key]["path"])
             require(not rel.is_absolute() and ".." not in rel.parts and rel.suffix == ".ko", rel)
             require(rel.stem.replace("-", "_") == key, (key, rel))
-            src = (out / rel).resolve(strict=True)
-            require(src.is_relative_to(out), src)
+            src = (installed_root / rel).resolve(strict=True)
+            require(src.is_relative_to(installed_root), src)
             dest = folder / "kernel" / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, dest)
@@ -235,13 +296,16 @@ def main():
     require(set(normal).isdisjoint(plan["not_requested"]), "excluded driver in normal set")
     require(set(normal) | set(plan["not_requested"]) == set(info["modules"]), "inventory gap")
     require(set(plan["recovery"]) <= set(normal), "recovery dependency outside normal graph")
-    report = {"release": release, "inventory_sha256": digest(args.inventory),
-              "normal": check_set(out, info, normal, "normal"),
-              "recovery": check_set(out, info, plan["recovery"], "recovery")}
-    if plan["early"]:
-        report["early"] = check_set(out, info, plan["early"], "early")
-        require(report["normal"]["android_paths"]["mirror"] ==
-                report["early"]["android_paths"]["file_hashes"], "early copy mismatch")
+    with tempfile.TemporaryDirectory(prefix="zijin-install-") as tmp:
+        root = Path(tmp).resolve()
+        report = {"release": release, "inventory_sha256": digest(args.inventory),
+                  "installed": install_copies(out, info, root),
+                  "normal": check_set(out, info, normal, "normal", root),
+                  "recovery": check_set(out, info, plan["recovery"], "recovery", root)}
+        if plan["early"]:
+            report["early"] = check_set(out, info, plan["early"], "early", root)
+            require(report["normal"]["android_paths"]["mirror"] ==
+                    report["early"]["android_paths"]["file_hashes"], "early copy mismatch")
     boot = out / "arch/arm64/boot"
     report["components"] = {path.name: {"bytes": path.stat().st_size, "sha256": digest(path)}
                             for path in (boot / "Image", boot / "dts/vendor/qcom/yupik.dtb",

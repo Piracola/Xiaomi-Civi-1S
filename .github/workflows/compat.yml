@@ -128,7 +128,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev \
-            lz4 device-tree-compiler dwarves cpio rsync binutils kmod python3-pyelftools
+            lz4 device-tree-compiler dwarves cpio rsync binutils kmod erofs-utils python3-pyelftools
           mkdir "$RUNNER_TEMP/clang"
           curl -fsSL --retry 3 \
             https://codeload.github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b/tar.gz/54220fd601050b350b2af7adc913089ebf0e7aed \
