@@ -3,10 +3,13 @@
 #include <linux/cdev.h>
 #include <linux/fs.h>
 #include <linux/kfifo.h>
+#include <linux/moduleparam.h>
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/thermal.h>
 #include <linux/uaccess.h>
+#include <linux/ktime.h>
+#include <linux/workqueue.h>
 
 #include "dsi_display.h"
 #include "k9e_display.h"
@@ -45,6 +48,24 @@ static struct thermal_cooling_device *cooler;
 static u32 clone_value;
 static unsigned long cooling_state;
 static char panel_name[128];
+static char oled_wp[32];
+module_param_string(oled_wp, oled_wp, sizeof(oled_wp), 0);
+
+struct k9e_info32 {
+	struct disp_base base;
+	u32 info_len;
+	u32 info;
+};
+
+#define K9E_PANEL32 _IOWR('D', 0x04, struct k9e_info32)
+#define K9E_WP32    _IOWR('D', 0x05, struct k9e_info32)
+
+static int read_white_point(char *buf, size_t size)
+{
+	if (!oled_wp[0])
+		return -ENODATA;
+	return scnprintf(buf, size, "%s\n", oled_wp);
+}
 
 static int doze_value(enum dsi_doze_mode_type mode)
 {
@@ -140,7 +161,7 @@ void k9e_fps_event(struct dsi_display *display, u32 value)
 void k9e_doze_event(struct dsi_panel *panel)
 {
 	unsigned long flags;
-	int value = doze_value(panel->doze_mode_active);
+	int value = panel->k9e_aod.zero ? DOZE_TO_NORMAL : doze_value(panel->doze_mode_active);
 
 	spin_lock_irqsave(&events_lock, flags);
 	if (primary && primary->panel == panel && value >= 0)
@@ -283,13 +304,95 @@ static int current_doze(struct dsi_display *display)
 
 	mutex_lock(&panel->panel_lock);
 	if (!panel->panel_initialized || atomic_read(&panel->esd_recovery_pending) ||
+	    panel->k9e_aod.uncertain || panel->k9e_aod.mode_uncertain ||
 	    panel->fod_hbm_dirty || panel->fod_hbm_enabled ||
 	    panel->doze_mode_active != panel->doze_mode_requested)
 		value = -EAGAIN;
 	else
-		value = doze_value(panel->doze_mode_active);
+		value = panel->k9e_aod.zero ? DOZE_TO_NORMAL : doze_value(panel->doze_mode_active);
 	mutex_unlock(&panel->panel_lock);
 	return value;
+}
+
+/* One K9E panel. Keep queued commands inside the LP session that accepted
+ * them, and bound the wait for the compositor to finish a pending frame.
+ */
+static struct {
+	u32 value;
+	u32 session;
+	u64 expires;
+	bool pending;
+} aod;
+
+static void aod_worker(struct work_struct *work);
+static DECLARE_DELAYED_WORK(aod_work, aod_worker);
+
+static void aod_worker(struct work_struct *work)
+{
+	int rc;
+
+	mutex_lock(&access_lock);
+	if (!primary || !aod.pending)
+		goto out;
+	if (ktime_get_boottime_ns() >= aod.expires) {
+		rc = -ETIMEDOUT;
+	} else {
+		rc = k9e_aod_apply(primary, aod.value, aod.session, aod.expires);
+		if ((rc == -EBUSY || rc == -EAGAIN) &&
+		    queue_delayed_work(system_freezable_wq, &aod_work, msecs_to_jiffies(16)))
+			goto out;
+	}
+	aod.pending = false;
+	if (rc)
+		pr_warn_ratelimited("K9E: deferred AOD request failed: %d\n", rc);
+out:
+	mutex_unlock(&access_lock);
+}
+
+static int submit_doze(struct k9e_reader *reader, struct device *dev,
+		       const struct disp_doze_brightness_req *req)
+{
+	struct dsi_panel *panel;
+	u32 session;
+	int rc = 0;
+
+	if (req->base.disp_id != MI_DISP_PRIMARY ||
+	    req->base.flag > MI_DISP_FLAG_NONBLOCK ||
+	    req->doze_brightness >= DOZE_BRIGHTNESS_MAX)
+		return -EINVAL;
+	mutex_lock(&access_lock);
+	if (!primary || (reader && reader->dead) || (dev && dev != primary->dev)) {
+		rc = -ENODEV;
+		goto out;
+	}
+	if (aod.pending) {
+		rc = -EBUSY;
+		goto out;
+	}
+	panel = primary->panel;
+	mutex_lock(&panel->panel_lock);
+	session = panel->k9e_aod.session;
+	if (!panel->panel_initialized || atomic_read(&panel->esd_recovery_pending) ||
+	    panel->fod_hbm_requested || panel->fod_hbm_enabled || panel->fod_hbm_dirty ||
+	    panel->k9e_aod.mode_uncertain || panel->doze_mode_active == DSI_DOZE_MODE_NOLP)
+		rc = -EAGAIN;
+	mutex_unlock(&panel->panel_lock);
+	if (rc)
+		goto out;
+
+	if (req->base.flag == MI_DISP_FLAG_NONBLOCK) {
+		aod.value = req->doze_brightness;
+		aod.session = session;
+		aod.expires = ktime_get_boottime_ns() + 250 * NSEC_PER_MSEC;
+		aod.pending = queue_delayed_work(system_freezable_wq, &aod_work, 0);
+		if (!aod.pending)
+			rc = -EBUSY;
+	} else {
+		rc = k9e_aod_apply(primary, req->doze_brightness, session, 0);
+	}
+out:
+	mutex_unlock(&access_lock);
+	return rc;
 }
 
 static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -298,6 +401,7 @@ static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	void __user *ptr = (void __user *)arg;
 	struct disp_event_req event;
 	struct disp_panel_info info;
+	struct k9e_info32 info32;
 	struct disp_fps_info fps = {};
 	struct disp_doze_brightness_req doze = {};
 	char name[sizeof(panel_name)];
@@ -307,16 +411,32 @@ static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	if (READ_ONCE(reader->dead))
 		return -ENODEV;
 	switch (cmd) {
+	case MI_DISP_IOCTL_SET_DOZE_BRIGHTNESS:
+		if (!(file->f_mode & FMODE_WRITE))
+			return -EBADF;
+		if (copy_from_user(&doze, ptr, sizeof(doze)))
+			return -EFAULT;
+		return submit_doze(reader, NULL, &doze);
 	case MI_DISP_IOCTL_REGISTER_EVENT:
 	case MI_DISP_IOCTL_DEREGISTER_EVENT:
 		if (copy_from_user(&event, ptr, sizeof(event)))
 			return -EFAULT;
 		return subscribe(reader, &event, cmd == MI_DISP_IOCTL_REGISTER_EVENT);
 	case MI_DISP_IOCTL_GET_PANEL_INFO:
+	case MI_DISP_IOCTL_GET_WP_INFO:
 		if (copy_from_user(&info, ptr, sizeof(info)))
 			return -EFAULT;
 		if (info.base.disp_id != MI_DISP_PRIMARY)
 			return -EINVAL;
+		break;
+	case K9E_PANEL32:
+	case K9E_WP32:
+		if (copy_from_user(&info32, ptr, sizeof(info32)))
+			return -EFAULT;
+		if (info32.base.disp_id != MI_DISP_PRIMARY)
+			return -EINVAL;
+		info.info_len = info32.info_len;
+		info.info = (char __user *)(uintptr_t)info32.info;
 		break;
 	case MI_DISP_IOCTL_GET_FPS:
 	case MI_DISP_IOCTL_GET_DOZE_BRIGHTNESS:
@@ -329,8 +449,12 @@ static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	mutex_lock(&access_lock);
 	if (reader->dead || !primary) {
 		rc = -ENODEV;
-	} else if (cmd == MI_DISP_IOCTL_GET_PANEL_INFO) {
+	} else if (cmd == MI_DISP_IOCTL_GET_PANEL_INFO || cmd == K9E_PANEL32) {
 		strscpy(name, panel_name, sizeof(name));
+	} else if (cmd == MI_DISP_IOCTL_GET_WP_INFO || cmd == K9E_WP32) {
+		rc = read_white_point(name, sizeof(name));
+		if (rc > 0)
+			rc = 0;
 	} else if (cmd == MI_DISP_IOCTL_GET_FPS) {
 		rc = dsi_display_get_fps(primary, &fps.fps);
 	} else {
@@ -353,6 +477,10 @@ static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	info.info_len = strlen(name);
 	if (info.info && len && copy_to_user(info.info, name, len))
 		return -EFAULT;
+	if (cmd == K9E_PANEL32 || cmd == K9E_WP32) {
+		info32.info_len = info.info_len;
+		return copy_to_user(ptr, &info32, sizeof(info32)) ? -EFAULT : 0;
+	}
 	return copy_to_user(ptr, &info, sizeof(info)) ? -EFAULT : 0;
 }
 
@@ -379,7 +507,27 @@ static ssize_t doze_brightness_show(struct device *dev,
 		return value;
 	return sysfs_emit(buf, "%d\n", value);
 }
-static DEVICE_ATTR_RO(doze_brightness);
+static ssize_t doze_brightness_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct disp_doze_brightness_req req = {};
+	int rc = kstrtou32(buf, 10, &req.doze_brightness);
+
+	if (rc)
+		return rc;
+	rc = submit_doze(NULL, dev, &req);
+	if (rc)
+		return rc;
+	return count;
+}
+static DEVICE_ATTR_RW(doze_brightness);
+
+static ssize_t wp_info_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return read_white_point(buf, PAGE_SIZE);
+}
+static DEVICE_ATTR_RO(wp_info);
 
 static ssize_t max_brightness_clone_show(struct device *dev,
 					struct device_attribute *attr, char *buf)
@@ -420,6 +568,7 @@ static ssize_t brightness_clone_store(struct device *dev,
 static DEVICE_ATTR_RW(brightness_clone);
 
 static struct attribute *k9e_attrs[] = {
+	&dev_attr_wp_info.attr,
 	&dev_attr_doze_brightness.attr,
 	&dev_attr_brightness_clone.attr,
 	&dev_attr_max_brightness_clone.attr,
@@ -528,6 +677,8 @@ void k9e_display_bind(struct dsi_display *display)
 	int rc;
 
 	BUILD_BUG_ON(sizeof(struct k9e_record) != sizeof(struct disp_event_resp) + 4);
+	BUILD_BUG_ON(sizeof(struct disp_panel_info) != sizeof(struct disp_wp_info));
+	BUILD_BUG_ON(offsetof(struct disp_panel_info, info) != offsetof(struct disp_wp_info, info));
 	if (!display || !display->class || !display->dev || !display->panel ||
 	    !display->drm_dev || !display->drm_dev->dev || display->fw ||
 	    !display->name || display->trusted_vm_env ||
@@ -564,6 +715,7 @@ void k9e_display_unbind(struct dsi_display *display)
 	mutex_lock(&access_lock);
 	spin_lock_irq(&events_lock);
 	primary = NULL;
+	aod.pending = false;
 	list_for_each_entry_safe(reader, next, &readers, link) {
 		list_del_init(&reader->link);
 		WRITE_ONCE(reader->dead, true);
@@ -572,6 +724,7 @@ void k9e_display_unbind(struct dsi_display *display)
 	spin_unlock_irq(&events_lock);
 	mutex_unlock(&access_lock);
 
+	cancel_delayed_work_sync(&aod_work);
 	number = feature->dev;
 	sysfs_remove_group(&display->dev->kobj, &k9e_group);
 	device_destroy(display->class, number);

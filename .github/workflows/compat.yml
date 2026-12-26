@@ -68,7 +68,7 @@ jobs:
           set -euo pipefail
           for change in display-thermal embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 \
-                        panel panel-esd panel-alpha display-feature panel-icon charger media; do
+                        panel panel-esd panel-alpha display-feature panel-icon panel-aod charger media; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 tests/display_thermal.py kernel
@@ -92,7 +92,7 @@ jobs:
           }
           micode=0091b8a2fe6600c7056a0c7f93e1e45af7492c3e
           display=kernel/techpack/display/msm/mi_disp
-          cp drivers/zijin/k9e_display.{c,h} "$display/"
+          cp drivers/zijin/k9e_display.{c,h} drivers/zijin/k9e_aod.c "$display/"
           fetch_source MiCode/Xiaomi_Kernel_OpenSource "$micode" \
             techpack/display/include/uapi/display/drm/mi_disp.h "$display/k9e_uapi.h"
           printf '%s  %s\n' 7f749b10afa61fd12f59f5591f59d8346efb0639a3cde460504c37141ef97e64 "$display/k9e_uapi.h" | sha256sum -c -
@@ -186,7 +186,8 @@ jobs:
           make -C kernel O="$PWD/out" -j"$(nproc)" Image modules 2>&1 | tee report/build.log
           make -C kernel O="$PWD/out" -j"$(nproc)" dtbs 2>&1 | tee report/dtbs.log
           test -s out/techpack/display/msm/mi_disp/k9e_display.o
-          if grep -E 'k9e_display\.[ch]:.*warning:' report/candidates.log report/build.log; then exit 1; fi
+          test -s out/techpack/display/msm/mi_disp/k9e_aod.o
+          if grep -E 'k9e_(display|aod)\.[ch]:.*warning:' report/candidates.log report/build.log; then exit 1; fi
           dt=out/arch/arm64/boot/dts/vendor/qcom
           sha256sum "$dt/yupik.dtb" "$dt/zijin-sm7325-overlay.dtbo" > report/trees.sha256
           grep -w embms_tm_multicast_recv out/Module.symvers

@@ -145,6 +145,9 @@ def check(tree):
     require(cell(config["mi,max-brightness-clone"]) == 4095 and
             config["mi,thermal-dimming-flag"] == b"" and "mi,step-hbm-flag" not in config,
             "K9E brightness and thermal dimming")
+    require(config["mi,aod-bl-51ctl-flag"] == config["mi,bl-51ctl-32bit-flag"] == b"" and
+            config["mi,aod-brightness"] == struct.pack(">II", 341, 4095),
+            "K9E 0x51 AOD format and levels")
     for kind, path, compat in (("ctrl", "/soc/qcom,mdss_dsi_ctrl0@ae94000", "qcom,dsi-ctrl-hw-v2.5"),
                                ("phy", "/soc/qcom,mdss_dsi_phy0@ae94900", "qcom,dsi-phy-v4.1")):
         require(cell(config[f"qcom,dsi-{kind}-num"]) == 0 and

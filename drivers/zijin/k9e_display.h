@@ -5,6 +5,7 @@
 struct dsi_display;
 struct dsi_panel;
 
+int k9e_aod_apply(struct dsi_display *display, u32 value, u32 session, u64 expires);
 void k9e_display_bind(struct dsi_display *display);
 void k9e_display_unbind(struct dsi_display *display);
 void k9e_backlight_event(struct dsi_display *display, u32 value);

@@ -139,6 +139,7 @@ PANEL = r"""
 struct dsi_panel {
     struct dsi_parser_utils utils;
     struct dsi_k9e_alpha k9e_alpha;
+    struct { u32 normal, session; bool valid, selected, zero, uncertain, mode_uncertain; } k9e_aod;
     struct dsi_display_mode *cur_mode;
     struct dsi_backlight_config bl_config;
     struct { bool ext_bridge_mode; } host_config;
@@ -149,6 +150,9 @@ struct dsi_panel {
     int local_hbm_on_1000nit_51_index, local_hbm_off_to_normal_51_index;
 };
 static int missing, bad_index, writes, bl_rc;
+static void k9e_doze_event(struct dsi_panel *panel) {
+    assert(!panel->k9e_aod.uncertain && !panel->k9e_aod.zero);
+}
 static int panel_id(void *data, const char *name, u64 *id) {
     assert(!strcmp(name, "mi,panel-id"));
     *id = 0x004b394500420200ULL;
@@ -233,7 +237,9 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
     p.k9e_alpha.last_nonzero = 0;
     for (u32 level = 0; level < 4096; ++level) {
         assert(!dsi_panel_set_backlight(&p, level));
+        assert(p.k9e_aod.valid && p.k9e_aod.normal == level);
         assert(!dsi_panel_set_backlight(&p, 0));
+        assert(p.k9e_aod.valid && !p.k9e_aod.normal);
         assert(p.k9e_alpha.last_nonzero == level && p.bl_config.real_bl_level == 0);
         for (int high = 0; high <= (slot == 10); ++high) {
             if (slot == 10) p.doze_mode_active = high ? DSI_DOZE_MODE_LP_HBM : DSI_DOZE_MODE_LP_LBM;
@@ -250,6 +256,7 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
     assert(writes == (slot == 5 ? 4096 : 8192));
     bl_rc = -EIO;
     assert(dsi_panel_set_backlight(&p, 12) == -EIO && p.k9e_alpha.last_nonzero == 4095);
+    assert(!p.k9e_aod.valid);
     bl_rc = 0;
     p.esd_recovery_pending = 1;
     assert(dsi_panel_set_backlight(&p, 12) == -EAGAIN && p.k9e_alpha.last_nonzero == 4095);

@@ -50,6 +50,8 @@ typedef unsigned int __poll_t;
 #define xchg(p,v) __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST)
 #define min_t(t,a,b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define strscpy(d,s,n) snprintf(d,n,"%s",s)
+#define scnprintf snprintf
+#define module_param_string(...)
 #define GFP_KERNEL_ACCOUNT 0
 #define kzalloc(n, fl) calloc(1,n)
 #define kfree(p) free(p)
@@ -85,7 +87,7 @@ static void list_del_init(struct list_head *p) {
 #define kfifo_skip(q) ((q)->out++)
 struct cdev { int id; };
 struct inode { struct cdev *i_cdev; };
-struct file { struct k9e_reader *private_data; int f_flags; };
+struct file { struct k9e_reader *private_data; int f_flags, f_mode; };
 struct attribute_group { int id; };
 struct device { int kobj; void *data; const struct attribute_group **groups; };
 struct device_attribute { int id; };
@@ -124,18 +126,98 @@ static int kstrtou32(const char *s, int base, u32 *out) {
     *out=parsed; return 0;
 }
 static int copy_to_user(void *p, const void *data, size_t n) {
-    if (!p || !data) return 1;
+    if ((uintptr_t)p<4096 || !data) return 1;
     memcpy(p,data,n); return 0;
 }
 #define copy_from_user(p,d,n) copy_to_user(p,d,n)
 enum dsi_doze_mode_type {DSI_DOZE_MODE_NOLP, DSI_DOZE_MODE_LP_LBM, DSI_DOZE_MODE_LP_HBM};
+struct work_struct { int queued; };
+typedef uint8_t u8;
+typedef uint64_t u64;
+static u64 now;
+#define NSEC_PER_MSEC 1000000L
+#define ktime_get_boottime_ns() now
+#define DECLARE_DELAYED_WORK(n,cb) struct work_struct n
+#define msecs_to_jiffies(ms) (ms)
+#define system_freezable_wq 1
+static bool queue_delayed_work(int queue, struct work_struct *w, int ms) {
+    assert(queue==system_freezable_wq);
+    if (w->queued) return false;
+    w->queued=ms+1;
+    return true;
+}
+#define pr_warn_ratelimited(...) ((void)0)
+#define FMODE_WRITE 2
+#define SDE_MODE_DPMS_LP1 4
+#define SDE_MODE_DPMS_LP2 5
+#define DSI_BACKLIGHT_DCS 1
+#define MIPI_DSI_MODE_LPM 16UL
+#define MIPI_DCS_SET_DISPLAY_BRIGHTNESS 0x51
+struct mock_ops { int transfer; };
+struct mock_host { struct mock_ops *ops; };
+struct mipi_dsi_device { struct mock_host *host; unsigned long mode_flags; };
+struct sde_kms { bool suspend_state, suspend_block, catalog, secure; struct mutex vm; };
+struct msm_drm_private {
+    bool pending_crtcs, pending_planes, shutdown_in_progress;
+    struct sde_kms *kms;
+    struct { struct mutex lock; } pending_crtcs_event;
+};
+struct drm_device {
+    struct msm_drm_private *dev_private;
+    struct { struct { struct mutex mutex; } connection_mutex; } mode_config;
+};
+struct sde_vm_ops { bool (*vm_owns_hw)(struct sde_kms *); };
+static bool host_ready=true, vm_owner=true;
+static u64 lock_delay;
+static bool owns(struct sde_kms *kms) { assert(kms->vm.taken); return vm_owner; }
+static struct sde_vm_ops vm_ops={owns};
+#define sde_vm_get_ops(k) (&vm_ops)
+#define to_sde_kms(k) (k)
+#define sde_kms_is_secure_session_inprogress(k) ((k)->secure)
+#define sde_vm_lock(k) mutex_lock(&(k)->vm)
+#define sde_vm_unlock(k) mutex_unlock(&(k)->vm)
+#define spin_lock(m) mutex_lock(m)
+#define spin_unlock(m) mutex_unlock(m)
+#define ww_mutex_trylock(m) (!(m)->taken && (++(m)->taken==1))
+#define ww_mutex_unlock(m) mutex_unlock(m)
+#define dsi_ctrl_get_host_engine_init_state(c,b) (now+=lock_delay,*(b)=host_ready,0)
+static bool flags_valid=true;
+static u32 high=4095;
+#define of_property_read_bool(n,key) ((n) && flags_valid)
+#define of_property_count_u32_elems(n,key) 2
+#define of_property_read_u32_array(n,key,a,count) ((a)[0]=341,(a)[1]=high,0)
 struct dsi_panel {
     struct mutex panel_lock;
     bool panel_initialized, esd_recovery_pending, fod_hbm_enabled, fod_hbm_dirty;
     bool fod_hbm_requested, fod_ui, k9e_icon_ready;
     enum dsi_doze_mode_type doze_mode_active, doze_mode_requested;
+    struct { bool valid; } k9e_alpha;
+    struct { u32 normal, session; bool valid, selected, zero, uncertain, mode_uncertain; } k9e_aod;
+    struct { int type; bool allow_bl_update,lp_mode; u32 real_bl_level; } bl_config;
+    int power_mode, panel_of_node;
+    struct mipi_dsi_device mipi_device;
 };
-struct dsi_display { struct dsi_panel *panel; u32 rate; };
+struct dsi_display {
+    struct dsi_panel *panel;
+    u32 rate;
+    struct device *dev;
+    struct drm_device *drm_dev;
+    struct mutex display_lock;
+    bool trusted_vm_env, hw_ownership, is_cont_splash_enabled;
+    int ctrl_count;
+    struct { int ctrl; } ctrl[1];
+    struct mock_host host;
+};
+static u8 payload[4];
+static int transfers, tx_rc;
+static struct dsi_panel *during_tx;
+static int mipi_dsi_dcs_write(struct mipi_dsi_device *dev,int cmd,const void *b,size_t n) {
+    assert(cmd==0x51 && n==4 && dev->mode_flags==24);
+    if (during_tx) during_tx->esd_recovery_pending=true;
+    memcpy(payload,b,4);
+    ++transfers;
+    return tx_rc;
+}
 static int dsi_display_get_fps(struct dsi_display *d, u32 *out) {
     if (!d->rate) return -EINVAL;
     *out=d->rate; return 0;
@@ -191,7 +273,19 @@ int main(void) {
     info.base.disp_id=1;
     assert(call(&a,GET_PANEL_INFO,&info)==-EINVAL);
     assert(call(&a,GET_PANEL_INFO,NULL)==-EFAULT);
-    assert(call(&a,GET_WP_INFO,&info)==-ENOTTY);
+    info.base.disp_id=0;
+    struct k9e_info32 small = {0};
+    assert(K9E_PANEL32==0xc0104404U && K9E_WP32==0xc0104405U);
+    assert(!feature_ioctl(&a,K9E_PANEL32,(uintptr_t)&small) && small.info_len==strlen(panel_name));
+    small.info=1;
+    assert(feature_ioctl(&a,K9E_PANEL32,(uintptr_t)&small)==-EFAULT);
+    small.info=0;
+    assert(call(&a,GET_WP_INFO,&info)==-ENODATA);
+    assert(feature_ioctl(&a,K9E_WP32,(uintptr_t)&small)==-ENODATA);
+    strcpy(oled_wp,"test");
+    info.info=dst; info.info_len=5;
+    assert(!call(&a,GET_WP_INFO,&info) && info.info_len==5 && !memcmp(dst,"test\n",5));
+    assert(!feature_ioctl(&a,K9E_WP32,(uintptr_t)&small) && small.info_len==5);
     assert(call(&a,WRITE_DSI_CMD,&info)==-ENOTTY && call(&a,READ_DSI_CMD,&info)==-ENOTTY);
     assert(call(&a,SET_FEATURE,&info)==-ENOTTY);
     assert(feature_ioctl(&a,0x40044407,0)==-ENOTTY);
@@ -211,6 +305,111 @@ int main(void) {
     assert(call(&a,GET_DOZE_BRIGHTNESS,&da)==-EAGAIN);
     p.esd_recovery_pending=false;
 
+
+    struct sde_kms kms = {.catalog=true};
+    struct msm_drm_private priv = {.kms=&kms};
+    struct drm_device drm = {.dev_private=&priv};
+    struct mock_ops host_ops = {.transfer=1};
+    d.drm_dev=&drm; d.dev=&node; d.ctrl_count=1; d.ctrl[0].ctrl=1;
+    d.host.ops=&host_ops; d.hw_ownership=true;
+    p.mipi_device.host=&d.host; p.mipi_device.mode_flags=8;
+    p.panel_of_node=1; p.power_mode=SDE_MODE_DPMS_LP1;
+    p.k9e_alpha.valid=true; p.bl_config.type=DSI_BACKLIGHT_DCS;
+    p.bl_config.lp_mode=p.bl_config.allow_bl_update=true;
+    struct disp_doze_brightness_req set={.doze_brightness=1};
+    assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EBADF);
+    a.f_mode=FMODE_WRITE;
+    assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EAGAIN);
+    p.k9e_aod.valid=true;
+#define reject(field,bad) do { __typeof__(field) old=(field); (field)=(bad); \
+    assert(call(&a,SET_DOZE_BRIGHTNESS,&set)<0 && !transfers); (field)=old; } while (0)
+    reject(set.doze_brightness,3);
+    reject(set.base.flag,2);
+    reject(set.base.disp_id,-1);
+    reject(d.trusted_vm_env,true);
+    reject(d.hw_ownership,false);
+    reject(d.is_cont_splash_enabled,true);
+    reject(d.ctrl_count,2);
+    reject(kms.suspend_block,true);
+    reject(kms.suspend_state,true);
+    reject(kms.secure,true);
+    reject(priv.pending_planes,true);
+    reject(priv.pending_crtcs,true);
+    reject(priv.shutdown_in_progress,true);
+    reject(drm.mode_config.connection_mutex.mutex.taken,1);
+    reject(host_ready,false);
+    reject(vm_owner,false);
+    reject(flags_valid,false);
+    reject(high,4096);
+    reject(p.power_mode,0);
+    reject(p.panel_initialized,false);
+    reject(p.fod_hbm_enabled,true);
+    reject(p.fod_hbm_requested,true);
+    reject(p.fod_hbm_dirty,true);
+    reject(p.k9e_aod.mode_uncertain,true);
+    reject(p.esd_recovery_pending,true);
+    reject(p.bl_config.real_bl_level,1);
+    reject(p.bl_config.allow_bl_update,false);
+    assert(!drm.mode_config.connection_mutex.mutex.taken && !kms.vm.taken &&
+           !d.display_lock.taken && !p.panel_lock.taken && !access_lock.taken);
+    e.type=MI_DISP_EVENT_DOZE;
+    assert(!call(&a,REGISTER_EVENT,&e));
+    for (u32 n=0;n<=4095;n++) {
+        p.bl_config.real_bl_level=p.k9e_aod.normal=n;
+        for (u32 v=0;v<=2;v++) {
+            set.doze_brightness=v;
+            assert(!call(&a,SET_DOZE_BRIGHTNESS,&set));
+            assert(payload[0]==(n>>8) && payload[1]==(n&255));
+            unsigned int val=v==1?4095:v==2?341:0;
+            assert(payload[2]==(val>>8) && payload[3]==(val&255));
+            assert(p.mipi_device.mode_flags==8 && p.doze_mode_active!=DSI_DOZE_MODE_NOLP);
+            assert(!call(&a,GET_DOZE_BRIGHTNESS,&da) && da.doze_brightness==v);
+            assert(feature_read(&a,(char *)r,sizeof(r),NULL)==16 && r[0].value==v);
+        }
+    }
+    set.doze_brightness=1; tx_rc=-EIO;
+    assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EIO && !feature_ready(a.private_data));
+    assert(p.mipi_device.mode_flags==8 && p.doze_mode_active==DSI_DOZE_MODE_LP_LBM);
+    assert(call(&a,GET_DOZE_BRIGHTNESS,&da)==-EAGAIN);
+    tx_rc=0; during_tx=&p;
+    assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EIO && !feature_ready(a.private_data));
+    during_tx=NULL; p.esd_recovery_pending=false;
+    set.base.flag=MI_DISP_FLAG_NONBLOCK;
+    p.power_mode=SDE_MODE_DPMS_LP2;
+    assert(!call(&a,SET_DOZE_BRIGHTNESS,&set) && aod.pending);
+    assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EBUSY);
+    int before=transfers;
+#define run_work() do { assert(aod_work.queued); aod_work.queued=0; aod_worker(&aod_work); } while (0)
+    priv.pending_crtcs=true;
+    run_work();
+    assert(aod.pending && before==transfers);
+    priv.pending_crtcs=false;
+    run_work();
+    assert(!aod.pending && transfers==before+1 && !p.k9e_aod.uncertain);
+    assert(feature_read(&a,(char *)r,sizeof(r),NULL)==16 && r[0].value==1);
+    assert(!call(&a,SET_DOZE_BRIGHTNESS,&set));
+    p.k9e_aod.session++;
+    run_work();
+    assert(!aod.pending && transfers==before+1 && !feature_ready(a.private_data));
+    assert(!call(&a,SET_DOZE_BRIGHTNESS,&set));
+    now+=300*NSEC_PER_MSEC;
+    run_work();
+    assert(!aod.pending && transfers==before+1 && !feature_ready(a.private_data));
+    assert(!call(&a,SET_DOZE_BRIGHTNESS,&set));
+    lock_delay=251*NSEC_PER_MSEC;
+    run_work();
+    lock_delay=0;
+    assert(!aod.pending && transfers==before+1 && !feature_ready(a.private_data));
+    tx_rc=-EAGAIN;
+    assert(!call(&a,SET_DOZE_BRIGHTNESS,&set));
+    run_work();
+    assert(!aod.pending && !aod_work.queued && !feature_ready(a.private_data));
+    assert(call(&a,GET_DOZE_BRIGHTNESS,&da)==-EAGAIN);
+    tx_rc=0; set.base.flag=MI_DISP_FLAG_BLOCK; set.doze_brightness=2;
+    assert(!call(&a,SET_DOZE_BRIGHTNESS,&set));
+    assert(feature_read(&a,(char *)r,sizeof(r),NULL)==16 && r[0].value==2);
+    assert(!call(&a,DEREGISTER_EVENT,&e));
+    e.type=MI_DISP_EVENT_BRIGHTNESS_CLONE;
     assert(!call(&a,REGISTER_EVENT,&e));
     e.base.disp_id=1;
     assert(call(&a,REGISTER_EVENT,&e)==-EINVAL);
@@ -285,7 +484,7 @@ int main(void) {
     assert(feature_read(&a,(char *)r,sizeof(r),NULL)==-ENODEV);
     assert(!feature_release(&i,&a) && !feature_release(&i,&b));
     assert(readers.next==&readers && readers.prev==&readers);
-    puts("K9E display: native ABI, subscriptions, event queue, doze, 4096 clone and cooling levels passed");
+    puts("K9E display: native/compat ABI, events, 4096 clone/cooling levels and 3 x 4096 AOD values passed");
     return 0;
 }
 """
@@ -304,6 +503,8 @@ def check(root):
               header[macros:header.index("#if defined(__cplusplus)", macros)])
     text = (folder / "k9e_display.c").read_text()
     code = text[text.index("#define K9E_MAX_CLONE"):text.index("static __poll_t feature_poll")]
+    aod = (folder / "k9e_aod.c").read_text()
+    code += aod[aod.index("static int k9e_aod_tx"):]
     code += text[text.index("static ssize_t feature_read"):text.index("static const struct file_operations")]
     for function in ("brightness_clone_store", "clone_max", "clone_get", "clone_set"):
         code += extract(text, rf"^static (?:int|ssize_t) {function}\(.*?^\}}")
