@@ -2,6 +2,7 @@
 """Check real kmod metadata for isolated K9E module sets. Dry runs only."""
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -92,7 +93,92 @@ def dry_order(base, folder, conf, release, paths, key):
     return sequence
 
 
-def check_set(out, info, requested):
+def partition_view(folder, info, paths, group):
+    """Verify a self-contained Android path projection. No device images leave CI."""
+    mods = info["modules"]
+    plan = info["load_plan"]
+    prefix = "/lib/modules/" if group == "early" else "/vendor/lib/modules/"
+    # The normal vendor view mirrors the early display file. Separate init
+    # processes may still need a readable file before treating EEXIST as success.
+    names = {path: prefix + Path(path).name for path in paths}
+    reverse = {name: paths[path] for path, name in names.items()}
+    require(len(names) == len(reverse), "duplicate flattened module name")
+    root = folder.parents[2] / "partition"
+    dest = root / prefix.strip("/")
+    dest.mkdir(parents=True)
+    sizes = {}
+    for path, key in paths.items():
+        src = folder / path
+        dst = root / names[path].lstrip("/")
+        # Avoid incomplete hard-link sets in newc ramdisk fragments.
+        if group == "normal":
+            os.link(src, dst)
+        else:
+            shutil.copyfile(src, dst)
+        sizes[key] = dst.stat().st_size
+        require(sizes[key] > 0, (group, key))
+    index = []
+    for line in (folder / "modules.dep").read_text().splitlines():
+        path, deps = line.split(":", 1)
+        index.append(names[path] + ":" + "".join(" " + names[dep] for dep in deps.split()))
+    targets = list(paths.values())
+    if group == "normal":
+        targets = [key for key in plan["vendor_after_early"] if key not in plan["deferred"]]
+    if group != "recovery":
+        (dest / "modules.dep").write_text("\n".join(index) + "\n")
+        for file in ("modules.alias", "modules.softdep"):
+            shutil.copyfile(folder / file, dest / file)
+        (dest / "modules.load").write_text("".join(
+            Path(mods[key]["path"]).name + "\n" for key in targets))
+        for line in (dest / "modules.dep").read_text().splitlines():
+            path, deps = line.split(":", 1)
+            key = reverse[path]
+            seq = [reverse[d] for d in reversed(deps.split())] + [key]
+            check_order(mods, key, seq, False)
+            for full in [path, *deps.split()]:
+                require(full.startswith(prefix) and (root / full[1:]).is_file(),
+                        (group, key, full))
+        require([(dest / x).resolve(strict=True).stem.replace("-", "_")
+                 for x in (dest / "modules.load").read_text().splitlines()] == targets,
+                (group, "load list"))
+    else:
+        # Recovery's rc uses explicit paths, without consulting modules.dep.
+        seen = set()
+        for key in targets:
+            require((dest / Path(mods[key]["path"]).name).is_file() and
+                    closure(mods, key, True) - {key} <= seen, ("recovery", key))
+            seen.add(key)
+
+    result = {"directory": prefix, "bytes_by_module": sizes,
+              "module_bytes": sum(sizes.values()), "listed": targets,
+              "metadata": {p.name: digest(p) for p in dest.glob("modules.*")}}
+    if group == "normal":
+        early = set(plan["early"])
+        missing = {key: sorted(closure(mods, key, True) & early)
+                   for key in plan["vendor_after_early"] if closure(mods, key, True) & early}
+        require(set(paths.values()) == early | set(targets) | set(plan["deferred"]),
+                "unaccounted vendor entry")
+        result.update(missing_without_early_copy=missing, mirror={key: digest(
+            dest / Path(mods[key]["path"]).name) for key in early})
+        return result
+
+    # Measure only the module subtree. A complete ramdisk includes other
+    # content, ownership, security labels, compression and alignment constraints.
+    entries = sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+    cp = subprocess.run(["cpio", "--quiet", "-o", "-H", "newc", "--reproducible", "-0"],
+                        cwd=root, input=("\0".join(entries) + "\0").encode(),
+                        capture_output=True, timeout=120, check=True)
+    require(cp.stdout.startswith(b"070701") and not cp.stderr, cp.stderr[:300])
+    listing = subprocess.run(["cpio", "--quiet", "-it"], cwd=root, input=cp.stdout,
+                             capture_output=True, timeout=120, check=True)
+    require(sorted(listing.stdout.decode().splitlines()) == entries and not listing.stderr,
+            "ramdisk subtree did not round trip")
+    result.update(cpio_bytes=len(cp.stdout), gzip_bytes=len(gzip.compress(cp.stdout, mtime=0)),
+                  file_hashes={key: digest(root / name[1:]) for name, key in reverse.items()})
+    return result
+
+
+def check_set(out, info, requested, group):
     mods = info["modules"]
     release = info["release"]
     require(requested and len(set(requested)) == len(requested), "empty or repeated module")
@@ -128,7 +214,8 @@ def check_set(out, info, requested):
             require(set(seq[:-1]) <= provided, (key, "missing earlier module", seq))
             provided.add(key)
             dry[key] = seq
-        return {"checked": len(dry), "aliases": aliases, "dry_run": dry,
+        return {"android_paths": partition_view(folder, info, paths, group),
+                "checked": len(dry), "aliases": aliases, "dry_run": dry,
                 "sha256": {f: digest(folder / f) for f in
                            ("modules.dep", "modules.alias", "modules.softdep", "modules.order")}}
 
@@ -149,10 +236,16 @@ def main():
     require(set(normal) | set(plan["not_requested"]) == set(info["modules"]), "inventory gap")
     require(set(plan["recovery"]) <= set(normal), "recovery dependency outside normal graph")
     report = {"release": release, "inventory_sha256": digest(args.inventory),
-              "normal": check_set(out, info, normal),
-              "recovery": check_set(out, info, plan["recovery"])}
+              "normal": check_set(out, info, normal, "normal"),
+              "recovery": check_set(out, info, plan["recovery"], "recovery")}
     if plan["early"]:
-        report["early"] = check_set(out, info, plan["early"])
+        report["early"] = check_set(out, info, plan["early"], "early")
+        require(report["normal"]["android_paths"]["mirror"] ==
+                report["early"]["android_paths"]["file_hashes"], "early copy mismatch")
+    boot = out / "arch/arm64/boot"
+    report["components"] = {path.name: {"bytes": path.stat().st_size, "sha256": digest(path)}
+                            for path in (boot / "Image", boot / "dts/vendor/qcom/yupik.dtb",
+                                         boot / "dts/vendor/qcom/zijin-sm7325-overlay.dtbo")}
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
