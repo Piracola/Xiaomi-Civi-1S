@@ -20,7 +20,7 @@ K9E 单独修改上报率时也会下发请求，动态配置按固件实际回�
 
 同机型 [Miku 设备配置](https://github.com/Diva-Room/Miku_device_xiaomi_zijin/blob/9792a5e25e4cd2aabfe0d968521f9728922c7895/miku.dependencies)引用的[共享实现](https://github.com/Diva-Room/Miku_device_xiaomi_mojin/blob/a0e06734ebe01be36c7004302810da39cc3bd038/platform/fingerprint/BiometricsFingerprint.cpp#L402-L415)通过 `/dev/xiaomi-touch` 设置模式，另写 `disp_param`。[其 5.4.292 内核](https://github.com/Diva-Room/Miku_kernel_xiaomi_modina/blob/8096b7f67029e88ebab416cbd882416090c475bc/techpack/display/msm/mi_disp/mi_dsi_panel.c#L3379-L3462)保留小米完整显示队列。另一个 [LineageOS 方案](https://github.com/LineageOS/android_device_xiaomi_sm8350-common/blob/778db2d3f47287814165ef7518b7be05fd9b7cf7/udfps/UdfpsHandler.cpp#L68-L104)由用户态写 `fod_hbm` 并轮询 `fod_ui`。其[双击唤醒请求](https://github.com/LineageOS/android_device_xiaomi_sm8350-common/blob/778db2d3f47287814165ef7518b7be05fd9b7cf7/power/power-mode.cpp#L40-L44)仅传三个整数，补丁按命令的实际字数拷贝，兼容两种缓冲区。
 
-目标基线的 `mi_disp_register_client` 传递屏幕电源事件，缺少小米图层、指纹状态和显示就绪通知链。尚未证明 HyperOS 会消费现有 `fod_hbm` 和 `fod_ui` 接口。需核实实际显示服务的请求、首帧、取消和就绪事件，不能把按键直接接到局部高亮开关。
+目标基线的 `mi_disp_register_client` 传递屏幕电源事件。本次移植补了[合成图标状态与显示就绪通知](display-hal.md)，仍缺原厂指纹会话和触控高亮请求链。尚未证明 HyperOS 会消费现有 `fod_hbm` 和 `fod_ui` 接口。需核实实际显示服务的请求、首帧、取消和就绪事件，不能把按键直接接到局部高亮开关。
 
 ## 离线验收与实机待办
 

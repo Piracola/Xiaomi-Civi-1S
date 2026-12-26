@@ -1,58 +1,57 @@
-# Civi 1S 硬件驱动离线核对
+# Civi 1S 驱动离线验收
 
-目标是保留原厂 HyperOS，先找能重新编译的代码，避免从头还原二进制模块。现阶段不能据此认定手机能启动或具备日用条件。
+[四组构建 51916861070](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070)使用[移植提交 4fb7a7d0f3](https://github.com/Piracola/Xiaomi-Civi-1S/commit/4fb7a7d0f312d22da5c663ae0e7b28ad50ceefb59dc629dc8031d239e44de83b)与[内核基线 3ef794938be9](https://github.com/Piracola/android_kernel_xiaomi_sm8350/commit/3ef794938be970de06b7d8f80e2cc12df53c57fa)。本机为 WCN6750，两种链接方式都保留 qGKI。QCA6490 只用于核对原厂清单中的另一组无线文件。未连接、修改、刷写或重启手机。
 
-## 2026-12-25 离线结果
+## 如何读验收表
 
-[构建 51637481198](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51637481198)使用[驱动提交 2bd905fc54](https://github.com/Piracola/Xiaomi-Civi-1S/commit/2bd905fc54a99ea10a2eb4c445187995577c0bc492da88e5225b7dfbd63c4836)和[内核提交 3ef794938be9](https://github.com/Piracola/android_kernel_xiaomi_sm8350/commit/3ef794938be970de06b7d8f80e2cc12df53c57fa)。内置版和模块版都编译了内核 Image 和配套模块，并按各自配置核实了 5 个原有显示、触控、指纹驱动的链接方式。
+[原厂清单](stock-manifest.csv)按位置记录 111 个普通 vendor 文件、230 个 vendor 的 GKI 文件、1 个普通 vendor_boot 文件、45 个 vendor_boot 的 GKI 文件和 5 个恢复环境文件。[来源说明](stock-sources.md)记录了版本与 SHA-256 的核对范围。共 392 个位置、387 种文件内容、320 个文件名、319 个目标路径。重复目录、恢复环境和两个无线变体都会影响计数。
 
-两组各有 9 个候选模块通过验证。每组核对了 247 条版本化导入、3 个导出、5 个设备别名和 10 个参数类型。三个导出与公开原厂样本中的版本值一致。[逐模块构建记录](build-results.csv)保留了本次模块的 SHA-256 和内核版本。版本末尾的 `-dirty` 来自工作流对临时内核树的修改。构建时间等因素会影响文件摘要，重跑时应以当次产物和报告配对。
+| 组合与日志 | 内置位置 | 独立模块位置 | 本组未选无线位置 | 实际独立 ELF | 导入 / 导出 | 正常 / 恢复装载检查 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [modular-6750](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070/job/160514687088) | 217 | 173 | 2 | 110 | 6419 / 1000 | 106 / 6 |
+| [builtin-6750](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070/job/160514687111) | 228 | 162 | 2 | 105 | 5443 / 944 | 101 / 6 |
+| [modular-6490](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070/job/160514687085) | 217 | 173 | 2 | 110 | 6443 / 1000 | 106 / 6 |
+| [builtin-6490](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070/job/160514686766) | 228 | 162 | 2 | 105 | 5467 / 944 | 101 / 6 |
 
-两份诊断压缩包均按 GitHub 提供的 SHA-256 校验，内置版为 `8b44c573bf895670b320d8572c36665e615a7651777d571c54847558e097f1fb`，模块版为 `1f77483436fc22d23db3c53c898c6d117fba3cd6f1ea449793a6f0ce442b9c7b`。报告不含内核镜像或驱动二进制。
+[逐项进度](driver-progress.csv)把原厂文件与目标路径配对，四个配置列分别给出 `module` 或 `built-in` 的证据。后缀标明别名、符号、设备树匹配串、导出和初始化入口等检查。`other-radio-not-selected` 表示对照配置负责该位置。每组覆盖 390 个位置，两组无线变体的并集覆盖 392 个位置。`runtime_check` 是后续应观察的行为，尚未在手机上执行。
 
-九个候选模块在这两次构建中均没有编译警告。完整内核每组另有 8 条警告，涉及 Binder 的 2 个未用函数、显示驱动的 2 处变量初始化、温控的 3 处格式化输出长度和 1 个静态符号导出。显示和温控两项应在评估试机前核实。
+[构建摘要](build-summary.csv)保存 Image、设备树、配置、导出表、检查报告和 GitHub 归档的 SHA-256。[装载计划](load-plan.csv)给出每个模块的相对构建路径、实际文件摘要、直接依赖与前置软依赖。独立 ELF 数量包括未自动装载的模块，不能与原厂位置数相加。完整装载条件见[启动与恢复](loading.md)。
 
-## 如何理解 111 个文件
+## 旧模块为什么不能沿用
 
-按[原厂加载清单](https://github.com/mseoje05-cell/civi1s/blob/dec45d95f5ca563cc1614532ea6d150a5be75807/vendor_modules/modules.load)的行号整理了[逐文件对照表](module-map.csv)。其中两份无线驱动的内部名称均为 `wlan`，去重后有 110 个名称。下表使用[上一轮 5.4.302 构建](https://github.com/Piracola/android_kernel_xiaomi_sm8350/actions/runs/51600892729)的模块文件及 `modules.builtin`，尚未计入本轮候选。
+每组都按原厂位置核对了 23,531 条版本化导入。其中 11,134 条同名且版本值相同，12,379 条同名但版本值不同，18 条未在新导出表中找到。其中 392 条 `module_layout` 全部不匹配。进度表中 `old_absent` 统计原厂要用但新表找不到的名字，`old_crc_changed` 统计同名但版本值不同的引用。对新 ELF，工作流另查同批 `Module.symvers`、实际导出和依赖。新旧两种核对不能互相替代。
 
-| 基线配置 | 同名独立模块 | 同名内置项 | 无同名项 |
-| --- | ---: | ---: | ---: |
-| modular | 96 | 4 | 10 |
-| builtin | 91 | 9 | 10 |
+| 未沿用的原厂符号或调用组 | 位置引用数 | 处理与边界 |
+| --- | ---: | --- |
+| `mi_disp_set_fod_queue_work` | 5 | 保留触控上报及合成端就绪事件。完整的原厂图层和指纹会话联动仍缺。 |
+| `mi_display_pm_suspend_callback_set` | 3 | 涉及长按电源键与关机时序。未在没有硬件依据时改动强制重启路径。 |
+| `mi_power_save_battery_cave`、`power_debug_print_enabled` | 2 | 已移植电量显示公式。内核继续使用基线读数，未补无调用方的日志开关。 |
+| `is_early_cons_enabled` | 1 | 原厂调试串口路径使用。K9E 声卡无对应切换 GPIO，新版耳机检测不依赖它。 |
+| `memblock_mem_size_in_gb` 和六个 UFS 接口 | 7 | 改用板级容量读取及标准 UFS 描述符和统计，详见[存储核对](ufs.md)。 |
 
-独立模块按 ELF 中的名称匹配，内置驱动按清单中的文件名匹配，连字符统一为下划线。名称相同只提供定位线索。用原厂模块的 `__versions` 与两套基线各自的完整 `Module.symvers` 比对，两边均有 111 个文件的 `module_layout` 不同，其中 107 个文件还有其他版本值差异，9 个文件还引用了不存在的导出。三组统计有重叠。
+四组与相应 5.4.302 基线的 `CONFIG_MODVERSIONS`、`CONFIG_CFI_CLANG`、`CONFIG_SECURITY_SELINUX` 均开启，允许正常卸载，禁止强制加载和强制卸载。基线未启用 `CONFIG_MODULE_SIG`，本轮保持原配置。每组构建日志仍有两条基线 Binder 未使用函数警告，分别涉及 `binder_ioctl_freeze` 与 `binder_ioctl_get_freezer_info`。没有人为改写符号版本、增加空接口或用跳过校验来消除差异。
 
-[厂商启动盘普通清单](https://github.com/mseoje05-cell/civi1s/blob/dec45d95f5ca563cc1614532ea6d150a5be75807/vendor_ramdisk_modules/modules.load)另外列出 `msm_drm.ko`。显示驱动内置后，还需核对启动阶段如何处理这一项。普通清单的结果不能直接套用到其他模块目录。
+## 按硬件复核
 
-## 10 个没有同名项的模块
-
-[逐个导入的版本记录](stock-imports.csv)包含 362 条原厂引用。两套基线各有 194 条版本值相同、159 条不同、9 条在导出表中找不到。每个原厂模块各计一次 `module_layout`。缺失的 9 条分布在内存模块和 K8 充电模块。上述数值描述直接沿用旧文件的障碍，新编译的模块应以自己那次构建的导出表为准。
-
-| 来源 | 对应模块 | 采用依据与限制 |
+| 范围 | 已有离线证据 | 剩余风险 |
 | --- | --- | --- |
-| 小米 [zijin-s-oss](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e) | hid-aksys、usb_f_dtp、usbdtp、bootinfo、fragmentize | 原厂样本的设备别名、参数、导入及特征字符串用于交叉核对。五个候选中只有 bootinfo 需要在校验后应用本轮补丁。 |
-| 小米 [redwood](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/7d08fb515ffb638ec39b317ff85ff2646520718c) | mi_cnss_statistic、cameralog | 无线统计沿用公开实现。相机日志重新实现单条消息缓冲，限制写入长度，支持短读和轮询，未定义的 ioctl 返回错误。 |
-| 小米 [veux 的内存模块](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/61397e524093d1ccb94769b5460825e2eaf8871e/drivers/misc/mi-memory)与公开原厂样本 | mi_memory | 只提供 DDR 读取。按原厂样本核对 SMEM 项 135 的偏移 0x44，先检查数据长度。容量使用保留的 memblock 数据估算，分档结果仍需实物对照。 |
-| [公开的 SLA 候选实现](https://github.com/klarnet2009/dada-closed-modules/tree/3c6328d3485aa7a630fe39af99f5a7d3e6e4f58e/ported/sla) | sla | 比对网络钩子、VoIP 状态与控制标识。仅做编译和静态检查，未接入服务。 |
-| 待核对 | qti_battery_charger_main_k8 | 保留当前通用驱动与保护配置，未尝试改名替代。 |
+| 板级和供电 | [合并设备树检查](../tests/board.py)解析 3,730 个节点与 1,603 个 phandle，核对 UFS 与 PHY、主屏供电、触控中断、指纹 GPIO、PM7325B 温度源和 20 级限流表 | 默认主屏仍指向模拟屏，依赖启动加载器正确选屏。连接关系不能证明上电时序。 |
+| [充电与温控](charger.md) | K8 协议 41 项常量、6 个只读节点和闪光灯导入。5 个模式的 50,005 组电量样本逐一对照原厂算术和内核读数 | 调试与电池认证私有服务未补齐。尚待实测固件回复、低电、充电、发热、关机充电和用户态模式写入。 |
+| [显示](display.md)与[显示服务](display-hal.md) | 两档刷新率、十组局部高亮模板、补偿表、错误恢复。接口测试覆盖 4,096 级温控状态、三组各 4,096 个息屏背光组合和 32/64 位请求 | 依赖真实面板选择、校准、合成器和服务权限。仍缺通用特性控制与完整局部高亮请求链。 |
+| [触控与指纹](touch.md) | Synaptics、Xiaomi Touch、Goodix 指纹与备用 [GT9916](gt9916.md) 分别核对注册、输入或资源回收。实际触控型号按设备树与探测决定 | 未验证固件、并发中断、解锁、取消或息屏唤醒。 |
+| [无线](wlan.md)与[红外](infrared.md) | WCN6750 对应 ICNSS2，QCA6490 对应 CNSS2。两者分别检查 6 个数据包处理函数、统计调用和导出。红外核对 SPI 连线、传输和解绑错误 | 无线固件、服务事件计数、蓝牙、红外波形与实际休眠续航。 |
+| [相机、闪光灯和音频](media.md) | 34 个相关模块、4 条相机路由、6 组 MI2S、两颗 AW882xx。手电筒模拟覆盖 768,000 组请求。[相机日志](camlog.md)覆盖 1 至 1,023 字节 | DSP 启动、传感器探测、真实发光和散热、录音通话、扬声器、耳机及日志服务权限。 |
+| [DDR 与 UFS](ufs.md) | `mi_memory` 读取 DDR、五项 UFS 只读属性和 `/proc/mv`，检查短描述符、大端字段、容量与同批依赖 | 私有健康报告 `hr` 和序列号未提供。真实寿命字段、厂商字符串及挂起恢复尚待核对。 |
+| 其他独立模块 | [九个候选](../tests/verify_modules.py)覆盖无线统计、相机日志、内存、SLA、AKSys、DTP 两端、bootinfo 和 fragmentize。小米源码按固定摘要导入，bootinfo 另修复参数解析与释放 | SLA 与外设服务仍待验证。fragmentize 仅编译检查，未加载或执行内存压力测试。 |
 
-## 还要核对的三条调用关系
+## 后续实机验证方案
 
-**充电与相机。** [原厂依赖表](https://github.com/mseoje05-cell/civi1s/blob/dec45d95f5ca563cc1614532ea6d150a5be75807/vendor_modules/modules.dep#L21-L37)把 K8 列在闪光灯和相机的依赖中。直接引用 `qti_battery_charger_get_prop` 的是闪光灯模块。新旧实现的这个导出均为 `0x47653d56`。原厂 K8 的 81 个导入中，33 个版本值不同，另外两个在基线中不存在。
+本轮到离线验收为止。下列步骤都没有执行，实际操作手机需要用户另行确认。
 
-原厂 K8 和基线通用充电模块分别有 91 和 83 个 `class_attr_*` 符号，重合 82 个。原厂独有的 9 个里，3 个受电池认证配置控制，5 个受 redwood 机型条件控制，详见[目标源码中的属性列表](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/power/supply/qti_battery_charger_xiaomi.c#L3464-L3476)。在目标的三个充电源文件中未见剩余的 `last_node`。这些符号不证明运行时节点可用。后续先核对设备需要哪些属性、充电协议与温控行为，保持保护逻辑不变。
+1. **先审核启动条件。** 确认当前系统版本、配套分区和可恢复的原厂备份。按[装载记录](loading.md)核对模块可见目录、早期与恢复环境、无线文件名、启动参数、主屏选择和验证机制。先明确一种可回退的短时测试方式。缺少恢复能力或镜像不匹配时停在这一步。
+2. **优先观察存储和供电。** 首次获准启动后检查 UFS、文件系统、显示、触控、温度、电量和重启原因。遇到存储错误、黑屏、持续高亮、循环重启、温度异常或保护状态不可读时，停止该轮并按已确认的恢复方案回退。
+3. **再分项核对服务。** 检查有线供电和断开、待机恢复、无线与蓝牙、声音和摄像头，随后核对 60/120 Hz、息屏、指纹按下与取消。先检查温控、常规照明与熄灭，再决定是否验证更高负载。记录硬件型号、对应提交、配置、触发动作和原始错误，按模块逐项更新进度。
 
-**无线唤醒。** 两份原厂 WLAN 文件均导入 `cnss_statistic_wow_wakeup` 与 `wow_suspend_type`。基线的 `wlan.ko` 依赖 `icnss2`，没有导入这两个符号。编译出统计模块后仍需确认事件由谁产生、谁接收。
+## 早期记录
 
-**相机日志与内存。** 基线相机没有直接导入 `camlog_send_message`，需核对厂商服务对字符设备的使用。原厂内存模块缺少的 7 项导出有 6 项涉及 UFS。当前没有新增 UFS 访问、错误统计与 `/proc/mv`。先查清服务实际读取哪些字段及内核已有的只读接口。
-
-## 验收边界
-
-[九模块首轮构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51632634858)在两种配置下都通过了静态检查，但小米原版 bootinfo 忽略两处整数解析错误，失败时可能显示旧的开关机原因。[修补后](../patches/bootinfo-read.patch)每次读取使用受锁保护的参数和局部结果。格式错误与溢出返回错误。缺少关机参数时，仍可读取开机原因，单独查询关机原因会报告数据缺失。退出与初始化失败时释放设备对象引用。
-
-本地用模拟的内核接口测试了空值、无效参数、溢出、满宽数值、先成功再失败、只提供开机参数，以及 65,536 种高位重启标志组合。组合测试检查返回长度、换行、锁配对和边界。每种标志对应的实际硬件事件仍需独立确认。
-
-[模块检查程序](../tests/verify_modules.py)对照模块自身的未定义符号、版本记录、导出符号、版本值和同批内核的导出表。用前一轮两种配置共 197 个独立模块回测了导出检查，错误的版本值、缺少的导出项和错误的硬件配置均能被拒绝。此项回测只覆盖静态检查器。
-
-待验证事项包括原厂启动加载顺序、触控与显示的并发解绑、充电和温控、无线、音频、相机与指纹的实际功能。此次没有操作手机，也没有打包可刷写的系统镜像。
+[首轮九模块结果](build-results.csv)、[111 个 vendor 映射](module-map.csv)和[十个差异模块的旧导入](stock-imports.csv)对应 [51637481198](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51637481198) 前后的基线，保留供追溯。当前状态以本页顶部四组报告、[逐项进度](driver-progress.csv)和对应源码为准。

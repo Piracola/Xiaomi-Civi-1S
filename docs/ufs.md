@@ -28,6 +28,6 @@ PA 和 DL 参照[小米按位统计](https://github.com/MiCode/Xiaomi_Kernel_Ope
 
 [标准健康接口](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/scsi/ufs/ufs-sysfs.c#L443-L460)只能核对预寿命终止状态和寿命估计。[小米的 hr](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/61397e524093d1ccb94769b5460825e2eaf8871e/drivers/misc/mi-memory/mi_ufs_info.c#L605-L815)按厂商分派，部分路径使用私有命令或写缓冲区。尚无证据证明标准查询能返回相同报告，因此不创建 `hr`，不发送私有或写入命令，不注册 `dump_string_desc_serial`，不修改安全策略。
 
-在固定内核基线上用 `git -C kernel apply --check --whitespace=error ../patches/ufs-health.patch` 检查补丁。[主机测试](../tests/ufs.c)用 `cc -std=gnu11 -Wall -Wextra -Werror tests/ufs.c -o /tmp/zijin-ufs && /tmp/zijin-ufs` 检查精确文本、截断、短描述符、大端值和容量边界。双配置还需按构建记录确认 `zijin_ufs_read_info` 的提供方、消费者及模块符号版本，不能据此认定设备已验证。
+在固定内核基线上用 `git -C kernel apply --check --whitespace=error ../patches/ufs-health.patch` 检查补丁。[主机测试](../tests/ufs.c)用 `cc -std=gnu11 -Wall -Wextra -Werror tests/ufs.c -o /tmp/zijin-ufs && /tmp/zijin-ufs` 检查精确文本、截断、短描述符、大端值和容量边界。[两种配置](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51914175414)已核对 `zijin_ufs_read_info` 的内核导出、`mi_memory` 导入及同批版本。最新证据见[构建摘要](build-summary.csv)。这些检查无法确认真实闪存响应。
 
 待用户另行授权实机验证后，先核对别名、逻辑单元、节点权限和原厂服务读取情况，再与标准健康节点及设备标称容量对照。观察正常负载和休眠恢复前后的读取、延迟及错误记录。不要在系统盘上注入错误、强制解绑或尝试厂商命令。缺少私有属性是否影响服务、不同闪存型号的版本字符串及电源管理并发行为仍待验证。

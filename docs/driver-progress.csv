@@ -1,0 +1,393 @@
+group,position,stock_file,target_path,coverage,runtime_check,modular-6750,modular-6750_old_absent,modular-6750_old_crc_changed,builtin-6750,builtin-6750_old_absent,builtin-6750_old_crc_changed,modular-6490,modular-6490_old_absent,modular-6490_old_crc_changed,builtin-6490,builtin-6490_old_absent,builtin-6490_old_crc_changed
+vendor,1,mc44s803.ko,drivers/media/tuners/mc44s803.ko,recompiled,选型、探测与信号路由,module,0,4,module,0,4,module,0,4,module,0,4
+vendor,2,mt2131.ko,drivers/media/tuners/mt2131.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,3,apr_dlkm.ko,techpack/audio/ipc/apr_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,18,module+aliases,0,18,module+aliases,0,18,module+aliases,0,18
+vendor,4,pinctrl_wcd_dlkm.ko,techpack/audio/soc/pinctrl_wcd_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,18,module+aliases,0,18,module+aliases,0,18,module+aliases,0,18
+vendor,5,synaptics_tcm_spi.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_spi.ko,recompiled,触控型号、多指、唤醒与模式切换,module+aliases,0,18,built-in+symbol+compatible,0,18,module+aliases,0,18,built-in+symbol+compatible,0,18
+vendor,6,swr_dmic_dlkm.ko,techpack/audio/asoc/codecs/swr_dmic_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,27,module,0,27,module,0,27,module,0,27
+vendor,7,cameralog.ko,drivers/zijin/cameralog.ko,candidate,摄像头、日志与闪光灯互斥,module,0,6,module,0,6,module,0,6,module,0,6
+vendor,8,wcd938x_slave_dlkm.ko,techpack/audio/asoc/codecs/wcd938x/wcd938x_slave_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,9,module,0,9,module,0,9,module,0,9
+vendor,9,mt2266.ko,drivers/media/tuners/mt2266.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,10,tuner-xc2028.ko,drivers/media/tuners/tuner-xc2028.ko,recompiled,选型、探测与信号路由,module,0,8,module,0,8,module,0,8,module,0,8
+vendor,11,qti_battery_charger_main_k8.ko,drivers/power/supply/qti_battery_charger_main.ko,k8-port,电池读数、限温和固件应答,module,2,33,module,2,33,module,2,33,module,2,33
+vendor,12,mbhc_dlkm.ko,techpack/audio/asoc/codecs/mbhc_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,1,18,module,1,18,module,1,18,module,1,18
+vendor,13,qm1d1b0004.ko,drivers/media/tuners/qm1d1b0004.ko,recompiled,选型、探测与信号路由,module+aliases,0,7,module+aliases,0,7,module+aliases,0,7,module+aliases,0,7
+vendor,14,hwid.ko,drivers/misc/hwid.ko,recompiled,板型与硬件版本识别,module,0,6,module,0,6,module,0,6,module,0,6
+vendor,15,wlan_firmware_service_v01.ko,drivers/net/wireless/cnss_utils/wlan_firmware_service_v01.ko,recompiled,无线型号、服务权限和休眠唤醒,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1
+vendor,16,si2157.ko,drivers/media/tuners/si2157.ko,recompiled,选型、探测与信号路由,module+aliases,0,12,module+aliases,0,12,module+aliases,0,12,module+aliases,0,12
+vendor,17,us_prox_iio.ko,techpack/audio/asoc/iio/us_prox_iio.ko,recompiled,音频 DSP、功放、录音与通话,module,0,23,module,0,23,module,0,23,module,0,23
+vendor,18,wcd_core_dlkm.ko,techpack/audio/asoc/codecs/wcd_core_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,40,module,0,40,module,0,40,module,0,40
+vendor,19,fragmentize.ko,drivers/zijin/fragmentize.ko,candidate,压力测试驱动，禁止自动加载,module,0,10,module,0,10,module,0,10,module,0,10
+vendor,20,wsa_macro_dlkm.ko,techpack/audio/asoc/codecs/bolero/wsa_macro_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,65,module,0,65,module,0,65,module,0,65
+vendor,21,va_macro_dlkm.ko,techpack/audio/asoc/codecs/bolero/va_macro_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,72,module,0,72,module,0,72,module,0,72
+vendor,22,q6_notifier_dlkm.ko,techpack/audio/dsp/q6_notifier_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,3,module,0,3,module,0,3,module,0,3
+vendor,23,wcd9xxx_dlkm.ko,techpack/audio/asoc/codecs/wcd9xxx_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,19,module+aliases,0,19,module+aliases,0,19,module+aliases,0,19
+vendor,24,tea5767.ko,drivers/media/tuners/tea5767.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,25,hdmi_dlkm.ko,techpack/audio/asoc/codecs/hdmi_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,14,module+aliases,0,14,module+aliases,0,14,module+aliases,0,14
+vendor,26,machine_dlkm.ko,techpack/audio/asoc/machine_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,65,module+aliases,0,65,module+aliases,0,65,module+aliases,0,65
+vendor,27,tea5761.ko,drivers/media/tuners/tea5761.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,28,usb_f_dtp.ko,drivers/zijin/usb_f_dtp.ko,candidate,USB 枚举与休眠恢复,module+aliases,0,17,module+aliases,0,17,module+aliases,0,17,module+aliases,0,17
+vendor,29,mxl5005s.ko,drivers/media/tuners/mxl5005s.ko,recompiled,选型、探测与信号路由,module,0,2,module,0,2,module,0,2,module,0,2
+vendor,30,tuner-types.ko,drivers/media/tuners/tuner-types.ko,recompiled,选型、探测与信号路由,module,0,1,module,0,1,module,0,1,module,0,1
+vendor,31,tx_macro_dlkm.ko,techpack/audio/asoc/codecs/bolero/tx_macro_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,68,module,0,68,module,0,68,module,0,68
+vendor,32,swr_ctrl_dlkm.ko,techpack/audio/soc/swr_ctrl_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,40,module+aliases,0,40,module+aliases,0,40,module+aliases,0,40
+vendor,33,mt2060.ko,drivers/media/tuners/mt2060.ko,recompiled,选型、探测与信号路由,module+aliases,0,10,module+aliases,0,10,module+aliases,0,10,module+aliases,0,10
+vendor,34,pinctrl_lpi_dlkm.ko,techpack/audio/soc/pinctrl_lpi_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,27,module+aliases,0,27,module+aliases,0,27,module+aliases,0,27
+vendor,35,hid-aksys.ko,drivers/zijin/hid-aksys.ko,candidate,USB 枚举与休眠恢复,module+aliases,0,14,module+aliases,0,14,module+aliases,0,14,module+aliases,0,14
+vendor,36,qm1d1c0042.ko,drivers/media/tuners/qm1d1c0042.ko,recompiled,选型、探测与信号路由,module+aliases,0,9,module+aliases,0,9,module+aliases,0,9,module+aliases,0,9
+vendor,37,device_management_service_v01.ko,drivers/net/wireless/cnss_utils/device_management_service_v01.ko,recompiled,无线型号、服务权限和休眠唤醒,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1
+vendor,38,xc4000.ko,drivers/media/tuners/xc4000.ko,recompiled,选型、探测与信号路由,module,0,8,module,0,8,module,0,8,module,0,8
+vendor,39,msi001.ko,drivers/media/tuners/msi001.ko,recompiled,选型、探测与信号路由,module+aliases,0,13,module+aliases,0,13,module+aliases,0,13,module+aliases,0,13
+vendor,40,qt1010.ko,drivers/media/tuners/qt1010.ko,recompiled,选型、探测与信号路由,module,0,6,module,0,6,module,0,6,module,0,6
+vendor,41,bolero_cdc_dlkm.ko,techpack/audio/asoc/codecs/bolero/bolero_cdc_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,38,module+aliases,0,38,module+aliases,0,38,module+aliases,0,38
+vendor,42,tda18250.ko,drivers/media/tuners/tda18250.ko,recompiled,选型、探测与信号路由,module+aliases,0,13,module+aliases,0,13,module+aliases,0,13,module+aliases,0,13
+vendor,43,wcd937x_dlkm.ko,techpack/audio/asoc/codecs/wcd937x/wcd937x_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,71,module,0,71,module,0,71,module,0,71
+vendor,44,synaptics_tcm_device.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_device.ko,recompiled,触控型号、多指、唤醒与模式切换,module,0,12,module,0,12,module,0,12,module,0,12
+vendor,45,q6_dlkm.ko,techpack/audio/dsp/q6_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,62,module+aliases,0,62,module+aliases,0,62,module+aliases,0,62
+vendor,46,camera.ko,techpack/camera/drivers/camera.ko,recompiled,摄像头、日志与闪光灯互斥,module+aliases,0,155,module+aliases,0,155,module+aliases,0,155,module+aliases,0,155
+vendor,47,cnss2.ko,drivers/net/wireless/cnss2/cnss2.ko,recompiled,无线型号、服务权限和休眠唤醒,module+aliases,0,136,module+aliases,0,136,module+aliases,0,136,module+aliases,0,136
+vendor,48,synaptics_tcm_reflash.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_reflash.ko,recompiled,触控型号、多指、唤醒与模式切换,module,0,17,module,0,17,module,0,17,module,0,17
+vendor,49,bt_fm_slim.ko,drivers/bluetooth/bt_fm_slim.ko,recompiled,音频 DSP、功放、录音与通话,module,0,27,module,0,27,module,0,27,module,0,27
+vendor,50,xc5000.ko,drivers/media/tuners/xc5000.ko,recompiled,选型、探测与信号路由,module,0,7,module,0,7,module,0,7,module,0,7
+vendor,51,tda18212.ko,drivers/media/tuners/tda18212.ko,recompiled,选型、探测与信号路由,module+aliases,0,11,module+aliases,0,11,module+aliases,0,11,module+aliases,0,11
+vendor,52,icnss2.ko,drivers/soc/qcom/icnss2/icnss2.ko,recompiled,无线型号、服务权限和休眠唤醒,module+aliases,0,84,module+aliases,0,84,module+aliases,0,84,module+aliases,0,84
+vendor,53,platform_dlkm.ko,techpack/audio/asoc/platform_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,181,module+aliases,0,181,module+aliases,0,181,module+aliases,0,181
+vendor,54,rdbg.ko,drivers/char/rdbg.ko,recompiled,诊断节点、错误记录与关机流程,module,0,14,module,0,14,module,0,14,module,0,14
+vendor,55,usbdtp.ko,drivers/zijin/usbdtp.ko,candidate,USB 枚举与休眠恢复,module+aliases,0,19,module+aliases,0,19,module+aliases,0,19,module+aliases,0,19
+vendor,56,fc0011.ko,drivers/media/tuners/fc0011.ko,recompiled,选型、探测与信号路由,module,0,7,module,0,7,module,0,7,module,0,7
+vendor,57,synaptics_tcm_testing.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.ko,recompiled,触控型号、多指、唤醒与模式切换,module,0,17,module,0,17,module,0,17,module,0,17
+vendor,58,mxl5007t.ko,drivers/media/tuners/mxl5007t.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,59,slimbus.ko,drivers/slimbus/slimbus.ko,recompiled,音频 DSP、功放、录音与通话,module,0,18,module,0,18,module,0,18,module,0,18
+vendor,60,tda18218.ko,drivers/media/tuners/tda18218.ko,recompiled,选型、探测与信号路由,module,0,6,module,0,6,module,0,6,module,0,6
+vendor,61,fc0013.ko,drivers/media/tuners/fc0013.ko,recompiled,选型、探测与信号路由,module,0,4,module,0,4,module,0,4,module,0,4
+vendor,62,radio-i2c-rtc6226-qca.ko,drivers/media/radio/rtc6226/radio-i2c-rtc6226-qca.ko,recompiled,时钟、供电与总线依赖,module+aliases,0,32,module+aliases,0,32,module+aliases,0,32,module+aliases,0,32
+vendor,63,fc0012.ko,drivers/media/tuners/fc0012.ko,recompiled,选型、探测与信号路由,module,0,7,module,0,7,module,0,7,module,0,7
+vendor,64,snd_event_dlkm.ko,techpack/audio/soc/snd_event_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,4,module,0,4,module,0,4,module,0,4
+vendor,65,fc2580.ko,drivers/media/tuners/fc2580.ko,recompiled,选型、探测与信号路由,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15
+vendor,66,tda9887.ko,drivers/media/tuners/tda9887.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,67,mi_thermal_interface.ko,drivers/thermal/mi_thermal_interface.ko,recompiled,电池读数、限温和固件应答,module,0,8,module,0,8,module,0,8,module,0,8
+vendor,68,tua9001.ko,drivers/media/tuners/tua9001.ko,recompiled,选型、探测与信号路由,module+aliases,0,8,module+aliases,0,8,module+aliases,0,8,module+aliases,0,8
+vendor,69,llcc_perfmon.ko,drivers/soc/qcom/llcc_perfmon.ko,recompiled,内存映射、分配和休眠恢复,module,0,9,module,0,9,module,0,9,module,0,9
+vendor,70,btpower.ko,drivers/bluetooth/btpower.ko,recompiled,蓝牙固件、配对与音频,module,0,35,module,0,35,module,0,35,module,0,35
+vendor,71,r820t.ko,drivers/media/tuners/r820t.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,72,wcd938x_dlkm.ko,techpack/audio/asoc/codecs/wcd938x/wcd938x_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,71,module,0,71,module,0,71,module,0,71
+vendor,73,mxl301rf.ko,drivers/media/tuners/mxl301rf.ko,recompiled,选型、探测与信号路由,module+aliases,0,8,module+aliases,0,8,module+aliases,0,8,module+aliases,0,8
+vendor,74,stub_dlkm.ko,techpack/audio/asoc/codecs/stub_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,75,goodix_fod.ko,drivers/input/fingerprint/goodix_fod/goodix_fod.ko,recompiled,中断、屏下指纹时序与取消,module,0,37,built-in+symbol,0,37,module,0,37,built-in+symbol,0,37
+vendor,76,mi_cnss_statistic.ko,drivers/zijin/mi_cnss_statistic.ko,candidate,无线型号、服务权限和休眠唤醒,module,0,8,module,0,8,module,0,8,module,0,8
+vendor,77,mt20xx.ko,drivers/media/tuners/mt20xx.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,78,xiaomi_touch.ko,drivers/input/touchscreen/xiaomi/xiaomi_touch.ko,recompiled,触控型号、多指、唤醒与模式切换,module,1,25,built-in+symbol,1,25,module,1,25,built-in+symbol,1,25
+vendor,79,tuner-simple.ko,drivers/media/tuners/tuner-simple.ko,recompiled,选型、探测与信号路由,module,0,7,module,0,7,module,0,7,module,0,7
+vendor,80,aw882xx_dlkm.ko,techpack/audio/asoc/codecs/aw88263s/aw882xx_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,39,module+aliases,0,39,module+aliases,0,39,module+aliases,0,39
+vendor,81,msm_drm.ko,techpack/display/msm/msm_drm.ko,recompiled,主屏选择、显示服务、息屏与限温,module+aliases,1,474,built-in+symbol+compatible,1,474,module+aliases,1,474,built-in+symbol+compatible,1,474
+vendor,82,nfc_i2c.ko,drivers/nfc/qti/nfc_i2c.ko,recompiled,NFC 探测与休眠恢复,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32
+vendor,83,wcd937x_slave_dlkm.ko,techpack/audio/asoc/codecs/wcd937x/wcd937x_slave_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,9,module,0,9,module,0,9,module,0,9
+vendor,84,wsa883x_dlkm.ko,techpack/audio/asoc/codecs/wsa883x/wsa883x_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,48,module,0,48,module,0,48,module,0,48
+vendor,85,swr_haptics_dlkm.ko,techpack/audio/asoc/codecs/swr_haptics_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,29,module,0,29,module,0,29,module,0,29
+vendor,86,leds-qti-flash.ko,drivers/leds/leds-qti-flash.ko,recompiled,摄像头、日志与闪光灯互斥,module,0,29,module,0,29,module,0,29,module,0,29
+vendor,87,it913x.ko,drivers/media/tuners/it913x.ko,recompiled,选型、探测与信号路由,module+aliases,0,11,module+aliases,0,11,module+aliases,0,11,module+aliases,0,11
+vendor,88,synaptics_tcm_diagnostics.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_diagnostics.ko,recompiled,触控型号、多指、唤醒与模式切换,module,0,14,module,0,14,module,0,14,module,0,14
+vendor,89,ir-spi.ko,drivers/media/rc/ir-spi.ko,ir-interface,红外协议与发送时序,module+aliases,0,10,module+aliases,0,10,module+aliases,0,10,module+aliases,0,10
+vendor,90,mi_memory.ko,drivers/zijin/mi_memory.ko,candidate,DDR 与 UFS 信息、描述符和错误计数,module,7,22,module,7,22,module,7,22,module,7,22
+vendor,91,mt2063.ko,drivers/media/tuners/mt2063.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,92,e4000.ko,drivers/media/tuners/e4000.ko,recompiled,选型、探测与信号路由,module+aliases,0,17,module+aliases,0,17,module+aliases,0,17,module+aliases,0,17
+vendor,93,native_dlkm.ko,techpack/audio/dsp/codecs/native_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,62,module,0,62,module,0,62,module,0,62
+vendor,94,swr_dlkm.ko,techpack/audio/soc/swr_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,23,module+aliases,0,23,module+aliases,0,23,module+aliases,0,23
+vendor,95,q6_pdr_dlkm.ko,techpack/audio/dsp/q6_pdr_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,1,module,0,1,module,0,1,module,0,1
+vendor,96,synaptics_tcm_core_module.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core_module.ko,recompiled,触控型号、多指、唤醒与模式切换,module,1,44,built-in+symbol,1,44,module,1,44,built-in+symbol,1,44
+vendor,97,rx_macro_dlkm.ko,techpack/audio/asoc/codecs/bolero/rx_macro_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,65,module,0,65,module,0,65,module,0,65
+vendor,98,bootinfo.ko,drivers/zijin/bootinfo.ko,candidate,开关机原因只读核对,module,0,6,module,0,6,module,0,6,module,0,6
+vendor,99,m88rs6000t.ko,drivers/media/tuners/m88rs6000t.ko,recompiled,选型、探测与信号路由,module+aliases,0,11,module+aliases,0,11,module+aliases,0,11,module+aliases,0,11
+vendor,100,adsp_loader_dlkm.ko,techpack/audio/dsp/adsp_loader_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15
+vendor,101,slimbus-ngd.ko,drivers/slimbus/slimbus-ngd.ko,recompiled,音频 DSP、功放、录音与通话,module,0,54,module,0,54,module,0,54,module,0,54
+vendor,102,max2165.ko,drivers/media/tuners/max2165.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
+vendor,103,goodix_core.ko,drivers/input/touchscreen/gt9916/goodix_core.ko,recompiled,GT9916 选型、固件与触点,module+aliases,1,86,module+aliases,1,86,module+aliases,1,86,module+aliases,1,86
+vendor,104,exfat.ko,fs/exfat/exfat.ko,recompiled,文件系统挂载与恢复,built-in+symbol,0,77,built-in+symbol,0,77,built-in+symbol,0,77,built-in+symbol,0,77
+vendor,105,qca_cld3_wlan.ko,drivers/staging/qcacld-3.0/wlan.ko,other-radio,QCA6490 仅对照，不与 WCN6750 同装,other-radio-not-selected,0,248,other-radio-not-selected,0,248,module,0,248,module,0,248
+vendor,106,qca_cld3_qca6750.ko,drivers/staging/qcacld-3.0/wlan.ko,board-wcn6750,无线型号、服务权限和休眠唤醒,module,0,222,module,0,222,other-radio-not-selected,0,222,other-radio-not-selected,0,222
+vendor,107,rmnet_core.ko,techpack/datarmnet/core/rmnet_core.ko,recompiled,网络依赖与数据链路,module,0,66,module,0,66,module,0,66,module,0,66
+vendor,108,rmnet_ctl.ko,techpack/datarmnet/core/rmnet_ctl.ko,recompiled,网络依赖与数据链路,module,0,6,module,0,6,module,0,6,module,0,6
+vendor,109,rmnet_offload.ko,techpack/datarmnet-ext/offload/rmnet_offload.ko,recompiled,网络依赖与数据链路,module,0,15,module,0,15,module,0,15,module,0,15
+vendor,110,rmnet_shs.ko,techpack/datarmnet-ext/shs/rmnet_shs.ko,recompiled,网络依赖与数据链路,module,0,37,module,0,37,module,0,37,module,0,37
+vendor,111,sla.ko,drivers/zijin/sla.ko,candidate,无线型号、服务权限和休眠唤醒,module,0,24,module,0,24,module,0,24,module,0,24
+vendor_boot,1,msm_drm.ko,techpack/display/msm/msm_drm.ko,recompiled,主屏选择、显示服务、息屏与限温,module+aliases,1,474,built-in+symbol+compatible,1,474,module+aliases,1,474,built-in+symbol+compatible,1,474
+gki,1,phy-qcom-ufs.ko,drivers/phy/qualcomm/phy-qcom-ufs.ko,builtin-gki,UFS 探测、只读健康字段与休眠恢复,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19
+gki,2,pinctrl-yupik.ko,drivers/pinctrl/qcom/pinctrl-yupik.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol+compatible,0,5,built-in+symbol+compatible,0,5,built-in+symbol+compatible,0,5,built-in+symbol+compatible,0,5
+gki,3,gcc-yupik.ko,drivers/clk/qcom/gcc-yupik.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19
+gki,4,refgen.ko,drivers/regulator/refgen.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol,0,14,built-in+symbol,0,14,built-in+symbol,0,14,built-in+symbol,0,14
+gki,5,pinctrl-lahaina.ko,drivers/pinctrl/qcom/pinctrl-lahaina.ko,builtin-gki,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,8,built-in+symbol+compatible,0,8,built-in+symbol+compatible,0,8,built-in+symbol+compatible,0,8
+gki,6,phy-qcom-ufs-qrbtc-sdm845.ko,drivers/phy/qualcomm/phy-qcom-ufs-qrbtc-sdm845.ko,builtin-gki,UFS 探测、只读健康字段与休眠恢复,built-in+symbol+compatible,0,9,built-in+symbol+compatible,0,9,built-in+symbol+compatible,0,9,built-in+symbol+compatible,0,9
+gki,7,crypto-qti-hwkm.ko,drivers/soc/qcom/crypto-qti-hwkm.ko,builtin-gki,原厂安全服务兼容性与错误日志,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1
+gki,8,qcom-arm-smmu-mod.ko,drivers/iommu/qcom-arm-smmu-mod.ko,builtin-gki,内存映射、分配和休眠恢复,built-in+symbol+compatible,0,92,built-in+symbol+compatible,0,92,built-in+symbol+compatible,0,92,built-in+symbol+compatible,0,92
+gki,9,phy-qcom-ufs-qmp-v4-yupik.ko,drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-yupik.ko,builtin-gki,UFS 探测、只读健康字段与休眠恢复,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14
+gki,10,iommu-logger.ko,drivers/iommu/iommu-logger.ko,builtin-gki,内存映射、分配和休眠恢复,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4
+gki,11,clk-dummy.ko,drivers/clk/qcom/clk-dummy.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12
+gki,12,gcc-lahaina.ko,drivers/clk/qcom/gcc-lahaina.ko,builtin-gki,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,20,built-in+symbol+compatible,0,20,built-in+symbol+compatible,0,20,built-in+symbol+compatible,0,20
+gki,13,rpmh-regulator.ko,drivers/regulator/rpmh-regulator.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol,0,18,built-in+symbol,0,18,built-in+symbol,0,18,built-in+symbol,0,18
+gki,14,icc-rpmh.ko,drivers/interconnect/qcom/icc-rpmh.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol,0,2,built-in+symbol,0,2,built-in+symbol,0,2,built-in+symbol,0,2
+gki,15,qbt_handler.ko,drivers/soc/qcom/qbt_handler.ko,builtin-gki,中断、屏下指纹时序与取消,built-in+symbol,0,35,built-in+symbol,0,35,built-in+symbol,0,35,built-in+symbol,0,35
+gki,16,proxy-consumer.ko,drivers/regulator/proxy-consumer.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15
+gki,17,cqhci.ko,drivers/mmc/host/cqhci.ko,builtin-gki,存储控制器探测与掉电恢复,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19
+gki,18,qcom_rpmh.ko,drivers/soc/qcom/qcom_rpmh.ko,builtin-gki,电源管理、唤醒与系统事件,built-in+symbol+compatible,0,28,built-in+symbol+compatible,0,28,built-in+symbol+compatible,0,28,built-in+symbol+compatible,0,28
+gki,19,_qcom_scm.ko,drivers/firmware/_qcom_scm.ko,builtin-gki,原厂安全服务兼容性与错误日志,built-in+symbol+compatible,0,34,built-in+symbol+compatible,0,34,built-in+symbol+compatible,0,34,built-in+symbol+compatible,0,34
+gki,20,qnoc-qos.ko,drivers/interconnect/qcom/qnoc-qos.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol,0,2,built-in+symbol,0,2,built-in+symbol,0,2,built-in+symbol,0,2
+gki,21,rpmhpd.ko,drivers/soc/qcom/rpmhpd.ko,builtin-gki,电源管理、唤醒与系统事件,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12
+gki,22,memory_dump_v2.ko,drivers/soc/qcom/memory_dump_v2.ko,builtin-gki,诊断节点、错误记录与关机流程,built-in+symbol,0,18,built-in+symbol,0,18,built-in+symbol,0,18,built-in+symbol,0,18
+gki,23,pinctrl-msm.ko,drivers/pinctrl/qcom/pinctrl-msm.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol,0,41,built-in+symbol,0,41,built-in+symbol,0,41,built-in+symbol,0,41
+gki,24,qpnp-power-on.ko,drivers/input/misc/qpnp-power-on.ko,builtin-gki,电源管理、唤醒与系统事件,built-in+symbol,0,34,built-in+symbol,0,34,built-in+symbol,0,34,built-in+symbol,0,34
+gki,25,qnoc-lahaina.ko,drivers/interconnect/qcom/qnoc-lahaina.ko,builtin-gki,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23
+gki,26,clk-rpmh.ko,drivers/clk/qcom/clk-rpmh.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol+compatible,0,10,built-in+symbol+compatible,0,10,built-in+symbol+compatible,0,10,built-in+symbol+compatible,0,10
+gki,27,qnoc-yupik.ko,drivers/interconnect/qcom/qnoc-yupik.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol+compatible,0,24,built-in+symbol+compatible,0,24,built-in+symbol+compatible,0,24,built-in+symbol+compatible,0,24
+gki,28,stub-regulator.ko,drivers/regulator/stub-regulator.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10
+gki,29,pinctrl-shima.ko,drivers/pinctrl/qcom/pinctrl-shima.ko,builtin-gki,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,5,built-in+symbol+compatible,0,5,built-in+symbol+compatible,0,5,built-in+symbol+compatible,0,5
+gki,30,qcom-pdc.ko,drivers/irqchip/qcom-pdc.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol+compatible,0,29,built-in+symbol+compatible,0,29,built-in+symbol+compatible,0,29,built-in+symbol+compatible,0,29
+gki,31,qnoc-shima.ko,drivers/interconnect/qcom/qnoc-shima.ko,builtin-gki,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,26,built-in+symbol+compatible,0,26,built-in+symbol+compatible,0,26,built-in+symbol+compatible,0,26
+gki,32,msm-poweroff.ko,drivers/power/reset/msm-poweroff.ko,builtin-gki,电源管理、唤醒与系统事件,built-in+symbol+compatible,0,16,built-in+symbol+compatible,0,16,built-in+symbol+compatible,0,16,built-in+symbol+compatible,0,16
+gki,33,crypto-qti-common.ko,drivers/soc/qcom/crypto-qti-common.ko,builtin-gki,原厂安全服务兼容性与错误日志,built-in+symbol,0,2,built-in+symbol,0,2,built-in+symbol,0,2,built-in+symbol,0,2
+gki,34,gcc-shima.ko,drivers/clk/qcom/gcc-shima.ko,builtin-gki,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21
+gki,35,clk-qcom.ko,drivers/clk/qcom/clk-qcom.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol,0,88,built-in+symbol,0,88,built-in+symbol,0,88,built-in+symbol,0,88
+gki,36,cqhci-crypto-qti.ko,drivers/mmc/host/cqhci-crypto-qti.ko,builtin-gki,存储控制器探测与掉电恢复,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9
+gki,37,secure_buffer.ko,drivers/soc/qcom/secure_buffer.ko,builtin-gki,内存映射、分配和休眠恢复,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22
+gki,38,hwkm.ko,drivers/soc/qcom/hwkm.ko,builtin-gki,原厂安全服务兼容性与错误日志,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15
+gki,39,phy-qcom-ufs-qmp-v4-lahaina.ko,drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-lahaina.ko,builtin-gki,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14
+gki,40,cqhci-crypto.ko,drivers/mmc/host/cqhci-crypto.ko,builtin-gki,存储控制器探测与掉电恢复,built-in+symbol,0,5,built-in+symbol,0,5,built-in+symbol,0,5,built-in+symbol,0,5
+gki,41,sdhci-msm.ko,drivers/mmc/host/sdhci-msm.ko,builtin-gki,存储控制器探测与掉电恢复,built-in+symbol+compatible,0,74,built-in+symbol+compatible,0,74,built-in+symbol+compatible,0,74,built-in+symbol+compatible,0,74
+gki,42,ufs-qcom.ko,drivers/scsi/ufs/ufs-qcom.ko,builtin-gki,UFS 探测、只读健康字段与休眠恢复,built-in+symbol+compatible,0,73,built-in+symbol+compatible,0,73,built-in+symbol+compatible,0,73,built-in+symbol+compatible,0,73
+gki,43,icc-bcm-voter.ko,drivers/interconnect/qcom/icc-bcm-voter.ko,builtin-gki,时钟、供电与总线依赖,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9
+gki,44,ufshcd-crypto-qti.ko,drivers/scsi/ufs/ufshcd-crypto-qti.ko,builtin-gki,UFS 探测、只读健康字段与休眠恢复,built-in+symbol,0,13,built-in+symbol,0,13,built-in+symbol,0,13,built-in+symbol,0,13
+gki,45,cmd-db.ko,drivers/soc/qcom/cmd-db.ko,builtin-gki,板上设备依赖、总线与电源管理,built-in+symbol+compatible,0,4,built-in+symbol+compatible,0,4,built-in+symbol+compatible,0,4,built-in+symbol+compatible,0,4
+boot,1,q6_pdr_dlkm.ko,techpack/audio/dsp/q6_pdr_dlkm.ko,recovery,音频 DSP、功放、录音与通话,module,0,1,module,0,1,module,0,1,module,0,1
+boot,2,q6_notifier_dlkm.ko,techpack/audio/dsp/q6_notifier_dlkm.ko,recovery,音频 DSP、功放、录音与通话,module,0,3,module,0,3,module,0,3,module,0,3
+boot,3,snd_event_dlkm.ko,techpack/audio/soc/snd_event_dlkm.ko,recovery,音频 DSP、功放、录音与通话,module,0,4,module,0,4,module,0,4,module,0,4
+boot,5,apr_dlkm.ko,techpack/audio/ipc/apr_dlkm.ko,recovery,音频 DSP、功放、录音与通话,module+aliases,0,18,module+aliases,0,18,module+aliases,0,18,module+aliases,0,18
+boot,6,adsp_loader_dlkm.ko,techpack/audio/dsp/adsp_loader_dlkm.ko,recovery,音频 DSP、功放、录音与通话,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15
+vendor_gki,1,gpucc-shima.ko,drivers/clk/qcom/gpucc-shima.ko,vendor-gki-builtin,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23
+vendor_gki,2,llcc-lahaina.ko,drivers/soc/qcom/llcc-lahaina.ko,vendor-gki-builtin,其他平台候选，核对板型与匹配条件,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4
+vendor_gki,3,xhci-pci.ko,drivers/usb/host/xhci-pci.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,27,built-in+symbol,0,27,built-in+symbol,0,27,built-in+symbol,0,27
+vendor_gki,4,sensors_ssc.ko,drivers/soc/qcom/sensors_ssc.ko,vendor-gki-builtin,传感器探测、量程和休眠唤醒,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19
+vendor_gki,5,qcom_wdt_core.ko,drivers/soc/qcom/qcom_wdt_core.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol,0,13,built-in+symbol,0,13,built-in+symbol,0,13,built-in+symbol,0,13
+vendor_gki,6,apr_dlkm.ko,techpack/audio/ipc/apr_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,18,module+aliases,0,18,module+aliases,0,18,module+aliases,0,18
+vendor_gki,7,gsim.ko,techpack/dataipa/drivers/platform/msm/gsi/gsim.ko,vendor-gki-kbuild,网络依赖与数据链路,built-in+export+initcall,0,10,built-in+export+initcall,0,10,built-in+export+initcall,0,10,built-in+export+initcall,0,10
+vendor_gki,8,qpnp-pbs.ko,drivers/soc/qcom/qpnp-pbs.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10
+vendor_gki,9,pinctrl_wcd_dlkm.ko,techpack/audio/soc/pinctrl_wcd_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,18,module+aliases,0,18,module+aliases,0,18,module+aliases,0,18
+vendor_gki,10,camcc-yupik.ko,drivers/clk/qcom/camcc-yupik.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23
+vendor_gki,11,synaptics_tcm_spi.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_spi.ko,recompiled,触控型号、多指、唤醒与模式切换,module+aliases,0,18,built-in+symbol+compatible,0,18,module+aliases,0,18,built-in+symbol+compatible,0,18
+vendor_gki,12,typec_ucsi.ko,drivers/usb/typec/ucsi/typec_ucsi.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,24,built-in+symbol,0,24,built-in+symbol,0,24,built-in+symbol,0,24
+vendor_gki,13,subsystem_restart.ko,drivers/soc/qcom/subsystem_restart.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,56,built-in+symbol,0,56,built-in+symbol,0,56,built-in+symbol,0,56
+vendor_gki,14,ipa_clientsm.ko,techpack/dataipa/drivers/platform/msm/ipa/ipa_clients/ipa_clientsm.ko,vendor-gki-kbuild,网络依赖与数据链路,built-in+export+initcall,0,24,built-in+export+initcall,0,24,built-in+export+initcall,0,24,built-in+export+initcall,0,24
+vendor_gki,15,qcom-reboot-reason.ko,drivers/power/reset/qcom-reboot-reason.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol+compatible,0,5,built-in+symbol+compatible,0,5,built-in+symbol+compatible,0,5,built-in+symbol+compatible,0,5
+vendor_gki,16,swr_dmic_dlkm.ko,techpack/audio/asoc/codecs/swr_dmic_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,27,module,0,27,module,0,27,module,0,27
+vendor_gki,17,cameralog.ko,drivers/zijin/cameralog.ko,candidate,摄像头、日志与闪光灯互斥,module,0,6,module,0,6,module,0,6,module,0,6
+vendor_gki,18,wcd938x_slave_dlkm.ko,techpack/audio/asoc/codecs/wcd938x/wcd938x_slave_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,9,module,0,9,module,0,9,module,0,9
+vendor_gki,19,subsys-pil-tz.ko,drivers/soc/qcom/subsys-pil-tz.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,45,built-in+symbol,0,45,built-in+symbol,0,45,built-in+symbol,0,45
+vendor_gki,20,hvc_haven.ko,drivers/tty/hvc/hvc_haven.ko,vendor-gki-builtin,虚拟化资源、通信与休眠恢复,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4
+vendor_gki,21,qcom-spmi-temp-alarm.ko,drivers/thermal/qcom/qcom-spmi-temp-alarm.ko,vendor-gki-builtin,电池读数、限温和固件应答,built-in+symbol+compatible,0,20,built-in+symbol+compatible,0,20,built-in+symbol+compatible,0,20,built-in+symbol+compatible,0,20
+vendor_gki,22,hh_virt_wdt.ko,drivers/virt/haven/hh_virt_wdt.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9
+vendor_gki,23,phy-qcom-ufs-qmp-v4.ko,drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4.ko,vendor-gki-builtin,UFS 探测、只读健康字段与休眠恢复,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14
+vendor_gki,24,hwmon.ko,drivers/hwmon/hwmon.ko,vendor-gki-builtin,传感器探测、量程和休眠唤醒,built-in+symbol,0,25,built-in+symbol,0,25,built-in+symbol,0,25,built-in+symbol,0,25
+vendor_gki,25,qti_battery_charger_main_k8.ko,drivers/power/supply/qti_battery_charger_main.ko,k8-port,电池读数、限温和固件应答,module,0,32,module,0,32,module,0,32,module,0,32
+vendor_gki,26,mbhc_dlkm.ko,techpack/audio/asoc/codecs/mbhc_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,15,module,0,15,module,0,15,module,0,15
+vendor_gki,27,hwid.ko,drivers/misc/hwid.ko,recompiled,板型与硬件版本识别,module,0,6,module,0,6,module,0,6,module,0,6
+vendor_gki,28,clk-aop-qmp.ko,drivers/clk/qcom/clk-aop-qmp.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15
+vendor_gki,29,socinfo.ko,drivers/soc/qcom/socinfo.ko,vendor-gki-builtin,板型与硬件版本识别,built-in+symbol,0,8,built-in+symbol,0,8,built-in+symbol,0,8,built-in+symbol,0,8
+vendor_gki,30,hh_dbl.ko,drivers/virt/haven/hh_dbl.ko,vendor-gki-builtin,虚拟化资源、通信与休眠恢复,built-in+symbol,0,3,built-in+symbol,0,3,built-in+symbol,0,3,built-in+symbol,0,3
+vendor_gki,31,wlan_firmware_service_v01.ko,drivers/net/wireless/cnss_utils/wlan_firmware_service_v01.ko,recompiled,无线型号、服务权限和休眠唤醒,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1
+vendor_gki,32,us_prox_iio.ko,techpack/audio/asoc/iio/us_prox_iio.ko,recompiled,音频 DSP、功放、录音与通话,module,0,23,module,0,23,module,0,23,module,0,23
+vendor_gki,33,msm_geni_serial.ko,drivers/tty/serial/msm_geni_serial.ko,vendor-gki-builtin,总线探测、传输和电源管理,built-in+symbol,0,64,built-in+symbol,0,64,built-in+symbol,0,64,built-in+symbol,0,64
+vendor_gki,34,llcc-shima.ko,drivers/soc/qcom/llcc-shima.ko,vendor-gki-builtin,其他平台候选，核对板型与匹配条件,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4
+vendor_gki,35,wcd_core_dlkm.ko,techpack/audio/asoc/codecs/wcd_core_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,40,module,0,40,module,0,40,module,0,40
+vendor_gki,36,fragmentize.ko,drivers/zijin/fragmentize.ko,candidate,压力测试驱动，禁止自动加载,module,0,10,module,0,10,module,0,10,module,0,10
+vendor_gki,37,qrtr-haven.ko,net/qrtr/qrtr-haven.ko,vendor-gki-builtin,网络依赖与数据链路,built-in+symbol,0,18,built-in+symbol,0,18,built-in+symbol,0,18,built-in+symbol,0,18
+vendor_gki,38,governor_msm_adreno_tz.ko,drivers/gpu/msm/governor_msm_adreno_tz.ko,vendor-gki-builtin,编解码与图形服务,built-in+symbol,0,12,built-in+symbol,0,12,built-in+symbol,0,12,built-in+symbol,0,12
+vendor_gki,39,llcc-yupik.ko,drivers/soc/qcom/llcc-yupik.ko,vendor-gki-builtin,内存映射、分配和休眠恢复,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4
+vendor_gki,40,xhci-plat-hcd.ko,drivers/usb/host/xhci-plat-hcd.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,37,built-in+symbol+compatible,0,37,built-in+symbol+compatible,0,37,built-in+symbol+compatible,0,37
+vendor_gki,41,wsa_macro_dlkm.ko,techpack/audio/asoc/codecs/bolero/wsa_macro_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,65,module,0,65,module,0,65,module,0,65
+vendor_gki,42,va_macro_dlkm.ko,techpack/audio/asoc/codecs/bolero/va_macro_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,72,module,0,72,module,0,72,module,0,72
+vendor_gki,43,q6_notifier_dlkm.ko,techpack/audio/dsp/q6_notifier_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,3,module,0,3,module,0,3,module,0,3
+vendor_gki,44,cnss_prealloc.ko,drivers/net/wireless/cnss_prealloc/cnss_prealloc.ko,vendor-gki-builtin,无线型号、服务权限和休眠唤醒,built-in+symbol,0,6,built-in+symbol,0,6,built-in+symbol,0,6,built-in+symbol,0,6
+vendor_gki,45,qpnp-amoled-regulator.ko,drivers/regulator/qpnp-amoled-regulator.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19
+vendor_gki,46,smem.ko,drivers/soc/qcom/smem.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15
+vendor_gki,47,wcd9xxx_dlkm.ko,techpack/audio/asoc/codecs/wcd9xxx_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,16,module+aliases,0,16,module+aliases,0,16,module+aliases,0,16
+vendor_gki,48,msm_ion_heaps.ko,drivers/staging/android/ion/heaps/msm_ion_heaps.ko,vendor-gki-builtin,内存映射、分配和休眠恢复,built-in+symbol,0,59,built-in+symbol,0,59,built-in+symbol,0,59,built-in+symbol,0,59
+vendor_gki,49,machine_dlkm.ko,techpack/audio/asoc/machine_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,63,module+aliases,0,63,module+aliases,0,63,module+aliases,0,63
+vendor_gki,50,spmi-pmic-arb-debug.ko,drivers/spmi/spmi-pmic-arb-debug.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol+compatible,0,16,built-in+symbol+compatible,0,16,built-in+symbol+compatible,0,16,built-in+symbol+compatible,0,16
+vendor_gki,51,pmic-pon-log.ko,drivers/soc/qcom/pmic-pon-log.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol+compatible,0,6,built-in+symbol+compatible,0,6,built-in+symbol+compatible,0,6,built-in+symbol+compatible,0,6
+vendor_gki,52,msm-geni-se.ko,drivers/platform/msm/msm-geni-se.ko,vendor-gki-builtin,总线探测、传输和电源管理,built-in+symbol,0,28,built-in+symbol,0,28,built-in+symbol,0,28,built-in+symbol,0,28
+vendor_gki,53,glink_probe.ko,drivers/soc/qcom/glink_probe.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,11,built-in+symbol,0,11,built-in+symbol,0,11,built-in+symbol,0,11
+vendor_gki,54,gpucc-yupik.ko,drivers/clk/qcom/gpucc-yupik.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22
+vendor_gki,55,spss_utils.ko,drivers/soc/qcom/spss_utils.ko,vendor-gki-builtin,原厂安全服务兼容性与错误日志,built-in+symbol,0,18,built-in+symbol,0,18,built-in+symbol,0,18,built-in+symbol,0,18
+vendor_gki,56,qcom_proxy_of_consumer.ko,drivers/soc/qcom/qcom_proxy_of_consumer.ko,vendor-gki-builtin,板上设备依赖、总线与电源管理,built-in+symbol,0,6,built-in+symbol,0,6,built-in+symbol,0,6,built-in+symbol,0,6
+vendor_gki,57,gpi.ko,drivers/dma/qcom/gpi.ko,vendor-gki-builtin,总线探测、传输和电源管理,built-in+symbol+compatible,0,27,built-in+symbol+compatible,0,27,built-in+symbol+compatible,0,27,built-in+symbol+compatible,0,27
+vendor_gki,58,eud.ko,drivers/soc/qcom/eud.ko,vendor-gki-builtin,诊断节点、错误记录与关机流程,built-in+symbol+compatible,0,27,built-in+symbol+compatible,0,27,built-in+symbol+compatible,0,27,built-in+symbol+compatible,0,27
+vendor_gki,59,cnss_utils.ko,drivers/net/wireless/cnss_utils/cnss_utils.ko,vendor-gki-builtin,无线型号、服务权限和休眠唤醒,built-in+symbol,0,3,built-in+symbol,0,3,built-in+symbol,0,3,built-in+symbol,0,3
+vendor_gki,60,hh_msgq.ko,drivers/virt/haven/hh_msgq.ko,vendor-gki-builtin,虚拟化资源、通信与休眠恢复,built-in+symbol,0,7,built-in+symbol,0,7,built-in+symbol,0,7,built-in+symbol,0,7
+vendor_gki,61,tx_macro_dlkm.ko,techpack/audio/asoc/codecs/bolero/tx_macro_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,68,module,0,68,module,0,68,module,0,68
+vendor_gki,62,msm_performance.ko,drivers/soc/qcom/msm_performance.ko,vendor-gki-builtin,处理器频率、负载和限温联动,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4,built-in+symbol,0,4
+vendor_gki,63,swr_ctrl_dlkm.ko,techpack/audio/soc/swr_ctrl_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,40,module+aliases,0,40,module+aliases,0,40,module+aliases,0,40
+vendor_gki,64,dispcc-shima.ko,drivers/clk/qcom/dispcc-shima.ko,vendor-gki-builtin,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25
+vendor_gki,65,qcom_glink_spss.ko,drivers/rpmsg/qcom_glink_spss.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,12,built-in+symbol,0,12,built-in+symbol,0,12,built-in+symbol,0,12
+vendor_gki,66,dispcc-yupik.ko,drivers/clk/qcom/dispcc-yupik.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25
+vendor_gki,67,qcom-spmi-sdam.ko,drivers/nvmem/qcom-spmi-sdam.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10
+vendor_gki,68,qmi_helpers.ko,drivers/soc/qcom/qmi_helpers.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9
+vendor_gki,69,incrementalfs.ko,fs/incfs/incrementalfs.ko,vendor-gki-builtin,文件系统挂载与恢复,built-in+symbol,0,76,built-in+symbol,0,76,built-in+symbol,0,76,built-in+symbol,0,76
+vendor_gki,70,hh_irq_lend.ko,drivers/virt/haven/hh_irq_lend.ko,vendor-gki-builtin,虚拟化资源、通信与休眠恢复,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1
+vendor_gki,71,pinctrl-spmi-mpp.ko,drivers/pinctrl/qcom/pinctrl-spmi-mpp.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23
+vendor_gki,72,pinctrl_lpi_dlkm.ko,techpack/audio/soc/pinctrl_lpi_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,27,module+aliases,0,27,module+aliases,0,27,module+aliases,0,27
+vendor_gki,73,phy-qcom-ufs-qmp-v3.ko,drivers/phy/qualcomm/phy-qcom-ufs-qmp-v3.ko,vendor-gki-builtin,UFS 探测、只读健康字段与休眠恢复,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14
+vendor_gki,74,xhci-hcd.ko,drivers/usb/host/xhci-hcd.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,65,built-in+symbol,0,65,built-in+symbol,0,65,built-in+symbol,0,65
+vendor_gki,75,qcom_ipcc.ko,drivers/soc/qcom/qcom_ipcc.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22
+vendor_gki,76,glink_pkt.ko,drivers/soc/qcom/glink_pkt.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,33,built-in+symbol,0,33,built-in+symbol,0,33,built-in+symbol,0,33
+vendor_gki,77,device_management_service_v01.ko,drivers/net/wireless/cnss_utils/device_management_service_v01.ko,recompiled,无线型号、服务权限和休眠唤醒,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1
+vendor_gki,78,qcom_glink_smem.ko,drivers/rpmsg/qcom_glink_smem.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,11,built-in+symbol,0,11,built-in+symbol,0,11,built-in+symbol,0,11
+vendor_gki,79,videocc-lahaina.ko,drivers/clk/qcom/videocc-lahaina.ko,vendor-gki-builtin,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21
+vendor_gki,80,regmap-spmi.ko,drivers/base/regmap/regmap-spmi.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10
+vendor_gki,81,u_audio.ko,drivers/usb/gadget/function/u_audio.ko,vendor-gki-builtin,音频 DSP、功放、录音与通话,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19
+vendor_gki,82,bolero_cdc_dlkm.ko,techpack/audio/asoc/codecs/bolero/bolero_cdc_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,38,module+aliases,0,38,module+aliases,0,38,module+aliases,0,38
+vendor_gki,83,qcom-spmi-adc5.ko,drivers/iio/adc/qcom-spmi-adc5.ko,vendor-gki-builtin,传感器探测、量程和休眠唤醒,built-in+symbol+compatible,0,20,built-in+symbol+compatible,0,20,built-in+symbol+compatible,0,20,built-in+symbol+compatible,0,20
+vendor_gki,84,msm_dma_iommu_mapping.ko,drivers/iommu/msm_dma_iommu_mapping.ko,vendor-gki-builtin,内存映射、分配和休眠恢复,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9
+vendor_gki,85,smsm.ko,drivers/soc/qcom/smsm.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23
+vendor_gki,86,qsee_ipc_irq_bridge.ko,drivers/soc/qcom/qsee_ipc_irq_bridge.ko,vendor-gki-builtin,原厂安全服务兼容性与错误日志,built-in+symbol,0,16,built-in+symbol,0,16,built-in+symbol,0,16,built-in+symbol,0,16
+vendor_gki,87,cdsp-loader.ko,drivers/soc/qcom/qdsp6v2/cdsp-loader.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol+compatible,0,11,built-in+symbol+compatible,0,11,built-in+symbol+compatible,0,11,built-in+symbol+compatible,0,11
+vendor_gki,88,dwc3-qcom.ko,drivers/usb/dwc3/dwc3-qcom.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,41,built-in+symbol+compatible,0,41,built-in+symbol+compatible,0,41,built-in+symbol+compatible,0,41
+vendor_gki,89,qfprom-sys.ko,drivers/soc/qcom/qfprom-sys.ko,vendor-gki-builtin,板型与硬件版本识别,built-in+symbol+compatible,0,9,built-in+symbol+compatible,0,9,built-in+symbol+compatible,0,9,built-in+symbol+compatible,0,9
+vendor_gki,90,wcd937x_dlkm.ko,techpack/audio/asoc/codecs/wcd937x/wcd937x_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,75,module,0,75,module,0,75,module,0,75
+vendor_gki,91,synaptics_tcm_device.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_device.ko,recompiled,触控型号、多指、唤醒与模式切换,module,0,12,module,0,12,module,0,12,module,0,12
+vendor_gki,92,rtc-pm8xxx.ko,drivers/rtc/rtc-pm8xxx.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19
+vendor_gki,93,service-notifier.ko,drivers/soc/qcom/service-notifier.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10
+vendor_gki,94,ssusb-redriver-nb7vpq904m.ko,drivers/usb/misc/ssusb-redriver-nb7vpq904m.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15
+vendor_gki,95,usb_f_cdev.ko,drivers/usb/gadget/function/usb_f_cdev.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,25,built-in+symbol,0,25,built-in+symbol,0,25,built-in+symbol,0,25
+vendor_gki,96,usb_f_ccid.ko,drivers/usb/gadget/function/usb_f_ccid.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19
+vendor_gki,97,qcom_soc_wdt.ko,drivers/soc/qcom/qcom_soc_wdt.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol,0,11,built-in+symbol,0,11,built-in+symbol,0,11,built-in+symbol,0,11
+vendor_gki,98,q6_dlkm.ko,techpack/audio/dsp/q6_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,62,module+aliases,0,62,module+aliases,0,62,module+aliases,0,62
+vendor_gki,99,camera.ko,techpack/camera/drivers/camera.ko,recompiled,摄像头、日志与闪光灯互斥,module+aliases,0,155,module+aliases,0,155,module+aliases,0,155,module+aliases,0,155
+vendor_gki,100,smcinvoke.ko,drivers/soc/qcom/smcinvoke.ko,vendor-gki-builtin,原厂安全服务兼容性与错误日志,built-in+symbol,0,27,built-in+symbol,0,27,built-in+symbol,0,27,built-in+symbol,0,27
+vendor_gki,101,service-locator.ko,drivers/soc/qcom/service-locator.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10
+vendor_gki,102,cnss2.ko,drivers/net/wireless/cnss2/cnss2.ko,recompiled,无线型号、服务权限和休眠唤醒,module+aliases,0,136,module+aliases,0,136,module+aliases,0,136,module+aliases,0,136
+vendor_gki,103,ipam.ko,techpack/dataipa/drivers/platform/msm/ipa/ipam.ko,vendor-gki-builtin,网络依赖与数据链路,built-in+symbol+compatible,0,126,built-in+symbol+compatible,0,126,built-in+symbol+compatible,0,126,built-in+symbol+compatible,0,126
+vendor_gki,104,synaptics_tcm_reflash.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_reflash.ko,recompiled,触控型号、多指、唤醒与模式切换,module,0,17,module,0,17,module,0,17,module,0,17
+vendor_gki,105,bt_fm_slim.ko,drivers/bluetooth/bt_fm_slim.ko,recompiled,音频 DSP、功放、录音与通话,module,0,27,module,0,27,module,0,27,module,0,27
+vendor_gki,106,synx-driver.ko,drivers/media/platform/msm/synx/synx-driver.ko,vendor-gki-builtin,编解码与图形服务,built-in+symbol,0,11,built-in+symbol,0,11,built-in+symbol,0,11,built-in+symbol,0,11
+vendor_gki,107,phy-qcom-ufs-qmp-14nm.ko,drivers/phy/qualcomm/phy-qcom-ufs-qmp-14nm.ko,vendor-gki-builtin,UFS 探测、只读健康字段与休眠恢复,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12
+vendor_gki,108,icnss2.ko,drivers/soc/qcom/icnss2/icnss2.ko,recompiled,无线型号、服务权限和休眠唤醒,module+aliases,0,80,module+aliases,0,80,module+aliases,0,80,module+aliases,0,80
+vendor_gki,109,phy-qcom-emu.ko,drivers/usb/phy/phy-qcom-emu.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,13,built-in+symbol+compatible,0,13,built-in+symbol+compatible,0,13,built-in+symbol+compatible,0,13
+vendor_gki,110,qcom-cpufreq-hw.ko,drivers/cpufreq/qcom-cpufreq-hw.ko,vendor-gki-builtin,处理器频率、负载和限温联动,built-in+symbol,0,44,built-in+symbol,0,44,built-in+symbol,0,44,built-in+symbol,0,44
+vendor_gki,111,peripheral-loader.ko,drivers/soc/qcom/peripheral-loader.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,39,built-in+symbol,0,39,built-in+symbol,0,39,built-in+symbol,0,39
+vendor_gki,112,msm_sharedmem.ko,drivers/uio/msm_sharedmem/msm_sharedmem.ko,vendor-gki-builtin,内存映射、分配和休眠恢复,built-in+symbol+compatible,0,11,built-in+symbol+compatible,0,11,built-in+symbol+compatible,0,11,built-in+symbol+compatible,0,11
+vendor_gki,113,qcom-dload-mode.ko,drivers/power/reset/qcom-dload-mode.ko,vendor-gki-builtin,诊断节点、错误记录与关机流程,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14
+vendor_gki,114,epss-l3.ko,drivers/interconnect/qcom/epss-l3.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol+compatible,0,17,built-in+symbol+compatible,0,17,built-in+symbol+compatible,0,17,built-in+symbol+compatible,0,17
+vendor_gki,115,platform_dlkm.ko,techpack/audio/asoc/platform_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,178,module+aliases,0,178,module+aliases,0,178,module+aliases,0,178
+vendor_gki,116,msm-vidc.ko,techpack/video/msm/msm-vidc.ko,vendor-gki-kbuild,编解码与图形服务,built-in+export+initcall+compatible,0,103,built-in+export+initcall+compatible,0,103,built-in+export+initcall+compatible,0,103,built-in+export+initcall+compatible,0,103
+vendor_gki,117,rdbg.ko,drivers/char/rdbg.ko,recompiled,诊断节点、错误记录与关机流程,module,0,14,module,0,14,module,0,14,module,0,14
+vendor_gki,118,mhi_uci.ko,drivers/bus/mhi/devices/mhi_uci.ko,vendor-gki-builtin,总线探测、传输和电源管理,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15
+vendor_gki,119,qcom_hwspinlock.ko,drivers/hwspinlock/qcom_hwspinlock.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15,built-in+symbol+compatible,0,15
+vendor_gki,120,leds-qti-tri-led.ko,drivers/leds/leds-qti-tri-led.ko,vendor-gki-builtin,指示灯、振动与电源管理,built-in+symbol,0,20,built-in+symbol,0,20,built-in+symbol,0,20,built-in+symbol,0,20
+vendor_gki,121,governor_gpubw_mon.ko,drivers/gpu/msm/governor_gpubw_mon.ko,vendor-gki-builtin,编解码与图形服务,built-in+symbol,0,5,built-in+symbol,0,5,built-in+symbol,0,5,built-in+symbol,0,5
+vendor_gki,122,sg.ko,drivers/scsi/sg.ko,vendor-gki-builtin,存储控制器探测与掉电恢复,built-in+symbol,0,44,built-in+symbol,0,44,built-in+symbol,0,44,built-in+symbol,0,44
+vendor_gki,123,synaptics_tcm_testing.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.ko,recompiled,触控型号、多指、唤醒与模式切换,module,0,17,module,0,17,module,0,17,module,0,17
+vendor_gki,124,dwc3-haps.ko,drivers/usb/dwc3/dwc3-haps.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,13,built-in+symbol,0,13,built-in+symbol,0,13,built-in+symbol,0,13
+vendor_gki,125,phy-msm-ssusb-qmp.ko,drivers/usb/phy/phy-msm-ssusb-qmp.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22
+vendor_gki,126,qcom_pm8008-regulator.ko,drivers/regulator/qcom_pm8008-regulator.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol,0,25,built-in+symbol,0,25,built-in+symbol,0,25,built-in+symbol,0,25
+vendor_gki,127,phy-qcom-ufs-qmp-v3-660.ko,drivers/phy/qualcomm/phy-qcom-ufs-qmp-v3-660.ko,vendor-gki-builtin,UFS 探测、只读健康字段与休眠恢复,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14
+vendor_gki,128,slimbus.ko,drivers/slimbus/slimbus.ko,recompiled,音频 DSP、功放、录音与通话,module,0,18,module,0,18,module,0,18,module,0,18
+vendor_gki,129,qcom_glink_native.ko,drivers/rpmsg/qcom_glink_native.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,30,built-in+symbol,0,30,built-in+symbol,0,30,built-in+symbol,0,30
+vendor_gki,130,pci-msm-drv.ko,drivers/pci/controller/pci-msm-drv.ko,vendor-gki-builtin,总线探测、传输和电源管理,built-in+symbol+compatible,0,99,built-in+symbol+compatible,0,99,built-in+symbol+compatible,0,99,built-in+symbol+compatible,0,99
+vendor_gki,131,ucsi_glink.ko,drivers/usb/typec/ucsi/ucsi_glink.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15
+vendor_gki,132,spi-msm-geni.ko,drivers/spi/spi-msm-geni.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol,0,51,built-in+symbol,0,51,built-in+symbol,0,51,built-in+symbol,0,51
+vendor_gki,133,qcom-i2c-pmic.ko,drivers/mfd/qcom-i2c-pmic.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol,0,24,built-in+symbol,0,24,built-in+symbol,0,24,built-in+symbol,0,24
+vendor_gki,134,snd_event_dlkm.ko,techpack/audio/soc/snd_event_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,4,module,0,4,module,0,4,module,0,4
+vendor_gki,135,core_hang_detect.ko,drivers/soc/qcom/core_hang_detect.ko,vendor-gki-builtin,诊断节点、错误记录与关机流程,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15
+vendor_gki,136,sps_drv.ko,drivers/platform/msm/sps/sps_drv.ko,vendor-gki-builtin,板上设备依赖、总线与电源管理,built-in+symbol,0,14,built-in+symbol,0,14,built-in+symbol,0,14,built-in+symbol,0,14
+vendor_gki,137,msm_rng.ko,drivers/char/hw_random/msm_rng.ko,vendor-gki-builtin,原厂安全服务兼容性与错误日志,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19
+vendor_gki,138,sysmon_subsystem_stats.ko,drivers/soc/qcom/sysmon_subsystem_stats.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1
+vendor_gki,139,qseecom-mod.ko,drivers/misc/qseecom-mod.ko,vendor-gki-builtin,原厂安全服务兼容性与错误日志,built-in+symbol,0,44,built-in+symbol,0,44,built-in+symbol,0,44,built-in+symbol,0,44
+vendor_gki,140,usb_f_diag.ko,drivers/usb/gadget/function/usb_f_diag.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15
+vendor_gki,141,usb_f_gsi.ko,drivers/usb/gadget/function/usb_f_gsi.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,41,built-in+symbol,0,41,built-in+symbol,0,41,built-in+symbol,0,41
+vendor_gki,142,qti-fixed-regulator.ko,drivers/regulator/qti-fixed-regulator.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol+compatible,0,16,built-in+symbol+compatible,0,16,built-in+symbol+compatible,0,16,built-in+symbol+compatible,0,16
+vendor_gki,143,dwc3-msm.ko,drivers/usb/dwc3/dwc3-msm.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,98,built-in+symbol+compatible,0,98,built-in+symbol+compatible,0,98,built-in+symbol+compatible,0,98
+vendor_gki,144,smp2p.ko,drivers/soc/qcom/smp2p.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32
+vendor_gki,145,btpower.ko,drivers/bluetooth/btpower.ko,recompiled,蓝牙固件、配对与音频,module,0,35,module,0,35,module,0,35,module,0,35
+vendor_gki,146,gpucc-lahaina.ko,drivers/clk/qcom/gpucc-lahaina.ko,vendor-gki-builtin,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14
+vendor_gki,147,spcom.ko,drivers/soc/qcom/spcom.ko,vendor-gki-builtin,原厂安全服务兼容性与错误日志,built-in+symbol,0,32,built-in+symbol,0,32,built-in+symbol,0,32,built-in+symbol,0,32
+vendor_gki,148,extcon-usb-gpio.ko,drivers/extcon/extcon-usb-gpio.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,18,built-in+symbol+compatible,0,18,built-in+symbol+compatible,0,18,built-in+symbol+compatible,0,18
+vendor_gki,149,microdump_collector.ko,drivers/soc/qcom/microdump_collector.ko,vendor-gki-builtin,诊断节点、错误记录与关机流程,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9
+vendor_gki,150,msm_qmp.ko,drivers/mailbox/msm_qmp.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,27,built-in+symbol,0,27,built-in+symbol,0,27,built-in+symbol,0,27
+vendor_gki,151,dwc3.ko,drivers/usb/dwc3/dwc3.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,90,built-in+symbol+compatible,0,90,built-in+symbol+compatible,0,90,built-in+symbol+compatible,0,90
+vendor_gki,152,hdcp_qseecom.ko,drivers/misc/hdcp_qseecom.ko,vendor-gki-builtin,原厂安全服务兼容性与错误日志,built-in+symbol,0,3,built-in+symbol,0,3,built-in+symbol,0,3,built-in+symbol,0,3
+vendor_gki,153,usb_bam.ko,drivers/platform/msm/usb_bam.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22,built-in+symbol+compatible,0,22
+vendor_gki,154,wcd938x_dlkm.ko,techpack/audio/asoc/codecs/wcd938x/wcd938x_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,75,module,0,75,module,0,75,module,0,75
+vendor_gki,155,stub_dlkm.ko,techpack/audio/asoc/codecs/stub_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,5,module,0,5,module,0,5,module,0,5
+vendor_gki,156,cnss_nl.ko,drivers/net/wireless/cnss_genl/cnss_nl.ko,vendor-gki-builtin,无线型号、服务权限和休眠唤醒,built-in+symbol,0,3,built-in+symbol,0,3,built-in+symbol,0,3,built-in+symbol,0,3
+vendor_gki,157,goodix_fod.ko,drivers/input/fingerprint/goodix_fod/goodix_fod.ko,recompiled,中断、屏下指纹时序与取消,module,0,37,built-in+symbol,0,37,module,0,37,built-in+symbol,0,37
+vendor_gki,158,hh_ctrl.ko,drivers/virt/haven/hh_ctrl.ko,vendor-gki-builtin,虚拟化资源、通信与休眠恢复,built-in+symbol,0,8,built-in+symbol,0,8,built-in+symbol,0,8,built-in+symbol,0,8
+vendor_gki,159,haptic.ko,drivers/input/misc/aw8622x_haptic/haptic.ko,vendor-gki-builtin,指示灯、振动与电源管理,built-in+symbol,0,46,built-in+symbol,0,46,built-in+symbol,0,46,built-in+symbol,0,46
+vendor_gki,160,hh_mem_notifier.ko,drivers/virt/haven/hh_mem_notifier.ko,vendor-gki-builtin,虚拟化资源、通信与休眠恢复,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1
+vendor_gki,161,qcom-spmi-pmic.ko,drivers/mfd/qcom-spmi-pmic.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol+compatible,0,7,built-in+symbol+compatible,0,7,built-in+symbol+compatible,0,7,built-in+symbol+compatible,0,7
+vendor_gki,162,mi_cnss_statistic.ko,drivers/zijin/mi_cnss_statistic.ko,candidate,无线型号、服务权限和休眠唤醒,module,0,8,module,0,8,module,0,8,module,0,8
+vendor_gki,163,pmic_glink.ko,drivers/soc/qcom/pmic_glink.ko,vendor-gki-builtin,电池读数、限温和固件应答,built-in+symbol+compatible,0,17,built-in+symbol+compatible,0,17,built-in+symbol+compatible,0,17,built-in+symbol+compatible,0,17
+vendor_gki,164,pinctrl-spmi-gpio.ko,drivers/pinctrl/qcom/pinctrl-spmi-gpio.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol+compatible,0,31,built-in+symbol+compatible,0,31,built-in+symbol+compatible,0,31,built-in+symbol+compatible,0,31
+vendor_gki,165,xiaomi_touch.ko,drivers/input/touchscreen/xiaomi/xiaomi_touch.ko,recompiled,触控型号、多指、唤醒与模式切换,module,1,25,built-in+symbol,1,25,module,1,25,built-in+symbol,1,25
+vendor_gki,166,altmode-glink.ko,drivers/soc/qcom/altmode-glink.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,11,built-in+symbol,0,11,built-in+symbol,0,11,built-in+symbol,0,11
+vendor_gki,167,msm-cvp.ko,drivers/media/platform/msm/cvp/msm-cvp.ko,vendor-gki-builtin,编解码与图形服务,built-in+symbol+compatible,0,75,built-in+symbol+compatible,0,75,built-in+symbol+compatible,0,75,built-in+symbol+compatible,0,75
+vendor_gki,168,aw882xx_dlkm.ko,techpack/audio/asoc/codecs/aw88263s/aw882xx_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,39,module+aliases,0,39,module+aliases,0,39,module+aliases,0,39
+vendor_gki,169,msm_glink_ssr.ko,drivers/soc/qcom/msm_glink_ssr.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10
+vendor_gki,170,camcc-lahaina.ko,drivers/clk/qcom/camcc-lahaina.ko,vendor-gki-builtin,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25
+vendor_gki,171,msm_drm.ko,techpack/display/msm/msm_drm.ko,recompiled,主屏选择、显示服务、息屏与限温,module+aliases,1,468,built-in+symbol+compatible,1,468,module+aliases,1,468,built-in+symbol+compatible,1,468
+vendor_gki,172,nfc_i2c.ko,drivers/nfc/qti/nfc_i2c.ko,recompiled,NFC 探测与休眠恢复,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32
+vendor_gki,173,videocc-yupik.ko,drivers/clk/qcom/videocc-yupik.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19
+vendor_gki,174,ipa_fmwk.ko,drivers/platform/msm/ipa_fmwk/ipa_fmwk.ko,vendor-gki-builtin,总线探测、传输和电源管理,built-in+symbol,0,3,built-in+symbol,0,3,built-in+symbol,0,3,built-in+symbol,0,3
+vendor_gki,175,wcd937x_slave_dlkm.ko,techpack/audio/asoc/codecs/wcd937x/wcd937x_slave_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,9,module,0,9,module,0,9,module,0,9
+vendor_gki,176,qcedev-mod.ko,drivers/crypto/msm/qcedev-mod.ko,vendor-gki-builtin,原厂安全服务兼容性与错误日志,built-in+symbol+compatible,0,29,built-in+symbol+compatible,0,29,built-in+symbol+compatible,0,29,built-in+symbol+compatible,0,29
+vendor_gki,177,smp2p_sleepstate.ko,drivers/soc/qcom/smp2p_sleepstate.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10,built-in+symbol,0,10
+vendor_gki,178,dwc3-of-simple.ko,drivers/usb/dwc3/dwc3-of-simple.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14,built-in+symbol+compatible,0,14
+vendor_gki,179,snd-usb-audio-qmi.ko,sound/usb/snd-usb-audio-qmi.ko,vendor-gki-builtin,音频 DSP、功放、录音与通话,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32,built-in+symbol+compatible,0,32
+vendor_gki,180,wsa883x_dlkm.ko,techpack/audio/asoc/codecs/wsa883x/wsa883x_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,52,module,0,52,module,0,52,module,0,52
+vendor_gki,181,ehset.ko,drivers/usb/misc/ehset.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9,built-in+symbol,0,9
+vendor_gki,182,qrtr.ko,net/qrtr/qrtr.ko,vendor-gki-builtin,网络依赖与数据链路,built-in+symbol,0,51,built-in+symbol,0,51,built-in+symbol,0,51,built-in+symbol,0,51
+vendor_gki,183,rndisipam.ko,techpack/dataipa/drivers/platform/msm/ipa/ipa_clients/rndisipam.ko,vendor-gki-kbuild,网络依赖与数据链路,built-in+export+initcall,0,30,built-in+export+initcall,0,30,built-in+export+initcall,0,30,built-in+export+initcall,0,30
+vendor_gki,184,spmi-glink-debug.ko,drivers/spmi/spmi-glink-debug.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12,built-in+symbol+compatible,0,12
+vendor_gki,185,mhi_bus.ko,drivers/bus/mhi/core/mhi_bus.ko,vendor-gki-builtin,总线探测、传输和电源管理,built-in+symbol,0,33,built-in+symbol,0,33,built-in+symbol,0,33,built-in+symbol,0,33
+vendor_gki,186,usb_f_uac2.ko,drivers/usb/gadget/function/usb_f_uac2.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19,built-in+symbol,0,19
+vendor_gki,187,cdsprm.ko,drivers/soc/qcom/cdsprm.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21
+vendor_gki,188,swr_haptics_dlkm.ko,techpack/audio/asoc/codecs/swr_haptics_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,29,module,0,29,module,0,29,module,0,29
+vendor_gki,189,qcom-vadc-common.ko,drivers/iio/adc/qcom-vadc-common.ko,vendor-gki-builtin,传感器探测、量程和休眠唤醒,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1,built-in+symbol,0,1
+vendor_gki,190,phy-generic.ko,drivers/usb/phy/phy-generic.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,24,built-in+symbol+compatible,0,24,built-in+symbol+compatible,0,24,built-in+symbol+compatible,0,24
+vendor_gki,191,nvmem_qfprom.ko,drivers/nvmem/nvmem_qfprom.ko,vendor-gki-builtin,板型与硬件版本识别,built-in+symbol+compatible,0,7,built-in+symbol+compatible,0,7,built-in+symbol+compatible,0,7,built-in+symbol+compatible,0,7
+vendor_gki,192,ns.ko,net/qrtr/ns.ko,vendor-gki-builtin,网络依赖与数据链路,built-in+symbol,0,28,built-in+symbol,0,28,built-in+symbol,0,28,built-in+symbol,0,28
+vendor_gki,193,leds-qti-flash.ko,drivers/leds/leds-qti-flash.ko,recompiled,摄像头、日志与闪光灯互斥,module,0,29,module,0,29,module,0,29,module,0,29
+vendor_gki,194,synaptics_tcm_diagnostics.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_diagnostics.ko,recompiled,触控型号、多指、唤醒与模式切换,module,0,14,module,0,14,module,0,14,module,0,14
+vendor_gki,195,ir-spi.ko,drivers/media/rc/ir-spi.ko,ir-interface,红外协议与发送时序,module+aliases,0,10,module+aliases,0,10,module+aliases,0,10,module+aliases,0,10
+vendor_gki,196,i2c-msm-geni.ko,drivers/i2c/busses/i2c-msm-geni.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol+compatible,0,41,built-in+symbol+compatible,0,41,built-in+symbol+compatible,0,41,built-in+symbol+compatible,0,41
+vendor_gki,197,qpnp-lcdb-regulator.ko,drivers/regulator/qpnp-lcdb-regulator.ko,vendor-gki-builtin,时钟、供电与总线依赖,built-in+symbol,0,22,built-in+symbol,0,22,built-in+symbol,0,22,built-in+symbol,0,22
+vendor_gki,198,qrtr-smd.ko,net/qrtr/qrtr-smd.ko,vendor-gki-builtin,网络依赖与数据链路,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15
+vendor_gki,199,qce50.ko,drivers/crypto/msm/qce50.ko,vendor-gki-builtin,原厂安全服务兼容性与错误日志,built-in+symbol,0,17,built-in+symbol,0,17,built-in+symbol,0,17,built-in+symbol,0,17
+vendor_gki,200,native_dlkm.ko,techpack/audio/dsp/codecs/native_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,62,module,0,62,module,0,62,module,0,62
+vendor_gki,201,phy-msm-snps-hs.ko,drivers/usb/phy/phy-msm-snps-hs.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23,built-in+symbol+compatible,0,23
+vendor_gki,202,swr_dlkm.ko,techpack/audio/soc/swr_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,23,module+aliases,0,23,module+aliases,0,23,module+aliases,0,23
+vendor_gki,203,q6_pdr_dlkm.ko,techpack/audio/dsp/q6_pdr_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,1,module,0,1,module,0,1,module,0,1
+vendor_gki,204,synaptics_tcm_core_module.ko,drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core_module.ko,recompiled,触控型号、多指、唤醒与模式切换,module,1,44,built-in+symbol,1,44,module,1,44,built-in+symbol,1,44
+vendor_gki,205,qrtr-mhi.ko,net/qrtr/qrtr-mhi.ko,vendor-gki-builtin,网络依赖与数据链路,built-in+symbol,0,16,built-in+symbol,0,16,built-in+symbol,0,16,built-in+symbol,0,16
+vendor_gki,206,qti_amoled_ecm.ko,drivers/hwmon/qti_amoled_ecm.ko,vendor-gki-builtin,面板电流监测与休眠恢复,built-in+symbol,0,22,built-in+symbol,0,22,built-in+symbol,0,22,built-in+symbol,0,22
+vendor_gki,207,rx_macro_dlkm.ko,techpack/audio/asoc/codecs/bolero/rx_macro_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,65,module,0,65,module,0,65,module,0,65
+vendor_gki,208,qsee_ipc_irq.ko,drivers/soc/qcom/qsee_ipc_irq.ko,vendor-gki-builtin,原厂安全服务兼容性与错误日志,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19,built-in+symbol+compatible,0,19
+vendor_gki,209,hh_rm_drv.ko,drivers/virt/haven/hh_rm_drv.ko,vendor-gki-builtin,虚拟化资源、通信与休眠恢复,built-in+symbol,0,16,built-in+symbol,0,16,built-in+symbol,0,16,built-in+symbol,0,16
+vendor_gki,210,frpc-adsprpc.ko,drivers/char/frpc-adsprpc.ko,vendor-gki-builtin,子系统通信、固件加载与重连,built-in+symbol+compatible,0,66,built-in+symbol+compatible,0,66,built-in+symbol+compatible,0,66,built-in+symbol+compatible,0,66
+vendor_gki,211,usb_f_qdss.ko,drivers/usb/gadget/function/usb_f_qdss.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,16,built-in+symbol,0,16,built-in+symbol,0,16,built-in+symbol,0,16
+vendor_gki,212,videocc-shima.ko,drivers/clk/qcom/videocc-shima.ko,vendor-gki-builtin,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21,built-in+symbol+compatible,0,21
+vendor_gki,213,qcom_llcc.ko,drivers/soc/qcom/qcom_llcc.ko,vendor-gki-builtin,内存映射、分配和休眠恢复,built-in+symbol,0,17,built-in+symbol,0,17,built-in+symbol,0,17,built-in+symbol,0,17
+vendor_gki,214,lvstest.ko,drivers/usb/misc/lvstest.ko,vendor-gki-builtin,USB 枚举与休眠恢复,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15,built-in+symbol,0,15
+vendor_gki,215,adsp_loader_dlkm.ko,techpack/audio/dsp/adsp_loader_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15
+vendor_gki,216,slimbus-ngd.ko,drivers/slimbus/slimbus-ngd.ko,recompiled,音频 DSP、功放、录音与通话,module,0,54,module,0,54,module,0,54,module,0,54
+vendor_gki,217,msm_kgsl.ko,drivers/gpu/msm/msm_kgsl.ko,vendor-gki-builtin,编解码与图形服务,built-in+symbol+compatible,0,199,built-in+symbol+compatible,0,199,built-in+symbol+compatible,0,199,built-in+symbol+compatible,0,199
+vendor_gki,218,pwm-qti-lpg.ko,drivers/pwm/pwm-qti-lpg.ko,vendor-gki-builtin,指示灯、振动与电源管理,built-in+symbol,0,21,built-in+symbol,0,21,built-in+symbol,0,21,built-in+symbol,0,21
+vendor_gki,219,spmi-pmic-arb.ko,drivers/spmi/spmi-pmic-arb.ko,vendor-gki-builtin,电源管理、唤醒与系统事件,built-in+symbol+compatible,0,27,built-in+symbol+compatible,0,27,built-in+symbol+compatible,0,27,built-in+symbol+compatible,0,27
+vendor_gki,220,dispcc-lahaina.ko,drivers/clk/qcom/dispcc-lahaina.ko,vendor-gki-builtin,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25,built-in+symbol+compatible,0,25
+vendor_gki,221,camcc-shima.ko,drivers/clk/qcom/camcc-shima.ko,vendor-gki-builtin,其他平台候选，核对板型与匹配条件,built-in+symbol+compatible,0,24,built-in+symbol+compatible,0,24,built-in+symbol+compatible,0,24,built-in+symbol+compatible,0,24
+vendor_gki,222,qti_battery_debug.ko,drivers/soc/qcom/qti_battery_debug.ko,vendor-gki-builtin,电池读数、限温和固件应答,built-in+symbol,0,7,built-in+symbol,0,7,built-in+symbol,0,7,built-in+symbol,0,7
+vendor_gki,223,exfat.ko,fs/exfat/exfat.ko,recompiled,文件系统挂载与恢复,built-in+symbol,0,77,built-in+symbol,0,77,built-in+symbol,0,77,built-in+symbol,0,77
+vendor_gki,224,qca_cld3_wlan.ko,drivers/staging/qcacld-3.0/wlan.ko,other-radio,QCA6490 仅对照，不与 WCN6750 同装,other-radio-not-selected,0,244,other-radio-not-selected,0,244,module,0,244,module,0,244
+vendor_gki,225,qca_cld3_qca6750.ko,drivers/staging/qcacld-3.0/wlan.ko,board-wcn6750,无线型号、服务权限和休眠唤醒,module,0,218,module,0,218,other-radio-not-selected,0,218,other-radio-not-selected,0,218
+vendor_gki,226,rmnet_core.ko,techpack/datarmnet/core/rmnet_core.ko,recompiled,网络依赖与数据链路,module,0,66,module,0,66,module,0,66,module,0,66
+vendor_gki,227,rmnet_ctl.ko,techpack/datarmnet/core/rmnet_ctl.ko,recompiled,网络依赖与数据链路,module,0,6,module,0,6,module,0,6,module,0,6
+vendor_gki,228,rmnet_offload.ko,techpack/datarmnet-ext/offload/rmnet_offload.ko,recompiled,网络依赖与数据链路,module,0,15,module,0,15,module,0,15,module,0,15
+vendor_gki,229,rmnet_shs.ko,techpack/datarmnet-ext/shs/rmnet_shs.ko,recompiled,网络依赖与数据链路,module,0,37,module,0,37,module,0,37,module,0,37
+vendor_gki,230,sla.ko,drivers/zijin/sla.ko,candidate,无线型号、服务权限和休眠唤醒,module,0,24,module,0,24,module,0,24,module,0,24

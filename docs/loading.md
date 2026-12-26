@@ -13,6 +13,14 @@
 
 在 30 个显式名称中，28 个存在于普通 vendor 目录。另一个 `cdsprm` 在原厂 vendor 的 GKI 目录，目标已内置。`tfa98xx_dlkm` 不在任何一份原厂模块清单里，K9E 声卡有两颗 AW882xx。两个目录均无 `qca_cld3_qca6390.ko`。这些额外请求必须在系统集成时逐一核对，不能用空模块来让调用返回成功。批量逻辑存在并行加载，单照抄 modules.load 的行序不足以保证成功。
 
+## 原厂名称能否直接解析
+
+目标版本的 `/vendor/bin/modprobe` 是指向 [toolbox](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/bin/toolbox) 的相对链接。提取的 toolbox 与公开版本一致，SHA-256 为 `d78afd626d80acd46b270bc0cb2e51c9ec1d2bfafe7230e5bb3f1a69f7efc23f`。可以确认模块依赖、软依赖、别名和 libmodprobe 的字符串。目标的两个模块目录均有 modules.dep、modules.alias、modules.softdep 和 modules.load，未见 modules.blocklist。
+
+参考 Android 14 的[名称规范化和依赖表](https://android.googlesource.com/platform/system/core/+/refs/tags/android-14.0.0_r1/libmodprobe/libmodprobe.cpp#36)与[列表逻辑](https://android.googlesource.com/platform/system/core/+/refs/tags/android-14.0.0_r1/libmodprobe/libmodprobe.cpp#559)。核对时去掉目录和 .ko 后缀，将连字符转为下划线，再比对文件名、内置表及实际模块别名。AOSP 源码只作为比对依据，未假定厂商工具行为完全相同。
+
+init.target.rc 第 40、86、87、270、271 行合计 34 个不同请求名，重复目录只计一次。四组新构建各有 30 个能按名称匹配独立模块，`cdsprm` 已内置。剩余 `tfa98xx_dlkm`、`qca_cld3_wlan`、`qca_cld3_qca6390` 均未匹配新文件或导出别名。其中后两项不能一律映射到本机 WLAN。原厂脚本跳过的名称与新文件 `wlan.ko` 不同，直接替换目录可能改变早期批量加载时机。脚本第 40 行也没有显式请求 K8 充电模块，仍须核对批量装载、依赖和服务侧使用的名称。
+
 ## 可验证的依赖关系
 
 [Android 的早期模块装载机制](https://source.android.com/docs/core/architecture/kernel/kernel-module-support)依赖可见目录、加载清单与依赖表。新构建应重新生成匹配文件名和内核的依赖、别名和软依赖元数据。原厂脚本的路径、文件名、内部模块名要分别验证。下列结果均为离线约束。
@@ -23,9 +31,19 @@
 | 常规启动 | 闪光灯由新的 qti_battery_charger_main 提供电池读数，再供 camera 使用。原厂 K8 文件名改变。保留电池和温控路径，核对所有显式请求。 |
 | 无线 | 本机按 WCN6750 走 icnss2 和 mi_cnss_statistic，另一个构建只用于 QCA6490 的对照。两份 WLAN 驱动的内部名均为 wlan，不能同时加载。原厂 6750 文件名和新产物 wlan.ko 存在差异。 |
 | 音频 | 先满足 mmhardware_sysfs_dlkm，再装 APR 和 WCD938x。还要遵守 machine_dlkm 对 bt_fm_slim 的前置软依赖。声卡需要 [Yupik 基础设备树的六组收发节点](media.md)。 |
-| 恢复环境 | 依次核对 q6_pdr_dlkm、q6_notifier_dlkm、snd_event_dlkm、mmhardware_sysfs_dlkm、apr_dlkm、adsp_loader_dlkm。原始恢复脚本第 4 个文件缺失，新增项来自实际新 APR 导入。 |
+| 恢复环境 | 依次核对 q6_pdr_dlkm、q6_notifier_dlkm、snd_event_dlkm、mmhardware_sysfs_dlkm、apr_dlkm、adsp_loader_dlkm。原始恢复脚本第 4 项 `mmhardware_dlkm.ko` 缺失。新增的 `mmhardware_sysfs_dlkm.ko` 来自新版 APR 的实际导入，没有证据证明两者等价。 |
 
-`inventory.json` 中 `dependency_order` 覆盖所有已编译独立模块，用于检测环和缺失项。`load_plan.early` 和 `vendor_after_early` 只描述从原厂需求推导的一种可行顺序。`deferred` 是后者的末尾子集，不能再加载一次。恢复环境另列。`not_requested` 保留未进入该计划的模块，包含内存压力测试 fragmentize。未分别执行 init、modprobe、udev 或 Android 服务，不能据此确认实际的文件访问权限、参数、自动加载、重复请求和失败回退。
+`inventory.json` 中 `dependency_order` 覆盖所有已编译独立模块，用于检测环和缺失项。`load_plan.early` 和 `vendor_after_early` 只描述从原厂需求推导的一种可行顺序。`deferred` 是后者的末尾子集，不能再加载一次。恢复环境另列。`not_requested` 保留未进入该计划的模块，包含内存压力测试 fragmentize。原厂 init、厂商 modprobe、ueventd 和 Android 服务均未运行。
+
+## 隔离装载验收
+
+[逐模块计划](load-plan.csv)的 `normal` 覆盖正常启动，`stage=early` 是其早期子集，`stage=deferred` 是末尾子集。恢复图单独列为 `recovery`。`excluded` 包括 fragmentize、g_webcam、mmhardware_others、qcom_edac。未进入自动计划只反映所核对的原厂请求，仍须检查设备自动匹配及其他用户态调用。CSV 中记录的是构建相对路径，不能直接写进 Android 的 modules.load。
+
+[离线核验](../tests/load_metadata.py)根据同批 `inventory.json`，将正常、恢复以及模块版的早期模块分别复制到隔离目录。使用[depmod](https://man7.org/linux/man-pages/man8/depmod.8.html)与本次 System.map 实际生成依赖、别名和软依赖索引。逐个调用 [modprobe 的模拟模式](https://man7.org/linux/man-pages/man8/modprobe.8.html)（`--dry-run --show-depends`），检查每个文件都解析到该目录，所有硬依赖、前置软依赖与模块自身声明一致，计划中无漏项、重复或逆序。工作流只保存 `kmod.json` 中的核对结果及索引摘要，临时目录随测试退出清理。
+
+例如 [WCN6750 内置版](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070/job/160514687111)在模拟请求 camera 时解析出 hwid → qti_battery_charger_main → leds_qti_flash → camera，请求 wlan 时解析出 hwid → mi_cnss_statistic → icnss2 → wlan。恢复图里 mmhardware_sysfs_dlkm 与 q6_pdr_dlkm 之间没有强制先后，两者都必须先于 apr_dlkm。计划列出一种有效顺序，独立分支可能有不同的有效排列。
+
+这一步验证 Linux kmod 在隔离目录看到的依赖。它把正常启动所需文件合放进行核查，另外单独检查早期与恢复集合。它没有模拟 Android 跨挂载点查找、厂商 modprobe 的脚本回退、并行启动、真实别名触发、SELinux 或加载过程中固件和硬件的响应。生成分区包前，仍要核实 `msm_drm` 从早期环境向 vendor 阶段的交接、K8 与 WLAN 的原厂名称映射以及恢复脚本中的缺项。
 
 ## 设备树与启动限制
 
