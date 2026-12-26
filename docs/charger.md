@@ -53,9 +53,23 @@ K8 模块先将固件的百分之一百分点读数除以 100 向下取整，记
 
 电池内阻、控制档位或电流与指定的 XM 请求经 K8 标量通道匹配操作码和属性号，拒绝无关回复。电量仍走通用传输。协议没有逐次事务编号，超时后暂时拒绝同一请求，直至收回迟到回复或链路经过断开再重建。若固件丢弃该消息且链路一直在线，这一项会一直报告重试错误。设备端是否回传匹配的写入编号必须实机核实。温度读取失败不刷新缓存，温控写入失败不记作已应用。面板回调记录错误后继续分发通知。退出时先关闭通知和请求，等待发送、接收回调并停止异步任务。
 
+## 温控通知与设备树顺序
+
+[温控模块补丁](../patches/thermal-notify.patch)让 USB 回调只使用本次通知传入的电源对象。[电源核心](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/power/supply/power_supply_core.c#L76-L110)在释放自旋锁后同步分发通知，[注销时等待当前任务结束](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/power/supply/power_supply_core.c#L1322-L1342)。读取失败保留上次值，通知继续传递。温控模块只处理主屏的最终电源状态事件。创建节点或注册回调失败时，按相反顺序撤销已完成的步骤并返回原错误。退出先注销电源和显示通知，最后删除节点。
+
+[主机测试](../tests/display_thermal.py)覆盖三处初始化失败、替换 USB 设备、读错后重试、同值通知、主屏和息屏事件以及退出再初始化。另在临时副本中注入 12 种错误，均触发断言。最终模块保留两组注册与注销符号，没有按名称长期缓存 USB 引用。首次事件前读数仍可能为零，未证明上电时序、并发卸载或实际传感器读数正确。
+
+[板级检查](../tests/board.py)覆盖 PM7325、PM8350C、PM7325B、PMR735A 的温度报警、中断、适用的 ADC 通道及温区。PM8350C 使用内部温度阶段。原厂、候选和全源码三种设备树组合各拒绝了 122 个错误样例和 15 个合并对照错误。另逐一去掉 14 项配置和 6 个内置依赖，均被拒绝。
+
+对同一组输入，用 libfdt 和 [Android 14 libufdt](https://android.googlesource.com/platform/system/libufdt/+/4cc0d8f7e5d26ed1f7b98aa8f325f51e5bb1dcbd/) 分别合并。除 `/__symbols__` 的源码标签外，硬件节点属性相同。原厂和候选各有 109 个父节点的子节点顺序随合并库改变，全源码组合有 108 个。每种库分别对照原厂和候选，1,365 个子节点集合相同的父节点都保持原有顺序。
+
+这会影响 [PMIC 驱动初始化](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/thermal/qcom/qcom-spmi-temp-alarm.c#L336-L355)读取的第一个有效临界点。按 libfdt 的顺序，首个临界点为 trip2。按 libufdt 的顺序，驱动跳过被动温控点 trip0 后取 trip1。面板供电和显示时序的次序也有差异。保留原厂参数，仍需确认手机引导程序的实际合并结果及探测日志。不能据此推算真实关机温度。
+
 ## 如何复验
 
-在已应用补丁、已有构建输出的工程运行 `/usr/bin/python3 tests/charger.py kernel out`，需要 GCC 和 pyelftools。可另传 `--stock <vendor_modules目录>` 核对上述两份公开样本。单用 `--source-only` 只测试配置片段、源码和模拟传输，会跳过编译产物。
+在按[工作流](../.github/workflows/compat.yml)完成补丁应用后，运行 `python3 -B tests/display_thermal.py kernel` 复验温控通知和背光回调。[模块核对](../tests/verify_inventory.py)检查最终 ELF 是否包含两端的注册、注销和节点操作。
+
+在已有构建输出的工程运行 `/usr/bin/python3 tests/charger.py kernel out`，需要 GCC 和 pyelftools。可另传 `--stock <vendor_modules目录>` 核对上述两份公开样本。单用 `--source-only` 只测试配置片段、源码和模拟传输，会跳过编译产物。
 
 [离线测试](../tests/charger.py)从实际补丁应用后的源码提取函数和枚举，用主机编译器检查 44 个常量。模拟场景包括超时、迟到、错配、断链、拒绝、失败后重试、序列号并发读取与发送前后重连、温度缓存边界和面板通知。原厂对照另核实 48 个函数的请求编号。其中 `battery_psy_set_prop` 在 .text 的 0x2720 调用传输函数，电池控制属性为 10。档位与电流请求共用这个属性，只有档位的成功应答能更新档位缓存。最终 ELF 检查覆盖新增属性权限和闪光灯导入版本。
 

@@ -65,7 +65,7 @@ vendor,63,fc0012.ko,drivers/media/tuners/fc0012.ko,recompiled,选型、探测与
 vendor,64,snd_event_dlkm.ko,techpack/audio/soc/snd_event_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,4,module,0,4,module,0,4,module,0,4
 vendor,65,fc2580.ko,drivers/media/tuners/fc2580.ko,recompiled,选型、探测与信号路由,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15
 vendor,66,tda9887.ko,drivers/media/tuners/tda9887.ko,recompiled,选型、探测与信号路由,module,0,5,module,0,5,module,0,5,module,0,5
-vendor,67,mi_thermal_interface.ko,drivers/thermal/mi_thermal_interface.ko,recompiled,电池读数、限温和固件应答,module,0,8,module,0,8,module,0,8,module,0,8
+vendor,67,mi_thermal_interface.ko,drivers/thermal/mi_thermal_interface.ko,recompiled,首个通知前的读数、USB 接拔与错误恢复、亮屏息屏、并发注销,module,0,8,module,0,8,module,0,8,module,0,8
 vendor,68,tua9001.ko,drivers/media/tuners/tua9001.ko,recompiled,选型、探测与信号路由,module+aliases,0,8,module+aliases,0,8,module+aliases,0,8,module+aliases,0,8
 vendor,69,llcc_perfmon.ko,drivers/soc/qcom/llcc_perfmon.ko,recompiled,内存映射、分配和休眠恢复,module,0,9,module,0,9,module,0,9,module,0,9
 vendor,70,btpower.ko,drivers/bluetooth/btpower.ko,recompiled,蓝牙固件、配对与音频,module,0,35,module,0,35,module,0,35,module,0,35

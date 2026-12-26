@@ -94,6 +94,8 @@
 
 ## 设备树与启动限制
 
+下列组合保留早期 libfdt 测量。后续[双库复核](charger.md#温控通知与设备树顺序)还检查 Android libufdt 的结果，重点核对温区、主屏电源和时序。[配套验收](assembly.md)说明了本批镜像使用的组合。
+
 原厂 vendor_boot 中拼接了 10 份基础树。按根节点 compatible、qcom,msm-id、qcom,board-id 和存在时的 xiaomi,board-id 比较，基础树只有索引 7 与新版一致，覆盖树只有索引 8 与新版一致。索引从 0 起算。37 个表项的 id 和 rev 都是 0，单靠这两个字段无法选板。使用 [libfdt 1.6.1](https://github.com/dgibson/dtc/tree/b6910bec11614980a21e46fbccc35934b671bd81/libfdt) 合并后执行[板级检查](../tests/board.py)。本地复核使用同基线归档中的基础树，并在内存中对归档覆盖树应用红外 compatible 字符串变更后再比对。两份输入和最终合并结果的 SHA-256 均与 51928385623 的四组 CI 记录一致。
 
 | 基础树 / 覆盖树 | 合并字节数 | 节点 | 60 / 120 Hz 各自的点亮指令数 | 60 / 120 Hz 退出低功耗指令数 |
