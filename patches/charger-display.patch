@@ -1,0 +1,157 @@
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -480,6 +480,7 @@
+ 
+ config ZIJIN_K8_CHARGER
+ 	bool "Xiaomi Civi 1S (K9E) K8 charger property layout"
++	depends on POWER_SUPPLY=y && SYSFS
+ 	depends on QTI_BATTERY_CHARGER && BQ2597X && BQ_FG_1S && BQ_FUEL_GAUGE
+ 	depends on !DUAL_FUEL_GAUGE && !MI_WIRELESS && !AI_RSOC_M20
+ 	depends on !REDWOOD_FOR_BUILD && !RENOIR_FOR_BUILD && !VENUS_FOR_BUILD
+--- a/include/linux/power_supply.h
++++ b/include/linux/power_supply.h
+@@ -302,7 +302,16 @@
+ 	bool no_thermal;
+ 	/* For APM emulation, think legacy userspace. */
+ 	int use_for_apm;
+-};
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	/* Optional display-only charge in hundredths of one percent. */
++	int (*get_capacity_hundredths)(struct power_supply *psy);
++#endif
++};
++
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++int k8_supply_property(struct power_supply *psy, enum power_supply_property psp,
++		       union power_supply_propval *val);
++#endif
+ 
+ struct power_supply {
+ 	const struct power_supply_desc *desc;
+--- a/drivers/power/supply/power_supply_sysfs.c
++++ b/drivers/power/supply/power_supply_sysfs.c
+@@ -275,7 +275,11 @@
+ 	if (psp == POWER_SUPPLY_PROP_TYPE) {
+ 		value.intval = psy->desc->type;
+ 	} else {
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++		ret = k8_supply_property(psy, psp, &value);
++#else
+ 		ret = power_supply_get_property(psy, psp, &value);
++#endif
+ 
+ 		if (ret < 0) {
+ 			if (ret == -ENODATA)
+@@ -434,6 +438,15 @@
+ 	dev_attr = &pwr_attr->dev_attr;
+ 
+ 	ret = power_supply_show_property(dev, dev_attr, prop_buf);
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	/* Never lose other battery fields to an unavailable display value. */
++	if (ret < 0 && prop == POWER_SUPPLY_PROP_CAPACITY) {
++		struct power_supply *psy = dev_get_drvdata(dev);
++
++		if (psy->desc->get_capacity_hundredths)
++			return 0;
++	}
++#endif
+ 	if (ret == -ENODEV || ret == -ENODATA) {
+ 		/*
+ 		 * When a battery is absent, we expect -ENODEV. Don't abort;
+--- a/drivers/power/supply/qti_battery_charger.h
++++ b/drivers/power/supply/qti_battery_charger.h
+@@ -476,6 +476,8 @@
+ 	int status;
+ 	int requested_level;
+ 	bool level_valid;
++	u32 capacity_seq;
++	u32 capacity_raw;
+ 	DECLARE_BITMAP(stale, 4 * XM_PROP_MAX);
+ };
+ #endif
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -509,6 +509,27 @@
+ static struct power_supply_desc usb_psy_desc;
+ 
+ #define MODEL_DEBUG_BOARD	"Debug_Board"
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++/* Observe validated replies without changing the kernel's cache or ACKs. */
++static void k8_note_capacity(struct battery_chg_dev *bcdev,
++			     const struct battery_charger_resp_msg *msg,
++			     size_t len)
++{
++	struct k8_pending_reply *k8 = &bcdev->k8;
++	unsigned long flags;
++
++	if (len != sizeof(*msg) || msg->ret_code ||
++	    msg->property_id != BATT_CAPACITY ||
++	    msg->hdr.owner != MSG_OWNER_BC || msg->hdr.type != MSG_TYPE_REQ_RESP)
++		return;
++
++	spin_lock_irqsave(&k8->lock, flags);
++	k8->capacity_raw = msg->value;
++	k8->capacity_seq++;
++	spin_unlock_irqrestore(&k8->lock, flags);
++}
++#endif
++
+ static void handle_message(struct battery_chg_dev *bcdev, void *data,
+ 				size_t len)
+ {
+@@ -544,6 +565,9 @@
+ 		/* Other response should be of same type as they've u32 value */
+ 		if (validate_message(resp_msg, len) &&
+ 		    resp_msg->property_id < pst->prop_count) {
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++			k8_note_capacity(bcdev, resp_msg, len);
++#endif
+ 			pst->prop[resp_msg->property_id] = resp_msg->value;
+ 			ack_set = true;
+ 		}
+@@ -1357,6 +1381,35 @@
+ 	POWER_SUPPLY_PROP_POWER_AVG,
+ };
+ 
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++static int k8_capacity_hundredths(struct power_supply *psy)
++{
++	struct battery_chg_dev *bcdev = power_supply_get_drvdata(psy);
++	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
++	struct k8_pending_reply *k8 = &bcdev->k8;
++	unsigned long flags;
++	u32 seq;
++	int ret;
++
++	spin_lock_irqsave(&k8->lock, flags);
++	seq = k8->capacity_seq;
++	spin_unlock_irqrestore(&k8->lock, flags);
++
++	ret = read_property_id(bcdev, pst, BATT_CAPACITY);
++	if (ret < 0)
++		return ret;
++
++	/* The generic transport can return success without sending a request. */
++	spin_lock_irqsave(&k8->lock, flags);
++	if (seq == k8->capacity_seq || k8->capacity_raw > 10000)
++		ret = -ENODATA;
++	else
++		ret = k8->capacity_raw;
++	spin_unlock_irqrestore(&k8->lock, flags);
++	return ret;
++}
++#endif
++
+ static const struct power_supply_desc batt_psy_desc = {
+ 	.name			= "battery",
+ #if defined(CONFIG_BQ_FUEL_GAUGE)
+@@ -1366,6 +1419,9 @@
+ 	.properties		= battery_props,
+ 	.num_properties		= ARRAY_SIZE(battery_props),
+ 	.get_property		= battery_psy_get_prop,
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	.get_capacity_hundredths = k8_capacity_hundredths,
++#endif
+ 	.set_property		= battery_psy_set_prop,
+ 	.property_is_writeable	= battery_psy_prop_is_writeable,
+ };

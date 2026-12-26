@@ -67,7 +67,8 @@ def host_check(kernel, opts):
         hdr, re.MULTILINE)
     values = {"XM_PROP_" + k: v for k, v in IDS.items()}
     values.update(XM_PROP_UVDM_STATE=60, XM_PROP_MAX=100,
-                  BATTERY_RESISTANCE=0, BATT_RESISTANCE=22, BATT_CHG_CTRL_LIM=10)
+                  BATTERY_RESISTANCE=0, BATT_RESISTANCE=22, BATT_CHG_CTRL_LIM=10,
+                  BATT_CAPACITY=4)
     checks = [f'_Static_assert({name} == {v}, "{name}");' for name, v in values.items()]
     body = source[source.index("int battery_chg_write("):
                   source.index("static int get_property_id(")]
@@ -307,6 +308,7 @@ int main(void)
         assert(write_property_id(&d, xm, n, 0) == -EOPNOTSUPP);
     assert(read_property_id(&d, xm, XM_PROP_MAX) == -EINVAL);
     assert(calls == 2);
+    assert(!k8_scalar_id(BC_BATTERY_STATUS_GET, BATT_CAPACITY));
     scenario = TRANSPORT_ERROR;
     assert(read_property_id(&d, xm, id) == -EIO);
     scenario = DENIED;

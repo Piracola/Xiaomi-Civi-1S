@@ -68,7 +68,7 @@ jobs:
           set -euo pipefail
           for change in display-thermal embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 \
-                        panel panel-esd panel-alpha display-feature panel-icon panel-aod charger media; do
+                        panel panel-esd panel-alpha display-feature panel-icon panel-aod charger charger-display media; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 tests/display_thermal.py kernel
@@ -79,6 +79,7 @@ jobs:
           python3 -B tests/media_route.py kernel
           test ! -e kernel/drivers/zijin
           cp -R drivers/zijin kernel/drivers/
+          python3 -B tests/charge_display.py kernel
           printf '\nobj-y += zijin/\n' >> kernel/drivers/Makefile
           printf '\nsource "drivers/zijin/Kconfig"\n' >> kernel/drivers/Kconfig
           # Both transports address the same immutable revision. The caller
