@@ -60,7 +60,7 @@ vendor,58,mxl5007t.ko,drivers/media/tuners/mxl5007t.ko,recompiled,选型、探�
 vendor,59,slimbus.ko,drivers/slimbus/slimbus.ko,recompiled,音频 DSP、功放、录音与通话,module,0,18,module,0,18,module,0,18,module,0,18
 vendor,60,tda18218.ko,drivers/media/tuners/tda18218.ko,recompiled,选型、探测与信号路由,module,0,6,module,0,6,module,0,6,module,0,6
 vendor,61,fc0013.ko,drivers/media/tuners/fc0013.ko,recompiled,选型、探测与信号路由,module,0,4,module,0,4,module,0,4,module,0,4
-vendor,62,radio-i2c-rtc6226-qca.ko,drivers/media/radio/rtc6226/radio-i2c-rtc6226-qca.ko,recompiled,时钟、供电与总线依赖,module+aliases,0,32,module+aliases,0,32,module+aliases,0,32,module+aliases,0,32
+vendor,62,radio-i2c-rtc6226-qca.ko,drivers/media/radio/rtc6226/radio-i2c-rtc6226-qca.ko,recompiled,收音机选型、I²C 探测与音频路由,module+aliases,0,32,module+aliases,0,32,module+aliases,0,32,module+aliases,0,32
 vendor,63,fc0012.ko,drivers/media/tuners/fc0012.ko,recompiled,选型、探测与信号路由,module,0,7,module,0,7,module,0,7,module,0,7
 vendor,64,snd_event_dlkm.ko,techpack/audio/soc/snd_event_dlkm.ko,recompiled,音频 DSP、功放、录音与通话,module,0,4,module,0,4,module,0,4,module,0,4
 vendor,65,fc2580.ko,drivers/media/tuners/fc2580.ko,recompiled,选型、探测与信号路由,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15,module+aliases,0,15
