@@ -248,7 +248,7 @@ jobs:
           /usr/bin/python3 tests/verify_inventory.py out "$PROFILE" "$RADIO" > report/inventory.json
           (cd out && find . -type f -name '*.ko' -print0 | sort -z | xargs -0 sha256sum) > report/all-modules.sha256
           test -s report/inventory.json
-          /usr/bin/python3 -B tests/load_metadata.py out report/inventory.json > report/kmod.json
+          /usr/bin/python3 -B tests/load_metadata.py out report/inventory.json --stage "$RUNNER_TEMP/zijin-checked-layout" > report/kmod.json
 
       - name: Retain diagnostics only
         if: always()

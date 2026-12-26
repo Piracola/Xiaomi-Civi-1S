@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 
 from elftools.elf.elffile import ELFFile
+from hyperos_init import schedule
 from verify_inventory import inspect
 
 
@@ -184,7 +185,10 @@ def partition_view(folder, info, paths, group):
         index.append(names[path] + ":" + "".join(" " + names[dep] for dep in deps.split()))
     targets = list(paths.values())
     if group == "normal":
-        targets = [key for key in plan["vendor_after_early"] if key not in plan["deferred"]]
+        if info["radio"] == "6750":
+            targets = schedule(info, (folder / "modules.builtin").read_text().splitlines())
+        else:
+            targets = [key for key in plan["vendor_after_early"] if key not in plan["deferred"]]
     if group != "recovery":
         (dest / "modules.dep").write_text("\n".join(index) + "\n")
         for file in ("modules.alias", "modules.softdep"):
@@ -217,7 +221,11 @@ def partition_view(folder, info, paths, group):
         early = set(plan["early"])
         missing = {key: sorted(closure(mods, key, True) & early)
                    for key in plan["vendor_after_early"] if closure(mods, key, True) & early}
-        require(set(paths.values()) == early | set(targets) | set(plan["deferred"]),
+        late = set(plan["deferred"])
+        if info["radio"] == "6750":
+            late.update(("icnss2", "wlan", "sla"))
+        result["separate_requests"] = sorted(late)
+        require(set(paths.values()) == early | set(targets) | late and late.isdisjoint(targets),
                 "unaccounted vendor entry")
         result.update(erofs_bytes=erofs_size(root), missing_without_early_copy=missing,
                       mirror={key: digest(dest / Path(mods[key]["path"]).name) for key in early})
@@ -239,7 +247,7 @@ def partition_view(folder, info, paths, group):
     return result
 
 
-def check_set(out, info, requested, group, installed_root):
+def check_set(out, info, requested, group, installed_root, staging=None):
     mods = info["modules"]
     release = info["release"]
     require(requested and len(set(requested)) == len(requested), "empty or repeated module")
@@ -275,7 +283,18 @@ def check_set(out, info, requested, group, installed_root):
             require(set(seq[:-1]) <= provided, (key, "missing earlier module", seq))
             provided.add(key)
             dry[key] = seq
-        return {"android_paths": partition_view(folder, info, paths, group),
+        android = partition_view(folder, info, paths, group)
+        if staging is not None:
+            # Copy only the flat Android trees after all dependency checks.
+            # Nothing is installed into the host's module directories.
+            dest = staging / group
+            shutil.copytree(base / "partition", dest)
+            flat = dest / android["directory"].strip("/")
+            expected = {Path(rel).name: digest(folder / rel) for rel in paths}
+            expected.update(android["metadata"])
+            require({p.name: digest(p) for p in flat.iterdir()} == expected,
+                    (group, "staged files differ from checked layout"))
+        return {"android_paths": android,
                 "checked": len(dry), "aliases": aliases, "dry_run": dry,
                 "sha256": {f: digest(folder / f) for f in
                            ("modules.dep", "modules.alias", "modules.softdep", "modules.order")}}
@@ -285,6 +304,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("out", type=Path)
     parser.add_argument("inventory", type=Path)
+    parser.add_argument("--stage", type=Path,
+                        help="export checked module subtrees into a new local directory")
     args = parser.parse_args()
     out = args.out.resolve(strict=True)
     info = json.loads(args.inventory.read_text())
@@ -296,20 +317,28 @@ def main():
     require(set(normal).isdisjoint(plan["not_requested"]), "excluded driver in normal set")
     require(set(normal) | set(plan["not_requested"]) == set(info["modules"]), "inventory gap")
     require(set(plan["recovery"]) <= set(normal), "recovery dependency outside normal graph")
-    with tempfile.TemporaryDirectory(prefix="zijin-install-") as tmp:
+    if args.stage:
+        require(not args.stage.exists() and not args.stage.is_symlink(), "stage exists")
+        require(not args.stage.resolve().is_relative_to(out), "stage inside build tree")
+    with tempfile.TemporaryDirectory(prefix="zijin-install-") as tmp, \
+            tempfile.TemporaryDirectory(prefix="zijin-layout-",
+                                        dir=args.stage.parent if args.stage else None) as export:
+        stage = Path(export) / "checked" if args.stage else None
         root = Path(tmp).resolve()
         report = {"release": release, "inventory_sha256": digest(args.inventory),
                   "installed": install_copies(out, info, root),
-                  "normal": check_set(out, info, normal, "normal", root),
-                  "recovery": check_set(out, info, plan["recovery"], "recovery", root)}
+                  "normal": check_set(out, info, normal, "normal", root, stage),
+                  "recovery": check_set(out, info, plan["recovery"], "recovery", root, stage)}
         if plan["early"]:
-            report["early"] = check_set(out, info, plan["early"], "early", root)
+            report["early"] = check_set(out, info, plan["early"], "early", root, stage)
             require(report["normal"]["android_paths"]["mirror"] ==
                     report["early"]["android_paths"]["file_hashes"], "early copy mismatch")
-    boot = out / "arch/arm64/boot"
-    report["components"] = {path.name: {"bytes": path.stat().st_size, "sha256": digest(path)}
-                            for path in (boot / "Image", boot / "dts/vendor/qcom/yupik.dtb",
-                                         boot / "dts/vendor/qcom/zijin-sm7325-overlay.dtbo")}
+        boot = out / "arch/arm64/boot"
+        report["components"] = {path.name: {"bytes": path.stat().st_size, "sha256": digest(path)}
+                                for path in (boot / "Image", boot / "dts/vendor/qcom/yupik.dtb",
+                                             boot / "dts/vendor/qcom/zijin-sm7325-overlay.dtbo")}
+        if stage is not None:
+            stage.rename(args.stage)
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
