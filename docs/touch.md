@@ -20,16 +20,23 @@ K9E 单独修改上报率时也会下发请求，动态配置按固件实际回�
 
 同机型 [Miku 设备配置](https://github.com/Diva-Room/Miku_device_xiaomi_zijin/blob/9792a5e25e4cd2aabfe0d968521f9728922c7895/miku.dependencies)引用的[共享实现](https://github.com/Diva-Room/Miku_device_xiaomi_mojin/blob/a0e06734ebe01be36c7004302810da39cc3bd038/platform/fingerprint/BiometricsFingerprint.cpp#L402-L415)通过 `/dev/xiaomi-touch` 设置模式，另写 `disp_param`。[其 5.4.292 内核](https://github.com/Diva-Room/Miku_kernel_xiaomi_modina/blob/8096b7f67029e88ebab416cbd882416090c475bc/techpack/display/msm/mi_disp/mi_dsi_panel.c#L3379-L3462)保留小米完整显示队列。另一个 [LineageOS 方案](https://github.com/LineageOS/android_device_xiaomi_sm8350-common/blob/778db2d3f47287814165ef7518b7be05fd9b7cf7/udfps/UdfpsHandler.cpp#L68-L104)由用户态写 `fod_hbm` 并轮询 `fod_ui`。其[双击唤醒请求](https://github.com/LineageOS/android_device_xiaomi_sm8350-common/blob/778db2d3f47287814165ef7518b7be05fd9b7cf7/power/power-mode.cpp#L40-L44)仅传三个整数，补丁按命令的实际字数拷贝，兼容两种缓冲区。
 
-目标基线的 `mi_disp_register_client` 传递屏幕电源事件。本次移植补了[合成图标状态与显示就绪通知](display-hal.md)，仍缺原厂指纹会话和触控高亮请求链。尚未证明 HyperOS 会消费现有 `fod_hbm` 和 `fod_ui` 接口。需核实实际显示服务的请求、首帧、取消和就绪事件，不能把按键直接接到局部高亮开关。
+目标基线的 `mi_disp_register_client` 传递屏幕电源事件。本次移植补了[合成图标状态与显示就绪通知](display.md#显示服务与温控)，仍缺原厂指纹会话和触控高亮请求链。尚未证明 HyperOS 会消费现有 `fod_hbm` 和 `fod_ui` 接口。需核实实际显示服务的请求、首帧、取消和就绪事件，不能把按键直接接到局部高亮开关。
+
+## GT9916 备用触控
+
+[基线驱动](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/input/touchscreen/gt9916)在两种配置下均为 `CONFIG_TOUCHSCREEN_GOODIX_BRL_9916=m`。两套产物中，覆盖树片段 44、79、81 分别对应 `xiaomi-touch`、`xiaomi,k9e-spi`、`goodix,fingerprint`，未找到 GT9916 触控节点。[补丁](../patches/gt9916.patch)保留原有设备树和选屏逻辑。
+
+输入设备、工作队列和 IRQ 就绪后才发布用户接口。解绑等待异步初始化结束，再注销显示、电源与触控服务，排空工作并释放资源。小米服务托管 `tp_dev`，旧工具句柄在重绑后返回 `-ENODEV`。驱动不再配置无归属的固定 GPIO 或反复改写 SPI 电源策略。缺少供电资源、设备确认失败或横向分辨率为零时停止初始化。
 
 ## 离线验收与实机待办
 
-固定基线上依次应用三份补丁后，以下宿主 GCC 测试均通过。测试提取实际驱动函数，用模拟传输和输入事件验证行为，尚未验证真实中断并发、屏幕亮度或生物识别。
+按[工作流](../.github/workflows/compat.yml)依次应用 `touch-fod`、`touch-modes`、`touch-input`、`gt9916`。四组主机测试用 GCC 编译实际驱动函数，模拟传输和输入事件，均已通过。真实中断并发、屏幕亮度和生物识别仍待验证。
 
 | 命令 | 覆盖范围 |
 | --- | --- |
 | [`python3 tests/touch_lifecycle.py kernel`](../tests/touch_lifecycle.py) | 探测前卸载、初始化或读取失败、辅助模块重绑、旧文件隔离、GPIO 和 IRQ 回收 |
 | [`python3 tests/touch_modes.py kernel`](../tests/touch_modes.py) | 并发读取与注销、模式请求和回读失败、长命令边界、旧映射隔离 |
 | [`python3 tests/touch_input.py kernel`](../tests/touch_input.py) | 普通多指、坐标翻转、无匹配或重叠触点、宽度范围、息屏禁用后下一帧释放、输入注册重试 |
+| [`python3 -B tests/gt9916.py kernel`](../tests/gt9916.py) | 初始化期间解绑、分配和供电失败回滚、唤醒引用、自检及通信错误、服务重绑和旧句柄失效 |
 
-获准试机后先核对触控型号、输入设备、普通多指与休眠唤醒，再检查面板信息和触控模式是否可读。最后分别在亮屏、息屏和 60/120 Hz 下核对按下、抬起、取消、熄屏时的局部高亮与就绪事件，确认无残留亮斑、重复通知和异常唤醒。
+获准试机后先核对触控型号、输入设备、普通多指与休眠唤醒，再检查面板信息和触控模式是否可读。最后分别在亮屏、息屏和 60/120 Hz 下核对按下、抬起、取消、熄屏时的局部高亮与就绪事件，确认无残留亮斑、重复通知和异常唤醒。只有确认存在 GT9916 硬件后才核对其 AVDD GPIO、IOVDD 调节器、触点宽度及充电时的表现。手工异步升级固件与解绑并发的路径尚未验证。

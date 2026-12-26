@@ -1,8 +1,32 @@
-# 保留 HyperOS 的装载核对
+# HyperOS 模块装载与目录布局
 
-[原厂清单](stock-manifest.csv)记录了文件位置。两套 5.4.302 都是 qGKI，需使用同一次构建的内核、配套设备树和独立模块。目标仍是保留原厂 Android 和 HyperOS。此页记录适配前的原厂请求和历史构建的离线依赖关系。后续启动脚本与完整镜像的检查见[配套验收](assembly.md)。
+单换 boot 无法同步更新 vendor_boot 的早期显示驱动和 vendor 的常规模块。下表区分原厂请求、早期测试与成套镜像，文件不能跨批混用。
 
-后续[分目录核对与回退评估](integration.md)将早期目录、普通 vendor 和恢复环境分开，记录同批安装副本的实际大小与摘要。
+| 核对范围 | 对应记录 |
+| --- | --- |
+| 原厂 5.4.274 的路径、请求和依赖 | [原厂分区](stock-sources.md) · [模块清单](stock-manifest.csv) |
+| [51916861070](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070) 隔离目录依赖模拟 | [驱动验收](compatibility.md) · [装载计划](load-plan.csv) |
+| [51928385623](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623) 分目录测量，提交 [4e3e770242](https://github.com/Piracola/Xiaomi-Civi-1S/commit/4e3e770242e6eba215df4958646e9eb0f44311759e83835b3dc24e6434b73c9c) | [集成摘要](integration-summary.csv) · [WCN6750 安装文件](integration-layout.csv) |
+| `0433615840` 本地配套镜像 | [适配后的启动脚本](assembly.md#启动时分别加载什么) · [分区验收](assembly.md#本地镜像的验收范围) · [恢复条件](assembly.md#恢复与实机准入) |
+
+## 启动阶段与文件位置
+
+原厂 boot 和 vendor_boot 均用 v3 头、4,096 字节对齐和 gzip 压缩的 newc 归档。各阶段可见的文件不同，见 [Android 厂商启动分区](https://source.android.com/docs/core/architecture/partitions/vendor-boot-partitions)与[早期模块装载](https://source.android.com/docs/core/architecture/kernel/kernel-module-support)。
+
+| 分区 | 原厂内容 | 5.4.302 模块版 |
+| --- | --- | --- |
+| boot | Image 为 51,450,368 字节，压缩启动盘 18,793,987 字节，含 5 个恢复模块 | 更新内核、恢复模块和相应脚本。 |
+| vendor_boot | 启动盘压缩后 1,865,625 字节，多 DTB 区 4,223,378 字节 | 早期 `/lib/modules` 放同批 msm_drm 和索引。原 45 个 GKI 候选已内置，移除旧 5.4-gki 目录。 |
+| vendor | EROFS 普通目录有 111 个模块，5.4-gki 有 230 个。fstab 指定早期挂载、逻辑分区、按槽选择并启用 AVB | 在 `/vendor/lib/modules` 建独立索引，保留同批 msm_drm 副本。 |
+| dtbo | 37 项，索引 8 为 zijin | 配套镜像保留原厂表，更新 vendor_boot 中的基础树。 |
+
+### 跨目录的显示依赖
+
+[Android 14 第一阶段 init](https://android.googlesource.com/platform/system/core/+/refs/tags/android-14.0.0_r1/init/first_stage_init.cpp#166)先枚举主次版本号匹配的子目录，再尝试根目录。`5.4-gki` 能匹配 5.4.302。一旦某个子目录实际加载数大于零，函数就返回该次结果。原厂启动盘根目录只请求 `msm_drm.ko`。内置版不需要这一请求。
+
+进入 vendor 后，`goodix_core`、`synaptics_tcm_core_module`、`qti_battery_charger_main`、`mi_thermal_interface` 直接依赖 msm_drm。加上间接使用者，移除 vendor 副本会让 10 个模块在该目录内找不到完整的依赖文件，包括相机和闪光灯。[AOSP 的加载函数](https://android.googlesource.com/platform/system/core/+/refs/tags/android-14.0.0_r1/libmodprobe/libmodprobe_ext.cpp#34)先打开文件，再尝试插入并处理已加载的返回值。不能把早期加载成功等同于后续进程一定能打开文件。
+
+原厂早期与普通目录的两份 msm_drm 均为 4,350,256 字节，整文件摘要不同。逐节比对确认 `.text`、`.modinfo` 和 `__versions` 相同。按符号名称、所属节、类型、绑定、可见性、值及大小解析后，两边的 15,322 条符号记录及各自出现次数一致，75,880 条重定位记录的目标、类型、位置与加数也一致。为防止混批，新版要求两处使用同一次构建的同一个文件，并核对 SHA-256。
 
 ## 原厂启动脚本的实际行为
 
@@ -13,15 +37,11 @@
 | [vendor_modprobe.sh](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/bin/vendor_modprobe.sh#L8-L46) | `92d40f9514afe2b1a7c97bad06b1c1655e554dbcfc959d07b6cbdcd50f9c47a9` | 先列举普通目录并试装，失败则换到 5.4-gki。后台批量装载时跳过 qca_cld3_wlan、cnss2、fragmentize。 |
 | [init.target.rc](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/hw/init.target.rc#L38-L40) | `227bf154a751d2c77a085b7b494457c6b707464082c1d569db58f24fc257eaa0` | early-init 执行上面的脚本，再主动请求 30 个音频和平台名称。[early-fs](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/hw/init.target.rc#L84-L87) 对两目录再次请求 cnss2、icnss2。[boot](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/hw/init.target.rc#L269-L271) 还请求 qca_cld3_wlan 和 qca_cld3_qca6390。 |
 
-在 30 个显式名称中，28 个存在于普通 vendor 目录。另一个 `cdsprm` 在原厂 vendor 的 GKI 目录，目标已内置。`tfa98xx_dlkm` 不在任何一份原厂模块清单里，K9E 声卡有两颗 AW882xx。两个目录均无 `qca_cld3_qca6390.ko`。这些额外请求必须在系统集成时逐一核对，不能用空模块来让调用返回成功。批量逻辑存在并行加载，单照抄 modules.load 的行序不足以保证成功。
+`vendor_modprobe.sh` 使用 `modprobe -l`。[AOSP 列表实现](https://android.googlesource.com/platform/system/core/+/refs/tags/android-14.0.0_r1/libmodprobe/libmodprobe.cpp#559)遍历依赖索引，即使常规 modules.load 未列 msm_drm 也可能再次请求。原厂 `/vendor/bin/modprobe` 指向 [toolbox](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/bin/toolbox)，SHA-256 为 `d78afd626d80acd46b270bc0cb2e51c9ec1d2bfafe7230e5bb3f1a69f7efc23f`。原厂两个目录均有 modules.dep、modules.alias、modules.softdep 和 modules.load，未见 modules.blocklist。未运行厂商工具，实际并行顺序未知。
 
-## 原厂名称能否直接解析
+按 [Android 14 名称规则](https://android.googlesource.com/platform/system/core/+/refs/tags/android-14.0.0_r1/libmodprobe/libmodprobe.cpp#36)去掉目录和 .ko 后缀，将连字符转为下划线，再查文件名、内置表和模块别名。`init.target.rc` 第 40 行的 30 个名称中，28 个在原厂普通目录，`cdsprm` 在 GKI 目录，`tfa98xx_dlkm` 在原厂清单中缺失。K9E 使用两颗 AW882xx。第 40 行未显式请求 K8 充电模块。
 
-目标版本的 `/vendor/bin/modprobe` 是指向 [toolbox](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/bin/toolbox) 的相对链接。提取的 toolbox 与公开版本一致，SHA-256 为 `d78afd626d80acd46b270bc0cb2e51c9ec1d2bfafe7230e5bb3f1a69f7efc23f`。可以确认模块依赖、软依赖、别名和 libmodprobe 的字符串。目标的两个模块目录均有 modules.dep、modules.alias、modules.softdep 和 modules.load，未见 modules.blocklist。
-
-参考 Android 14 的[名称规范化和依赖表](https://android.googlesource.com/platform/system/core/+/refs/tags/android-14.0.0_r1/libmodprobe/libmodprobe.cpp#36)与[列表逻辑](https://android.googlesource.com/platform/system/core/+/refs/tags/android-14.0.0_r1/libmodprobe/libmodprobe.cpp#559)。核对时去掉目录和 .ko 后缀，将连字符转为下划线，再比对文件名、内置表及实际模块别名。AOSP 源码只作为比对依据，未假定厂商工具行为完全相同。
-
-init.target.rc 第 40、86、87、270、271 行合计 34 个不同请求名，重复目录只计一次。四组新构建各有 30 个能按名称匹配独立模块，`cdsprm` 已内置。剩余 `tfa98xx_dlkm`、`qca_cld3_wlan`、`qca_cld3_qca6390` 均未匹配新文件或导出别名。其中后两项不能一律映射到本机 WLAN。原厂脚本跳过的名称与新文件 `wlan.ko` 不同，直接替换目录可能改变早期批量加载时机。脚本第 40 行也没有显式请求 K8 充电模块，仍须核对批量装载、依赖和服务侧使用的名称。
+计入第 86、87、270、271 行并去重后共 34 个名称。四组候选各有 30 个命中独立模块，`cdsprm` 已内置，`tfa98xx_dlkm`、`qca_cld3_wlan`、`qca_cld3_qca6390` 均无同名文件或别名。原厂两个目录也无 `qca_cld3_qca6390.ko`。
 
 ## vendor 其他脚本的请求
 
@@ -30,39 +50,59 @@ init.target.rc 第 40、86、87、270、271 行合计 34 个不同请求名，�
 | 文件 | 额外请求 | 核对结果 |
 | --- | --- | --- |
 | [netmgrd.rc](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/netmgrd.rc#L16-L77) | rmnet_ctl、rmnet_core、rmnet_shs、rmnet_offload、rmnet_perf | 前四项有独立模块。原厂和新版清单均无 rmnet_perf。第 55 至 69 行按 `persist.vendor.data.perf_ko_load` 选择参数、装入或卸载，未证明本机会触发。 |
-| [exfat.rc](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/exfat.rc#L1-L2) | exfat | 原厂两个目录均有此文件。候选内核已内置 exFAT，改用候选目录后原脚本的 insmod 将找不到 exfat.ko，需随配置适配。 |
-| [slad.rc](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/slad.rc#L12-L14) | sla | 文件存在。还要核对 post-fs-data 请求与批量装载重叠时的结果。 |
+| [exfat.rc](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/exfat.rc#L1-L2) | exfat | 原厂两个目录均有此文件。候选已内置 exFAT，原脚本会找不到 exfat.ko，配套镜像已移除这条请求。 |
+| [slad.rc](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/slad.rc#L12-L14) | sla | 原厂有此模块。配套镜像只在 post-fs-data 单独请求，避免与批量装载重叠。 |
 
-加上上文 init.target.rc 的 34 项，共 41 个不同名称。四组候选均有 35 项匹配独立模块、2 项有内置记录、4 项未按名称匹配。内置状态不能使原有 insmod 或 modprobe 命令自动成功。基线 [datarmnet-ext](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/datarmnet-ext/Makefile) 构建 offload 与 shs。rmnet_core 导出的若干 rmnet_perf 前缀符号不能证明存在同名独立驱动。先查实际触发条件和用户态需求，避免仅为补齐脚本名称引入另一平台的网络驱动。
+合计 41 个不同名称，四组候选各有 35 个独立模块匹配、2 个内置、4 个未匹配。内置功能无法保证原有 insmod 或 modprobe 命令成功。基线 [datarmnet-ext](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/datarmnet-ext/Makefile) 构建 offload 与 shs。rmnet_core 导出的 rmnet_perf 前缀符号不能证明存在同名独立驱动。
 
 [旧平台视频](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/bin/init.qcom.class_core.sh#L201-L205)、[QCA6234](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/bin/qca6234-service.sh#L66-L72) 和[工厂 Wi-Fi 模式](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/hw/init.qcom.rc#L690-L691) 的引用指向 `/system/lib/modules`，未计入上述数字。扫描没有覆盖所有可执行文件、运行时拼接的名称或其他分区。
 
-## 可验证的依赖关系
+## 依赖与装载顺序
 
-[Android 的早期模块装载机制](https://source.android.com/docs/core/architecture/kernel/kernel-module-support)依赖可见目录、加载清单与依赖表。新构建应重新生成匹配文件名和内核的依赖、别名和软依赖元数据。原厂脚本的路径、文件名、内部模块名要分别验证。下列结果均为离线约束。
-
-| 阶段 | 要核对的关系 |
+| 阶段 | 需要满足的依赖 |
 | --- | --- |
-| 最早期 | 原厂 vendor_boot 的 45 个 GKI 候选全部改为内置。PDC 用 IRQCHIP_DECLARE 进入早期中断表。模块版先提供同批的 msm_drm，内置版移除该加载请求，避免后续重复。 |
-| 常规启动 | 闪光灯由新的 qti_battery_charger_main 提供电池读数，再供 camera 使用。原厂 K8 文件名改变。保留电池和温控路径，核对所有显式请求。 |
-| 无线 | 本机按 WCN6750 走 icnss2 和 mi_cnss_statistic，另一个构建只用于 QCA6490 的对照。两份 WLAN 驱动的内部名均为 wlan，不能同时加载。原厂 6750 文件名和新产物 wlan.ko 存在差异。 |
-| 音频 | 先满足 mmhardware_sysfs_dlkm，再装 APR 和 WCD938x。还要遵守 machine_dlkm 对 bt_fm_slim 的前置软依赖。声卡需要 [Yupik 基础设备树的六组收发节点](media.md)。 |
-| 恢复环境 | 依次核对 q6_pdr_dlkm、q6_notifier_dlkm、snd_event_dlkm、mmhardware_sysfs_dlkm、apr_dlkm、adsp_loader_dlkm。原始恢复脚本第 4 项 `mmhardware_dlkm.ko` 缺失。新增的 `mmhardware_sysfs_dlkm.ko` 来自新版 APR 的实际导入，没有证据证明两者等价。 |
+| 早期 | PDC 用 IRQCHIP_DECLARE 进入早期中断表。内置版移除 msm_drm 加载请求。 |
+| 充电与相机 | 原厂 `qti_battery_charger_main_k8` 在候选中由 `qti_battery_charger_main` 提供相应接口。候选依赖顺序为 hwid → qti_battery_charger_main → leds_qti_flash → camera。 |
+| 无线 | 原厂 `qca_cld3_qca6750` 依赖 icnss2，`qca_cld3_wlan` 依赖 cnss2。两者内部名均为 wlan，不能同时加载。WCN6750 候选为 hwid → mi_cnss_statistic → icnss2 → wlan，需适配原脚本的跳过规则。 |
+| 音频 | 先满足 mmhardware_sysfs_dlkm，再装 APR 和 WCD938x。machine_dlkm 对 bt_fm_slim 有前置软依赖，还需要[六组 MI2S 收发节点](media.md)。 |
+| 恢复环境 | 依次列出 q6_pdr_dlkm、q6_notifier_dlkm、snd_event_dlkm、mmhardware_sysfs_dlkm、apr_dlkm、adsp_loader_dlkm。原厂 `init.recovery.qcom.rc` 第 28 至 33 行用绝对路径 insmod，第 4 项 `mmhardware_dlkm.ko` 缺失。新版第 4 项满足 APR 的实际导入，功能等价性未知。 |
 
-`inventory.json` 中 `dependency_order` 覆盖所有已编译独立模块，用于检测环和缺失项。`load_plan.early` 和 `vendor_after_early` 只描述从原厂需求推导的一种可行顺序。`deferred` 是后者的末尾子集，不能再加载一次。恢复环境另列。`not_requested` 保留未进入该计划的模块，包含内存压力测试 fragmentize。原厂 init、厂商 modprobe、ueventd 和 Android 服务均未运行。
+上表的相机和无线顺序来自 [WCN6750 内置版模拟](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070/job/160514687111)。独立分支可以换序，例如恢复图的 mmhardware_sysfs_dlkm 与 q6_pdr_dlkm 都须先于 apr_dlkm，彼此没有强制先后。
 
-## 隔离装载验收
+### 隔离装载验收
 
-[逐模块计划](load-plan.csv)的 `normal` 覆盖正常启动，`stage=early` 是其早期子集，`stage=deferred` 是末尾子集。恢复图单独列为 `recovery`。`excluded` 包括 fragmentize、g_webcam、mmhardware_others、qcom_edac。未进入自动计划只反映所核对的原厂请求，仍须检查设备自动匹配及其他用户态调用。CSV 中记录的是构建相对路径，不能直接写进 Android 的 modules.load。
+`inventory.json` 的 `dependency_order` 对所有独立模块检查缺项和循环。[装载计划](load-plan.csv)中 `normal` 对应 `load_plan.early` 和 `vendor_after_early`，`stage=early` 和 `stage=deferred` 分别是早期和末尾子集，不重复装载。`recovery` 单列。`excluded` 对应未自动请求的 fragmentize、g_webcam、mmhardware_others、qcom_edac，仍可能被其他调用方请求。表内构建路径不能直接写入 Android 的 modules.load。
 
 [离线核验](../tests/load_metadata.py)根据同批 `inventory.json`，将正常、恢复以及模块版的早期模块分别复制到隔离目录。使用[depmod](https://man7.org/linux/man-pages/man8/depmod.8.html)与本次 System.map 实际生成依赖、别名和软依赖索引。逐个调用 [modprobe 的模拟模式](https://man7.org/linux/man-pages/man8/modprobe.8.html)（`--dry-run --show-depends`），检查每个文件都解析到该目录，所有硬依赖、前置软依赖与模块自身声明一致，计划中无漏项、重复或逆序。工作流只保存 `kmod.json` 中的核对结果及索引摘要，临时目录随测试退出清理。
 
-例如 [WCN6750 内置版](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070/job/160514687111)在模拟请求 camera 时解析出 hwid → qti_battery_charger_main → leds_qti_flash → camera，请求 wlan 时解析出 hwid → mi_cnss_statistic → icnss2 → wlan。恢复图里 mmhardware_sysfs_dlkm 与 q6_pdr_dlkm 之间没有强制先后，两者都必须先于 apr_dlkm。计划列出一种有效顺序，独立分支可能有不同的有效排列。
+51916861070 将正常启动所需模块放在同一目录，另查早期与恢复集合。未模拟跨挂载点查找、脚本回退、并行启动、真实别名触发、SELinux 或硬件响应。
 
-[首轮依赖检查](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070)验证 Linux kmod 在隔离目录看到的依赖。它把正常启动所需文件合放进行核查，另外单独检查早期与恢复集合。它没有模拟 Android 跨挂载点查找、厂商 modprobe 的脚本回退、并行启动、真实别名触发、SELinux 或加载过程中固件和硬件的响应。生成分区包前，仍要核实 `msm_drm` 从早期环境向 vendor 阶段的交接、K8 与 WLAN 的原厂名称映射以及恢复脚本中的缺项。
+## 安装副本的占用
+
+[第一轮目录核对](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51925951665)发现原始编译文件带有大量调试信息。51928385623 的[离线测试](../tests/load_metadata.py)只对未签名的临时副本使用 `llvm-strip --strip-debug`，若输入已有模块签名标记则停止。检查副本没有遗留 .debug_ 或 .zdebug_ 节，逐节比对可分配节的内容、类型、标志、大小和对齐，再对照同批 Module.symvers、版本记录、模块名、别名及依赖重新验收。没有改变模块签名策略，也没有验证运行时重定位。
+
+[安装文件表](integration-layout.csv)中 `build_` 字段记录编译文件，`bytes` 和 `sha256` 记录安装副本。`ordinal` 在各自环境的清单或显式请求内计数。下表单位为字节。vendor 目录用 [mkfs.erofs](https://manpages.ubuntu.com/manpages/jammy/man1/mkfs.erofs.1.html) 的 LZ4HC 压缩模块与四份文本索引，经 [fsck.erofs](https://manpages.ubuntu.com/manpages/jammy/man1/fsck.erofs.1.html) 解码。早期和恢复只计各自模块子目录的 newc 归档。
+
+| 本机配置 | 内核 Image | vendor 原始模块 | vendor 安装副本 | vendor 目录 EROFS | 早期 gzip | 恢复 gzip |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [modular-6750](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623/job/160551576812) | 39,909,888 | 855,269,712 | 38,598,552 | 13,549,568 | 1,064,589 | 38,982 |
+| [builtin-6750](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623/job/160551576815) | 41,923,072 | 810,023,240 | 34,189,952 | 11,792,384 | 无 | 38,983 |
+
+51928385623 这一轮模块版常规目录有 106 份文件，104 份进入 modules.load，另有显示副本与延后处理的 cnss2。内置版有 101 份，100 份进入清单，另有 cnss2。两种配置的恢复目录均有 6 份。QCA6490 对照还把 wlan 列入延后组。本机两个配置的内核均内置 UFS 控制器与 PHY、initrd 解压、设备映射、dm-verity、快照及 EROFS 支持。
+
+上述测量仅覆盖模块目录，不能推算分区余量。后续脚本改用显式分组，批量请求数与本表所属批次不同，见[成套验收](assembly.md#启动时分别加载什么)。
 
 ## 设备树与启动限制
 
-工作流直接使用 `fdtoverlay` 将本次构建的 yupik.dtb 与 zijin-sm7325-overlay.dtbo 合并，[核验程序](../tests/board.py)逐级检查父节点状态、UFS 控制器到 PHY 的引用、无线芯片、手指触控和指纹设备、两颗功放、红外、闪光灯以及充电散热映射。原厂对照来自校验过的 vendor_boot 中的基础树索引 7 和 dtbo.img 索引 8。两份索引从 0 起算。dtbo.img 的 SHA-256 为 `3eda69942e20bceff4c62041681869b850993a9a61cd985bbc3f44a63aebedcd`，与 0.12.0 的目标摘要一致。
+原厂 vendor_boot 中拼接了 10 份基础树。按根节点 compatible、qcom,msm-id、qcom,board-id 和存在时的 xiaomi,board-id 比较，基础树只有索引 7 与新版一致，覆盖树只有索引 8 与新版一致。索引从 0 起算。37 个表项的 id 和 rev 都是 0，单靠这两个字段无法选板。使用 [libfdt 1.6.1](https://github.com/dgibson/dtc/tree/b6910bec11614980a21e46fbccc35934b671bd81/libfdt) 合并后执行[板级检查](../tests/board.py)。本地复核使用同基线归档中的基础树，并在内存中对归档覆盖树应用红外 compatible 字符串变更后再比对。两份输入和最终合并结果的 SHA-256 均与 51928385623 的四组 CI 记录一致。
 
-两边都存在 K9E 面板，默认引用却是模拟面板。启动加载器仍需给出正确的主屏名称，[显示探测代码](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/display/msm/dsi/dsi_display.c#L6173-L6191)才会选中正确节点。离线合并不能证明启动时机、供电时序或实际选择，报告固定保留 `boot_panel_selection_verified=false`。
+| 基础树 / 覆盖树 | 合并字节数 | 节点 | 60 / 120 Hz 各自的点亮指令数 | 60 / 120 Hz 退出低功耗指令数 |
+| --- | ---: | ---: | --- | --- |
+| 原厂 / 原厂 | 677,684 | 3,705 | 93 / 93 | 4 / 5 |
+| 原厂 / 新版 | 675,980 | 3,705 | 70 / 70 | 7 / 8 |
+| 新版 / 原厂 | 683,027 | 3,730 | 93 / 93 | 4 / 5 |
+| 新版 / 新版 | 681,323 | 3,730 | 70 / 70 | 7 / 8 |
+
+四组均通过板级连接检查。切换覆盖树会改变 [K9E 面板指令和属性](display.md#面板身份与证据)。[本地配套镜像](assembly.md#主屏充电和存储)在新版基础树上恢复原厂启动参数并保留原厂覆盖树，表中为早期交叉复核结果。
+
+新版基础树在 `0xa9000000` 声明 2 MiB 的 ramoops。合并树中 reserved-memory 的固定 reg 范围未见重叠，未覆盖引导阶段新增保留区。默认主屏仍为模拟屏，[显示探测](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/display/msm/dsi/dsi_display.c#L6173-L6191)依赖启动加载器传入面板名。报告保留 `boot_panel_selection_verified=false`。实际选屏、内存布局和故障日志可用性仍未知。
