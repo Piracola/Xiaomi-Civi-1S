@@ -187,6 +187,11 @@ static int wait_frame(struct dsi_panel *p, int event) {
     if (cancel) p->fod_hbm_requested = false;
     return event == wait_error ? -ETIMEDOUT : 0;
 }
+static int doze_events;
+static void k9e_doze_event(struct dsi_panel *p) {
+    assert(p->panel_lock && p->doze_mode_active == p->doze_mode_requested);
+    doze_events++;
+}
 static int dsi_panel_tx_cmd_set(struct dsi_panel *p, enum dsi_cmd_set_type type) {
     assert(p->panel_lock);
     ++transfers;
@@ -242,6 +247,8 @@ int main(void) {
     assert(!strcmp(text, "panel_name=mdss_dsi_k9e_42_02_0a_dsc_cmd\n"));
     display.name = "other_panel";
     assert(panel_info_show(display.dev, NULL, text) > 0 && !strcmp(text, "panel_name=other_panel\n"));
+    mode.timing.refresh_rate = 0;
+    assert(dynamic_fps_show(display.dev, NULL, text) == 5 && !strcmp(text, "null\n"));
     mode.timing.refresh_rate = 60;
     assert(dynamic_fps_show(display.dev, NULL, text) == 3 && !strcmp(text, "60\n"));
     mode.timing.refresh_rate = 120;
@@ -383,7 +390,9 @@ int main(void) {
     assert(!dsi_panel_update_cmd_reg51(&p, last, 0x1000) && restore[1] == 0xf && restore[2] == 0xff);
     assert(!dsi_panel_update_cmd_reg51(&p, last, 0) && !restore[1] && !restore[2]);
     p.bl_config.real_bl_level = 20;
+    int first_doze = doze_events;
     assert(!request_doze(&p, true) && p.doze_mode_active == DSI_DOZE_MODE_LP_LBM);
+    assert(doze_events == first_doze + 1);
     assert(last == DSI_CMD_SET_MI_DOZE_LBM);
     p.fod_hbm_requested = true;
     sde_connector_fod_pre_kickoff(&conn);

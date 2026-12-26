@@ -1,0 +1,195 @@
+diff --git a/techpack/display/msm/Makefile b/techpack/display/msm/Makefile
+--- a/techpack/display/msm/Makefile
++++ b/techpack/display/msm/Makefile
+@@ -143,7 +143,8 @@
+ 
+ msm_drm-$(CONFIG_DRM_MSM) += \
+ 	mi_disp/mi_disp_notifier.o \
+-	mi_disp/mi_dsi_display.o
++	mi_disp/mi_dsi_display.o \
++	mi_disp/k9e_display.o
+ 
+ msm_drm-$(CONFIG_MSM_SDE_ROTATOR) += ../rotator/sde_rotator_dev.o \
+ 	../rotator/sde_rotator_core.o \
+diff --git a/techpack/display/msm/sde/sde_connector.c b/techpack/display/msm/sde/sde_connector.c
+--- a/techpack/display/msm/sde/sde_connector.c
++++ b/techpack/display/msm/sde/sde_connector.c
+@@ -16,6 +16,7 @@
+ #include <linux/string.h>
+ #include "dsi_drm.h"
+ #include "dsi_display.h"
++#include "k9e_display.h"
+ #include "dp_panel.h"
+ #include "sde_crtc.h"
+ #include "sde_rm.h"
+@@ -194,6 +195,8 @@
+ 		}
+ 		rc = c_conn->ops.set_backlight(&c_conn->base,
+ 				c_conn->display, bl_lvl);
++		if (!rc && c_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
++			k9e_backlight_event(c_conn->display, brightness);
+ 		*unset_bl_level = 0;
+ 	}
+ 
+@@ -1220,6 +1223,8 @@
+ 	}
+ 
+ 	c_conn = to_sde_connector(connector);
++	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
++		k9e_display_unbind(c_conn->display);
+ 
+ 	if (c_conn->sysfs_dev)
+ 		device_unregister(c_conn->sysfs_dev);
+@@ -3300,6 +3305,9 @@
+ 	INIT_DELAYED_WORK(&c_conn->status_work,
+ 			sde_connector_check_status_work);
+ 
++	if (connector_type == DRM_MODE_CONNECTOR_DSI && c_conn->cdev)
++		k9e_display_bind(c_conn->display);
++
+ 	return &c_conn->base;
+ 
+ error_destroy_property:
+diff --git a/techpack/display/msm/dsi/dsi_display.c b/techpack/display/msm/dsi/dsi_display.c
+--- a/techpack/display/msm/dsi/dsi_display.c
++++ b/techpack/display/msm/dsi/dsi_display.c
+@@ -15,6 +15,7 @@
+ #include "sde_connector.h"
+ #include "msm_mmu.h"
+ #include "dsi_display.h"
++#include "k9e_display.h"
+ #include "dsi_panel.h"
+ #include "dsi_ctrl.h"
+ #include "dsi_ctrl_hw.h"
+@@ -1301,6 +1302,8 @@
+ 		}
+ 		break;
+ 	case SDE_MODE_DPMS_OFF:
++		k9e_power_event(display, power_mode);
++		return rc;
+ 	default:
+ 		return rc;
+ 	}
+@@ -1309,8 +1312,10 @@
+ 	DSI_DEBUG("Power mode transition from %d to %d %s",
+ 			display->panel->power_mode, power_mode,
+ 			rc ? "failed" : "successful");
+-	if (!rc)
++	if (!rc) {
+ 		display->panel->power_mode = power_mode;
++		k9e_power_event(display, power_mode);
++	}
+ 
+ 	return rc;
+ }
+@@ -5693,8 +5698,8 @@
+ 
+ 	mutex_lock(&display->display_lock);
+ 	cur_mode = display->panel->cur_mode;
+-	if (cur_mode) {
+-		*fps =  cur_mode->timing.refresh_rate;
++	if (cur_mode && cur_mode->timing.refresh_rate) {
++		*fps = cur_mode->timing.refresh_rate;
+ 	} else {
+ 		ret = -EINVAL;
+ 	}
+@@ -6049,6 +6054,7 @@
+ 	if (!display || (!display->panel_node && !display->fw))
+ 		return;
+ 
++	k9e_display_unbind(display);
+ 	dsi_mi_display_deinit(display);
+ 	mutex_lock(&display->display_lock);
+ 
+@@ -7719,6 +7725,7 @@
+ 	}
+ 
+ 	memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
++	k9e_fps_event(display, timing.refresh_rate);
+ error:
+ 	mutex_unlock(&display->display_lock);
+ 	return rc;
+diff --git a/techpack/display/msm/dsi/dsi_panel.c b/techpack/display/msm/dsi/dsi_panel.c
+--- a/techpack/display/msm/dsi/dsi_panel.c
++++ b/techpack/display/msm/dsi/dsi_panel.c
+@@ -14,6 +14,7 @@
+ #include "dsi_panel.h"
+ #include "k9e_alpha_table.h"
+ #include "dsi_display.h"
++#include "k9e_display.h"
+ #include "dsi_ctrl_hw.h"
+ #include "dsi_parser.h"
+ #include "sde_dbg.h"
+@@ -694,6 +695,7 @@
+ 	if (atomic_read(&panel->esd_recovery_pending))
+ 		return -EAGAIN;
+ 	panel->doze_mode_active = panel->doze_mode_requested;
++	k9e_doze_event(panel);
+ 	return 0;
+ }
+ 
+@@ -1001,7 +1003,13 @@
+ 		rc = backlight_device_set_brightness(bl->raw_bd, bl_lvl);
+ 		break;
+ 	case DSI_BACKLIGHT_DCS:
++		if (panel->k9e_alpha.valid &&
++		    atomic_read(&panel->esd_recovery_pending))
++			return -EAGAIN;
+ 		rc = dsi_panel_update_backlight(panel, bl_lvl);
++		if (rc >= 0 && panel->k9e_alpha.valid &&
++		    atomic_read(&panel->esd_recovery_pending))
++			rc = -EAGAIN;
+ 		break;
+ 	case DSI_BACKLIGHT_EXTERNAL:
+ 		break;
+diff --git a/drivers/thermal/thermal_sysfs.c b/drivers/thermal/thermal_sysfs.c
+--- a/drivers/thermal/thermal_sysfs.c
++++ b/drivers/thermal/thermal_sysfs.c
+@@ -899,11 +899,22 @@
+ 	long state;
+ 	struct thermal_instance *instance = NULL;
+ 
+-	if (sscanf(buf, "%ld\n", &state) != 1)
+-		return -EINVAL;
+-
+-	if (state < 0)
+-		return -EINVAL;
++	/* Reject malformed clone limits before persisting the QTI target. */
++	if (!strcmp(cdev->type, "brightness0-clone")) {
++		unsigned long limit;
++		int rc;
++
++		rc = kstrtol(buf, 10, &state);
++		if (rc)
++			return rc;
++		rc = cdev->ops->get_max_state(cdev, &limit);
++		if (rc)
++			return rc;
++		if (state < 0 || state > limit)
++			return -EINVAL;
++	} else if (sscanf(buf, "%ld\n", &state) != 1 || state < 0) {
++		return -EINVAL;
++	}
+ 
+ 	mutex_lock(&cdev->lock);
+ 	instance = list_first_entry(&cdev->thermal_instances,
+@@ -1204,6 +1215,19 @@
+ 
+ void thermal_cooling_device_setup_sysfs(struct thermal_cooling_device *cdev)
+ {
++	/*
++	 * A 4096-level clone would allocate a 64 MiB transition matrix.
++	 * Its per-state text cannot fit in a sysfs page either. Keep all
++	 * cooling controls, without mutating other devices' stats groups.
++	 */
++	static const struct attribute_group *clone_groups[] = {
++		&cooling_device_attr_group, NULL,
++	};
++
++	if (!strcmp(cdev->type, "brightness0-clone")) {
++		cdev->device.groups = clone_groups;
++		return;
++	}
+ 	cooling_device_stats_setup(cdev);
+ 	cdev->device.groups = cooling_device_attr_groups;
+ }

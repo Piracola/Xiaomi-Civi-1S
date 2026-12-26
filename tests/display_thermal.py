@@ -78,7 +78,11 @@ struct sde_kms { int locked; };
 struct sde_vm_ops { bool (*vm_owns_hw)(struct sde_kms *); };
 static struct sde_kms kms;
 static struct sde_vm_ops vm;
-static int writes, level, frames, notify;
+static int writes, level, frames, notify, feature_bl = -1;
+static void k9e_backlight_event(void *display, u32 value) {
+    assert(display && kms.locked && writes);
+    feature_bl = value;
+}
 static int write_level(struct drm_connector *c, void *d, u32 val) {
     assert(kms.locked && c && d);
     writes++;
@@ -147,8 +151,9 @@ int main(void) {
     }
     c.thermal_max_brightness = 1;
     assert(!sde_backlight_device_update_status(&b) && level == 3 && notify == 1);
+    assert(feature_bl == 1);
     sde_connector_helper_bridge_disable(&c.base);
-    assert(!level && !panel.bl_config.allow_bl_update);
+    assert(!level && !panel.bl_config.allow_bl_update && !feature_bl);
     b.props.power = b.props.state = 0;
     panel.bl_config.brightness_max_level = 1;
     assert(sde_backlight_device_update_status(&b) == -EINVAL);
@@ -164,6 +169,7 @@ int main(void) {
     assert(!sde_backlight_device_update_status(&b) && c.unset_bl_level == 2048);
     sde_connector_helper_bridge_enable(&c.base);
     assert(frames == 1 && level == 2048 && notify == 128 && !c.unset_bl_level);
+    assert(!feature_bl);
     vm.vm_owns_hw = no_access;
     int before = writes;
     assert(!sde_backlight_device_update_status(&b) && writes == before && !kms.locked);

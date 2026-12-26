@@ -1,0 +1,562 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* K9E primary panel. The UAPI is from Xiaomi's zijin-s-oss release. */
+#include <linux/cdev.h>
+#include <linux/fs.h>
+#include <linux/kfifo.h>
+#include <linux/poll.h>
+#include <linux/slab.h>
+#include <linux/thermal.h>
+#include <linux/uaccess.h>
+
+#include "dsi_display.h"
+#include "k9e_display.h"
+#include "k9e_uapi.h"
+
+#define K9E_MAX_CLONE 4095U
+
+struct k9e_record {
+	struct disp_event header;
+	u32 value;
+};
+
+struct k9e_reader {
+	struct list_head link;
+	wait_queue_head_t wait;
+	struct mutex read_lock;
+	DECLARE_KFIFO(events, struct k9e_record, 256);
+	unsigned long mask;
+	bool dead;
+	bool overflow;
+};
+
+/*
+ * Only the primary connector owns these endpoints. Bind/unbind serialize
+ * resource ownership. Queries pin the display under access, without taking
+ * that lock during user copies. Event producers can hold panel/display locks
+ * and only take events_lock. Old descriptors never migrate to a new panel.
+ */
+static DEFINE_MUTEX(lifecycle_lock);
+static DEFINE_MUTEX(access_lock);
+static DEFINE_SPINLOCK(events_lock);
+static LIST_HEAD(readers);
+static struct dsi_display *primary;
+static struct cdev *feature;
+static struct thermal_cooling_device *cooler;
+static u32 clone_value;
+static unsigned long cooling_state;
+static char panel_name[128];
+
+static int doze_value(enum dsi_doze_mode_type mode)
+{
+	switch (mode) {
+	case DSI_DOZE_MODE_NOLP:
+		return DOZE_TO_NORMAL;
+	case DSI_DOZE_MODE_LP_HBM:
+		return DOZE_BRIGHTNESS_HBM;
+	case DSI_DOZE_MODE_LP_LBM:
+		return DOZE_BRIGHTNESS_LBM;
+	default:
+		return -ENODATA;
+	}
+}
+
+static int subscribe(struct k9e_reader *reader, const struct disp_event_req *req,
+		     bool enable)
+{
+	unsigned long flags;
+
+	if (req->base.disp_id != MI_DISP_PRIMARY)
+		return -EINVAL;
+	switch (req->type) {
+	case MI_DISP_EVENT_POWER:
+	case MI_DISP_EVENT_BACKLIGHT:
+	case MI_DISP_EVENT_FPS:
+	case MI_DISP_EVENT_DOZE:
+	case MI_DISP_EVENT_BRIGHTNESS_CLONE:
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	spin_lock_irqsave(&events_lock, flags);
+	if (reader->dead) {
+		spin_unlock_irqrestore(&events_lock, flags);
+		return -ENODEV;
+	}
+	if (enable)
+		reader->mask |= BIT(req->type);
+	else
+		reader->mask &= ~BIT(req->type);
+	spin_unlock_irqrestore(&events_lock, flags);
+	return 0;
+}
+
+static void emit_locked(u32 type, u32 value)
+{
+	struct k9e_reader *reader;
+	struct k9e_record event = {
+		.header = { .disp_id = MI_DISP_PRIMARY, .type = type,
+			    .length = sizeof(event) },
+		.value = value,
+	};
+
+	list_for_each_entry(reader, &readers, link) {
+		if (!(reader->mask & BIT(type)))
+			continue;
+		if (!kfifo_put(&reader->events, event))
+			WRITE_ONCE(reader->overflow, true);
+		wake_up_interruptible(&reader->wait);
+	}
+}
+
+static void display_event(struct dsi_display *display, u32 type, u32 value)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&events_lock, flags);
+	if (display && primary == display)
+		emit_locked(type, value);
+	spin_unlock_irqrestore(&events_lock, flags);
+}
+
+void k9e_backlight_event(struct dsi_display *display, u32 value)
+{
+	/* Accepted UI level after the SDE cap, not a luminance measurement. */
+	if (display && display->panel &&
+	    !atomic_read(&display->panel->esd_recovery_pending))
+		display_event(display, MI_DISP_EVENT_BACKLIGHT, value);
+}
+
+void k9e_power_event(struct dsi_display *display, u32 value)
+{
+	display_event(display, MI_DISP_EVENT_POWER, value);
+}
+
+void k9e_fps_event(struct dsi_display *display, u32 value)
+{
+	display_event(display, MI_DISP_EVENT_FPS, value);
+}
+
+void k9e_doze_event(struct dsi_panel *panel)
+{
+	unsigned long flags;
+	int value = doze_value(panel->doze_mode_active);
+
+	spin_lock_irqsave(&events_lock, flags);
+	if (primary && primary->panel == panel && value >= 0)
+		emit_locked(MI_DISP_EVENT_DOZE, value);
+	spin_unlock_irqrestore(&events_lock, flags);
+}
+
+static int feature_open(struct inode *inode, struct file *file)
+{
+	struct k9e_reader *reader;
+	unsigned long flags;
+
+	reader = kzalloc(sizeof(*reader), GFP_KERNEL_ACCOUNT);
+	if (!reader)
+		return -ENOMEM;
+	init_waitqueue_head(&reader->wait);
+	mutex_init(&reader->read_lock);
+	INIT_KFIFO(reader->events);
+	spin_lock_irqsave(&events_lock, flags);
+	if (!primary || inode->i_cdev != feature) {
+		spin_unlock_irqrestore(&events_lock, flags);
+		kfree(reader);
+		return -ENODEV;
+	}
+	list_add_tail(&reader->link, &readers);
+	file->private_data = reader;
+	spin_unlock_irqrestore(&events_lock, flags);
+	return nonseekable_open(inode, file);
+}
+
+static int feature_release(struct inode *inode, struct file *file)
+{
+	struct k9e_reader *reader = file->private_data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&events_lock, flags);
+	list_del_init(&reader->link);
+	spin_unlock_irqrestore(&events_lock, flags);
+	kfree(reader);
+	return 0;
+}
+
+static __poll_t feature_ready(struct k9e_reader *reader)
+{
+	__poll_t mask = 0;
+
+	if (READ_ONCE(reader->dead))
+		return EPOLLHUP | EPOLLERR;
+	if (READ_ONCE(reader->overflow))
+		mask |= EPOLLERR;
+	if (!kfifo_is_empty(&reader->events))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	return mask;
+}
+
+static __poll_t feature_poll(struct file *file, poll_table *wait)
+{
+	struct k9e_reader *reader = file->private_data;
+
+	poll_wait(file, &reader->wait, wait);
+	return feature_ready(reader);
+}
+
+static ssize_t feature_read(struct file *file, char __user *buf, size_t size,
+			    loff_t *offset)
+{
+	struct k9e_reader *reader = file->private_data;
+	struct k9e_record event;
+	unsigned long flags;
+	ssize_t copied = 0;
+	int rc;
+
+	if (!size)
+		return 0;
+	if (size < sizeof(event))
+		return -EMSGSIZE;
+	size = min_t(size_t, size, sizeof(event) * kfifo_size(&reader->events));
+retry:
+	rc = mutex_lock_interruptible(&reader->read_lock);
+	if (rc)
+		return rc;
+	while (size - copied >= sizeof(event)) {
+		rc = 0;
+		spin_lock_irqsave(&events_lock, flags);
+		if (reader->dead) {
+			rc = -ENODEV;
+		} else if (reader->overflow) {
+			if (!copied)
+				WRITE_ONCE(reader->overflow, false);
+			rc = -EOVERFLOW;
+		} else if (!kfifo_peek(&reader->events, &event)) {
+			rc = -EAGAIN;
+		}
+		spin_unlock_irqrestore(&events_lock, flags);
+		if (rc)
+			break;
+		if (copy_to_user(buf + copied, &event, sizeof(event))) {
+			rc = -EFAULT;
+			break;
+		}
+		kfifo_skip(&reader->events);
+		copied += sizeof(event);
+	}
+	mutex_unlock(&reader->read_lock);
+	if (copied)
+		return copied;
+	if (rc == -EOVERFLOW)
+		wake_up_interruptible(&reader->wait);
+	if (rc != -EAGAIN || file->f_flags & O_NONBLOCK)
+		return rc;
+	rc = wait_event_interruptible(reader->wait, feature_ready(reader));
+	if (rc)
+		return rc;
+	goto retry;
+}
+
+static int current_doze(struct dsi_display *display)
+{
+	struct dsi_panel *panel = display->panel;
+	int value;
+
+	mutex_lock(&panel->panel_lock);
+	if (!panel->panel_initialized || atomic_read(&panel->esd_recovery_pending) ||
+	    panel->fod_hbm_dirty || panel->fod_hbm_enabled ||
+	    panel->doze_mode_active != panel->doze_mode_requested)
+		value = -EAGAIN;
+	else
+		value = doze_value(panel->doze_mode_active);
+	mutex_unlock(&panel->panel_lock);
+	return value;
+}
+
+static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct k9e_reader *reader = file->private_data;
+	void __user *ptr = (void __user *)arg;
+	struct disp_event_req event;
+	struct disp_panel_info info;
+	struct disp_fps_info fps = {};
+	struct disp_doze_brightness_req doze = {};
+	char name[sizeof(panel_name)];
+	u32 len;
+	int rc = 0;
+
+	if (READ_ONCE(reader->dead))
+		return -ENODEV;
+	switch (cmd) {
+	case MI_DISP_IOCTL_REGISTER_EVENT:
+	case MI_DISP_IOCTL_DEREGISTER_EVENT:
+		if (copy_from_user(&event, ptr, sizeof(event)))
+			return -EFAULT;
+		return subscribe(reader, &event, cmd == MI_DISP_IOCTL_REGISTER_EVENT);
+	case MI_DISP_IOCTL_GET_PANEL_INFO:
+		if (copy_from_user(&info, ptr, sizeof(info)))
+			return -EFAULT;
+		if (info.base.disp_id != MI_DISP_PRIMARY)
+			return -EINVAL;
+		break;
+	case MI_DISP_IOCTL_GET_FPS:
+	case MI_DISP_IOCTL_GET_DOZE_BRIGHTNESS:
+		/* These _IOR requests have no display ID input. */
+		break;
+	default:
+		return -ENOTTY;
+	}
+
+	mutex_lock(&access_lock);
+	if (reader->dead || !primary) {
+		rc = -ENODEV;
+	} else if (cmd == MI_DISP_IOCTL_GET_PANEL_INFO) {
+		strscpy(name, panel_name, sizeof(name));
+	} else if (cmd == MI_DISP_IOCTL_GET_FPS) {
+		rc = dsi_display_get_fps(primary, &fps.fps);
+	} else {
+		rc = current_doze(primary);
+		if (rc >= 0) {
+			doze.doze_brightness = rc;
+			rc = 0;
+		}
+	}
+	mutex_unlock(&access_lock);
+	if (rc)
+		return rc;
+
+	if (cmd == MI_DISP_IOCTL_GET_FPS)
+		return copy_to_user(ptr, &fps, sizeof(fps)) ? -EFAULT : 0;
+	if (cmd == MI_DISP_IOCTL_GET_DOZE_BRIGHTNESS)
+		return copy_to_user(ptr, &doze, sizeof(doze)) ? -EFAULT : 0;
+
+	len = min_t(u32, info.info_len, strlen(name));
+	info.info_len = strlen(name);
+	if (info.info && len && copy_to_user(info.info, name, len))
+		return -EFAULT;
+	return copy_to_user(ptr, &info, sizeof(info)) ? -EFAULT : 0;
+}
+
+static const struct file_operations feature_ops = {
+	.owner = THIS_MODULE,
+	.open = feature_open,
+	.release = feature_release,
+	.read = feature_read,
+	.poll = feature_poll,
+	.unlocked_ioctl = feature_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
+	.llseek = no_llseek,
+};
+
+static ssize_t doze_brightness_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct dsi_display *display = dev_get_drvdata(dev);
+	int value = current_doze(display);
+
+	if (value < 0)
+		return value;
+	return sysfs_emit(buf, "%d\n", value);
+}
+static DEVICE_ATTR_RO(doze_brightness);
+
+static ssize_t max_brightness_clone_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", K9E_MAX_CLONE);
+}
+static DEVICE_ATTR_RO(max_brightness_clone);
+
+static ssize_t brightness_clone_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(clone_value));
+}
+
+static ssize_t brightness_clone_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	unsigned long flags;
+	u32 value;
+	int rc;
+
+	rc = kstrtou32(buf, 10, &value);
+	if (rc)
+		return rc;
+	if (value > K9E_MAX_CLONE)
+		return -ERANGE;
+	spin_lock_irqsave(&events_lock, flags);
+	if (!primary || primary != dev_get_drvdata(dev)) {
+		spin_unlock_irqrestore(&events_lock, flags);
+		return -ENODEV;
+	}
+	WRITE_ONCE(clone_value, value);
+	emit_locked(MI_DISP_EVENT_BRIGHTNESS_CLONE, value);
+	spin_unlock_irqrestore(&events_lock, flags);
+	return count;
+}
+static DEVICE_ATTR_RW(brightness_clone);
+
+static struct attribute *k9e_attrs[] = {
+	&dev_attr_doze_brightness.attr,
+	&dev_attr_brightness_clone.attr,
+	&dev_attr_max_brightness_clone.attr,
+	NULL,
+};
+static const struct attribute_group k9e_group = { .attrs = k9e_attrs };
+
+/* K9E uses userspace thermal dimming. The regular panel cap stays in SDE. */
+static int clone_max(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	*state = K9E_MAX_CLONE;
+	return 0;
+}
+
+static int clone_get(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	*state = READ_ONCE(cooling_state);
+	return 0;
+}
+
+static int clone_set(struct thermal_cooling_device *cdev, unsigned long state)
+{
+	if (state > K9E_MAX_CLONE)
+		return -EINVAL;
+	if (xchg(&cooling_state, state) != state)
+		sysfs_notify(&cdev->device.kobj, NULL, "cur_state");
+	return 0;
+}
+
+static struct thermal_cooling_device_ops clone_ops = {
+	.get_max_state = clone_max,
+	.get_cur_state = clone_get,
+	.set_cur_state = clone_set,
+};
+
+static int register_features(struct dsi_display *display, struct device_node *mdp)
+{
+	struct device *dev;
+	struct cdev *cdev;
+	const char *name;
+	dev_t number;
+	int rc;
+
+	name = strrchr(display->name, ',');
+	name = name ? name + 1 : display->name;
+	if (!*name || snprintf(panel_name, sizeof(panel_name),
+			       "panel_name=%s\n", name) >= sizeof(panel_name))
+		return -EINVAL;
+	rc = alloc_chrdev_region(&number, 0, 1, "disp_feature");
+	if (rc)
+		return rc;
+	cdev = cdev_alloc();
+	if (!cdev) {
+		rc = -ENOMEM;
+		goto free_number;
+	}
+	cdev->ops = &feature_ops;
+	cdev->owner = THIS_MODULE;
+	rc = cdev_add(cdev, number, 1);
+	if (rc) {
+		kobject_put(&cdev->kobj);
+		goto free_number;
+	}
+
+	/* MiCode initializes the permitted brightness to zero (maximum state). */
+	cooling_state = K9E_MAX_CLONE;
+	clone_value = 0;
+	cooler = thermal_of_cooling_device_register(mdp, "brightness0-clone",
+						    NULL, &clone_ops);
+	if (IS_ERR_OR_NULL(cooler)) {
+		rc = cooler ? PTR_ERR(cooler) : -ENODEV;
+		goto del_cdev;
+	}
+	dev = device_create(display->class, NULL, number, NULL, "disp_feature");
+	if (IS_ERR(dev)) {
+		rc = PTR_ERR(dev);
+		goto del_cooler;
+	}
+	rc = sysfs_create_group(&display->dev->kobj, &k9e_group);
+	if (rc)
+		goto del_dev;
+
+	mutex_lock(&access_lock);
+	spin_lock_irq(&events_lock);
+	feature = cdev;
+	primary = display;
+	spin_unlock_irq(&events_lock);
+	mutex_unlock(&access_lock);
+	return 0;
+
+del_dev:
+	device_destroy(display->class, number);
+del_cooler:
+	thermal_cooling_device_unregister(cooler);
+del_cdev:
+	cdev_del(cdev);
+free_number:
+	unregister_chrdev_region(number, 1);
+	return rc;
+}
+
+void k9e_display_bind(struct dsi_display *display)
+{
+	struct device_node *node, *mdp;
+	u32 max_clone, cells;
+	int rc;
+
+	BUILD_BUG_ON(sizeof(struct k9e_record) != sizeof(struct disp_event_resp) + 4);
+	if (!display || !display->class || !display->dev || !display->panel ||
+	    !display->drm_dev || !display->drm_dev->dev || display->fw ||
+	    !display->name || display->trusted_vm_env ||
+	    display->display_selection_type != DSI_PRIMARY ||
+	    !display->panel->k9e_alpha.valid)
+		return;
+	node = display->panel_node;
+	mdp = display->drm_dev->dev->of_node;
+	if (!node || !mdp || of_property_read_u32(mdp, "#cooling-cells", &cells) ||
+	    cells != 2 || !of_property_read_bool(node, "mi,thermal-dimming-flag") ||
+	    of_property_read_bool(node, "mi,step-hbm-flag") ||
+	    of_property_read_u32(node, "mi,max-brightness-clone", &max_clone) ||
+	    max_clone != K9E_MAX_CLONE) {
+		pr_err("K9E: inconsistent display cooling description\n");
+		return;
+	}
+	mutex_lock(&lifecycle_lock);
+	rc = primary ? -EBUSY : register_features(display, mdp);
+	mutex_unlock(&lifecycle_lock);
+	if (rc)
+		pr_err("K9E: cannot register display features: %d\n", rc);
+}
+
+void k9e_display_unbind(struct dsi_display *display)
+{
+	struct k9e_reader *reader, *next;
+	dev_t number;
+
+	mutex_lock(&lifecycle_lock);
+	if (!display || primary != display) {
+		mutex_unlock(&lifecycle_lock);
+		return;
+	}
+	mutex_lock(&access_lock);
+	spin_lock_irq(&events_lock);
+	primary = NULL;
+	list_for_each_entry_safe(reader, next, &readers, link) {
+		list_del_init(&reader->link);
+		WRITE_ONCE(reader->dead, true);
+		wake_up_interruptible(&reader->wait);
+	}
+	spin_unlock_irq(&events_lock);
+	mutex_unlock(&access_lock);
+
+	number = feature->dev;
+	sysfs_remove_group(&display->dev->kobj, &k9e_group);
+	device_destroy(display->class, number);
+	thermal_cooling_device_unregister(cooler);
+	cdev_del(feature);
+	unregister_chrdev_region(number, 1);
+	mutex_unlock(&lifecycle_lock);
+}

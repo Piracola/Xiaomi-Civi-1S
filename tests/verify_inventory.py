@@ -306,6 +306,15 @@ def load_plan(modules, rows, recovery):
     require(extra == ["mmhardware_sysfs_dlkm"], ("changed provider set", extra))
     require(set(recovery) == set(targets("boot")) | set(extra), "recovery closure")
     require(set(recovery) <= set(normal), "missing recovery provider")
+    # A consumer can drop its imports while the stock list still puts its provider first.
+    for consumer, provider in (
+        ("leds_qti_flash", "qti_battery_charger_main"),
+        ("camera", "leds_qti_flash"),
+        ("wlan", "mi_cnss_statistic"),
+        ("wcd938x_dlkm", "mmhardware_sysfs_dlkm"),
+    ):
+        require(consumer in normal and provider in modules[consumer]["depends"],
+                (consumer, "missing direct dependency", provider))
     for sequence in (normal, recovery):
         done = set()
         for name in sequence:
@@ -313,9 +322,6 @@ def load_plan(modules, rows, recovery):
             require(name not in done and set(record["depends"] + record["pre"]) <= done,
                     ("order violation", name))
             done.add(name)
-    require(normal.index("qti_battery_charger_main") < normal.index("leds_qti_flash") <
-            normal.index("camera"), "camera/flash/power order")
-    require(normal.index("mi_cnss_statistic") < normal.index("wlan"), "WLAN statistics order")
     require(normal.index("bt_fm_slim") < normal.index("machine_dlkm"), "machine softdep")
     return dict(early=first, vendor_after_early=normal[len(first):], deferred=deferred,
                 recovery=recovery, added=extra, not_requested=sorted(set(modules) - set(normal)))

@@ -252,7 +252,7 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
     assert(dsi_panel_set_backlight(&p, 12) == -EIO && p.k9e_alpha.last_nonzero == 4095);
     bl_rc = 0;
     p.esd_recovery_pending = 1;
-    assert(!dsi_panel_set_backlight(&p, 12) && p.k9e_alpha.last_nonzero == 4095);
+    assert(dsi_panel_set_backlight(&p, 12) == -EAGAIN && p.k9e_alpha.last_nonzero == 4095);
 }
 int main(void) {
     assert(k9e_alpha_table[0] == 0 && k9e_alpha_table[20] == 487);
