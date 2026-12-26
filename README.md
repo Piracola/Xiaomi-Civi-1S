@@ -6,7 +6,9 @@
 
 [逐项进度](docs/driver-progress.csv) · [四组构建与摘要](docs/build-summary.csv) · [装载顺序](docs/load-plan.csv) · [风险与实机验证方案](docs/compatibility.md)
 
-[四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623)均通过模块目录和依赖的离线检查。本机模块版的 106 份常规模块及索引单独压缩后约占 12.9 MiB。主屏指令、脚本适配、完整分区容量和实际恢复能力仍待确认，详见[集成与回退评估](docs/integration.md)。
+[四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623)均通过模块目录和依赖的离线检查。本机模块版的 106 份常规模块及索引单独压缩后约占 12.9 MiB。这次测量只覆盖[模块目录](docs/integration.md)。
+
+**[完整配套验收](docs/assembly.md)仍限离线，暂不可刷。** 新的[四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51939362824)补上电池认证传输、回写限流和存储相关配置。本地模块版已重建 boot、vendor_boot、vendor 和测试清单，保留原厂 DTBO。签名匹配、实机接受和独立恢复需分别确认。版本和摘要见[分批记录](docs/assembly.csv)。
 
 ## 从哪里开始
 

@@ -1,6 +1,6 @@
 # WCN6750 模块版的镜像集成与回退评估
 
-**当前停在离线阶段。** 优先评估 `modular-6750`，保留 `builtin-6750` 对照早期探测。原厂 HyperOS 仍需运行自己的框架、服务和固件。只更换 boot 无法同步更新 vendor_boot 的早期显示、vendor 的常规模块与 dtbo 的板级配置。现有证据也无法证明能在这台手机上无写入地试跑整套组合。
+**本文记录早期的分目录测量。** 最新脚本、完整分区与验证范围见[配套验收](assembly.md)。 优先评估 `modular-6750`，保留 `builtin-6750` 对照早期探测。原厂 HyperOS 仍需运行自己的框架、服务和固件。只更换 boot 无法同步更新 vendor_boot 的早期显示、vendor 的常规模块与 dtbo 的板级配置。现有证据也无法证明能在这台手机上无写入地试跑整套组合。
 
 [本次四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623)对应 [4e3e770242](https://github.com/Piracola/Xiaomi-Civi-1S/commit/4e3e770242e6eba215df4958646e9eb0f44311759e83835b3dc24e6434b73c9c)。[集成摘要](integration-summary.csv)记录同批内核、设备树和模块索引摘要。[本机两种布局](integration-layout.csv)列出每个文件的位置、大小和哈希。`build_` 开头的字段对应原始编译文件，`bytes` 和 `sha256` 对应安装副本。`ordinal` 只在各自环境的清单或显式请求内计数。上一轮[逐驱动验收](compatibility.md)仍对应 51916861070，不同批次的内核版本串不同，不能交叉取文件。
 
@@ -42,7 +42,7 @@
 | [modular-6750](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623/job/160551576812) | 39,909,888 | 855,269,712 | 38,598,552 | 13,549,568 | 1,064,589 | 38,982 |
 | [builtin-6750](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623/job/160551576815) | 41,923,072 | 810,023,240 | 34,189,952 | 11,792,384 | 无 | 38,983 |
 
-模块版常规目录有 106 份文件，104 份进入 modules.load，另有显示副本与延后处理的 cnss2。内置版有 101 份，100 份进入清单，另有 cnss2。两种配置的恢复目录均有 6 份。QCA6490 对照还把 wlan 列入延后组。本机两个配置的内核均内置 UFS 控制器与 PHY、initrd 解压、设备映射、dm-verity、快照及 EROFS 支持。
+51928385623 这一轮模块版常规目录有 106 份文件，104 份进入 modules.load，另有显示副本与延后处理的 cnss2。内置版有 101 份，100 份进入清单，另有 cnss2。两种配置的恢复目录均有 6 份。QCA6490 对照还把 wlan 列入延后组。本机两个配置的内核均内置 UFS 控制器与 PHY、initrd 解压、设备映射、dm-verity、快照及 EROFS 支持。
 
 临时目录用 [mkfs.erofs](https://manpages.ubuntu.com/manpages/jammy/man1/mkfs.erofs.1.html) 的 LZ4HC 压缩，以 [fsck.erofs --extract](https://manpages.ubuntu.com/manpages/jammy/man1/fsck.erofs.1.html) 检查解码。启动盘子树通过归档后重新列出路径核对。两个候选的模块目录实测均小于原厂两套模块的文件数据占用。原厂数据不含目录开销，压缩布局也可能不同，不能把两者差值当作分区空余。完整启动盘、整份 vendor、文件权限和标签、哈希树、纠错区及对齐仍须一并验收。仅留诊断记录，不输出改装镜像。
 
