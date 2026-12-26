@@ -7,7 +7,7 @@
 | 原厂 5.4.274 的路径、请求和依赖 | [原厂分区](stock-sources.md) · [模块清单](stock-manifest.csv) |
 | [51916861070](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070) 隔离目录依赖模拟 | [驱动验收](compatibility.md) · [装载计划](load-plan.csv) |
 | [51928385623](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623) 分目录测量，提交 [4e3e770242](https://github.com/Piracola/Xiaomi-Civi-1S/commit/4e3e770242e6eba215df4958646e9eb0f44311759e83835b3dc24e6434b73c9c) | [集成摘要](integration-summary.csv) · [WCN6750 安装文件](integration-layout.csv) |
-| `0433615840` 本地配套镜像 | [适配后的启动脚本](assembly.md#启动时分别加载什么) · [分区验收](assembly.md#本地镜像的验收范围) · [恢复条件](assembly.md#恢复与实机准入) |
+| `aac5cf9557` 本地配套镜像 | [适配后的启动脚本](assembly.md#启动时分别加载什么) · [分区验收](assembly.md#本地镜像的验收范围) · [恢复条件](assembly.md#恢复与实机准入) |
 
 ## 启动阶段与文件位置
 
@@ -19,6 +19,10 @@
 | vendor_boot | 启动盘压缩后 1,865,625 字节，多 DTB 区 4,223,378 字节 | 早期 `/lib/modules` 放同批 msm_drm 和索引。原 45 个 GKI 候选已内置，移除旧 5.4-gki 目录。 |
 | vendor | EROFS 普通目录有 111 个模块，5.4-gki 有 230 个。fstab 指定早期挂载、逻辑分区、按槽选择并启用 AVB | 在 `/vendor/lib/modules` 建独立索引，保留同批 msm_drm 副本。 |
 | dtbo | 37 项，索引 8 为 zijin | 配套镜像保留原厂表，更新 vendor_boot 中的基础树。 |
+
+本批使用 [构建表](assembly.csv)中的 `5.4.302-qgki-modular-aac5cf9557-6750-local`。从最终 boot、vendor_boot 重新解出内核、6 个恢复模块和早期显示模块，逐份对照安装副本。早期与常规目录的 msm_drm 字节一致，恢复脚本中的 6 项依次满足直接依赖。
+
+按最终 vendor 回读摘要核对 106 个常规模块和 4 份索引，逐项读取模块版本和 `depends` 字段。统一连字符和下划线后，86 项直接依赖均能在 modules.dep 中找到。按早期显示、101 个批量请求和 4 个独立请求检查，所需模块均排在使用者之前。这只验证文件和请求顺序，实际加载与探测结果待实机核实。
 
 ### 跨目录的显示依赖
 
