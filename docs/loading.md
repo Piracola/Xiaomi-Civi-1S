@@ -2,6 +2,8 @@
 
 [原厂清单](stock-manifest.csv)记录了文件位置。两套 5.4.302 都是 qGKI，需使用同一次构建的内核、配套设备树和独立模块。目标仍是保留原厂 Android 和 HyperOS。此处仅给出离线依赖关系，未生成分区镜像、替换启动脚本或操作手机。
 
+后续[分目录核对与回退评估](integration.md)将早期目录、普通 vendor 和恢复环境分开，记录同批安装副本的实际大小与摘要。
+
 ## 原厂启动脚本的实际行为
 
 已从[小米 0.12.0 更新包](stock-sources.md)读取两个脚本，并确认以下公开 0.11.0 链接所指文件逐字节相同。
@@ -57,7 +59,7 @@ init.target.rc 第 40、86、87、270、271 行合计 34 个不同请求名，�
 
 例如 [WCN6750 内置版](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070/job/160514687111)在模拟请求 camera 时解析出 hwid → qti_battery_charger_main → leds_qti_flash → camera，请求 wlan 时解析出 hwid → mi_cnss_statistic → icnss2 → wlan。恢复图里 mmhardware_sysfs_dlkm 与 q6_pdr_dlkm 之间没有强制先后，两者都必须先于 apr_dlkm。计划列出一种有效顺序，独立分支可能有不同的有效排列。
 
-这一步验证 Linux kmod 在隔离目录看到的依赖。它把正常启动所需文件合放进行核查，另外单独检查早期与恢复集合。它没有模拟 Android 跨挂载点查找、厂商 modprobe 的脚本回退、并行启动、真实别名触发、SELinux 或加载过程中固件和硬件的响应。生成分区包前，仍要核实 `msm_drm` 从早期环境向 vendor 阶段的交接、K8 与 WLAN 的原厂名称映射以及恢复脚本中的缺项。
+[首轮依赖检查](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070)验证 Linux kmod 在隔离目录看到的依赖。它把正常启动所需文件合放进行核查，另外单独检查早期与恢复集合。它没有模拟 Android 跨挂载点查找、厂商 modprobe 的脚本回退、并行启动、真实别名触发、SELinux 或加载过程中固件和硬件的响应。生成分区包前，仍要核实 `msm_drm` 从早期环境向 vendor 阶段的交接、K8 与 WLAN 的原厂名称映射以及恢复脚本中的缺项。
 
 ## 设备树与启动限制
 

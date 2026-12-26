@@ -2,9 +2,11 @@
 
 本项目把 Xiaomi Civi 1S（K9E，SM7325）的普通硬件驱动移植到 5.4.302 qGKI 内核。B 方案保留原厂 HyperOS V816.0.12.0.ULPCNXM 的用户空间与固件，内核、设备树和独立驱动需要配套重建。
 
-**[本轮四组离线验证](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070)均通过。** 设备树指向 WCN6750。本机对应的两套配置分别生成 110 和 105 个独立模块。另两套使用 QCA6490 做源码对照。原厂清单的 392 个位置在四组结果的并集中均有编译或内置证据。实机启动、充电、屏下指纹等功能仍待验证。本仓库只发布源码、补丁和验收记录，没有可直接使用的手机镜像。
+**[四组驱动源码验证](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070)均通过。** 设备树指向 WCN6750。本机对应的两套配置分别生成 110 和 105 个独立模块。另两套使用 QCA6490 做源码对照。原厂清单的 392 个位置在四组结果的并集中均有编译或内置证据。实机启动、充电、屏下指纹等功能仍待验证。本仓库只发布源码、补丁和验收记录，没有可直接使用的手机镜像。
 
 [逐项进度](docs/driver-progress.csv) · [四组构建与摘要](docs/build-summary.csv) · [装载顺序](docs/load-plan.csv) · [风险与实机验证方案](docs/compatibility.md)
+
+[四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623)均通过模块目录和依赖的离线检查。本机模块版的 106 份常规模块及索引单独压缩后约占 12.9 MiB。主屏指令、脚本适配、完整分区容量和实际恢复能力仍待确认，详见[集成与回退评估](docs/integration.md)。
 
 ## 从哪里开始
 
