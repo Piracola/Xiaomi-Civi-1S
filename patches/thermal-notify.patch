@@ -1,0 +1,226 @@
+--- a/drivers/thermal/mi_thermal_interface.c
++++ b/drivers/thermal/mi_thermal_interface.c
+@@ -19,166 +19,118 @@
+ 
+ #include "thermal_core.h"
+ 
+-struct mi_thermal_device  {
+-	struct device *dev;
+-	struct class *class;
+-	struct attribute_group attrs;
+-	struct notifier_block psy_nb;
+-	int usb_online;
+-};
+-
+-static struct mi_thermal_device mi_thermal_dev;
+-
+-struct screen_monitor {
+-	struct notifier_block thermal_notifier;
+-	int screen_state;
+-};
+-struct screen_monitor sm;
++static int screen_state;
++static int usb_online;
+ 
+ static ssize_t thermal_screen_state_show(struct device *dev,
+ 		struct device_attribute *attr, char *buf)
+ {
+-	return snprintf(buf, PAGE_SIZE, "%d\n", sm.screen_state);
++	return sysfs_emit(buf, "%d\n", READ_ONCE(screen_state));
+ }
+ 
+-static DEVICE_ATTR(screen_state, 0664,
+-		thermal_screen_state_show, NULL);
++static DEVICE_ATTR(screen_state, 0664, thermal_screen_state_show, NULL);
+ 
+ static ssize_t thermal_usb_online_show(struct device *dev,
+ 		struct device_attribute *attr, char *buf)
+ {
+-	return snprintf(buf, PAGE_SIZE, "%d\n", mi_thermal_dev.usb_online);
++	return sysfs_emit(buf, "%d\n", READ_ONCE(usb_online));
+ }
+ 
+-static DEVICE_ATTR(usb_online, 0664,
+-		thermal_usb_online_show, NULL);
++static DEVICE_ATTR(usb_online, 0664, thermal_usb_online_show, NULL);
+ 
+-static struct attribute *mi_thermal_dev_attr_group[] = {
++static struct attribute *mi_thermal_attrs[] = {
+ 	&dev_attr_screen_state.attr,
+ 	&dev_attr_usb_online.attr,
+ 	NULL,
+ };
+ 
+-static const char *get_screen_state_name(int mode)
+-{
+-	switch (mode) {
+-	case MI_DISP_DPMS_ON:
+-		return "On";
+-	case MI_DISP_DPMS_LP1:
+-		return "Doze";
+-	case MI_DISP_DPMS_LP2:
+-		return "DozeSuspend";
+-	case MI_DISP_DPMS_POWERDOWN:
+-		return "Off";
+-	default:
+-		return "Unknown";
+-	}
+-}
++static const struct attribute_group mi_thermal_group = {
++	.attrs = mi_thermal_attrs,
++};
+ 
+ static int screen_state_for_thermal_callback(struct notifier_block *nb,
+ 		unsigned long val, void *data)
+ {
+-	struct mi_disp_notifier *evdata = data;
+-	unsigned int blank;
++	const struct mi_disp_notifier *event = data;
+ 
+-	if (val != MI_DISP_DPMS_EVENT || !evdata || !evdata->data)
+-		return 0;
++	if (val != MI_DISP_DPMS_EVENT || !event || !event->data ||
++	    event->disp_id != MI_DISPLAY_PRIMARY)
++		return NOTIFY_DONE;
+ 
+-	blank = *(int *)(evdata->data);
+-	switch (blank) {
++	switch (*(int *)event->data) {
+ 	case MI_DISP_DPMS_ON:
+-		sm.screen_state = 1;
++		WRITE_ONCE(screen_state, 1);
+ 		break;
+ 	case MI_DISP_DPMS_LP1:
+ 	case MI_DISP_DPMS_LP2:
+ 	case MI_DISP_DPMS_POWERDOWN:
+-		sm.screen_state = 0;
++		WRITE_ONCE(screen_state, 0);
+ 		break;
+ 	default:
+-		break;
++		return NOTIFY_DONE;
+ 	}
+ 
+-	pr_warn("%s: %s, sm.screen_state = %d\n", __func__, get_screen_state_name(blank),
+-			sm.screen_state);
+-	sysfs_notify(&mi_thermal_dev.dev->kobj, NULL, "screen_state");
+-
++	sysfs_notify(&thermal_message_dev.kobj, NULL, "screen_state");
+ 	return NOTIFY_OK;
+ }
+ 
+ static int usb_online_callback(struct notifier_block *nb,
+ 		unsigned long val, void *data)
+ {
+-	static struct power_supply *usb_psy;
+ 	struct power_supply *psy = data;
+-	union power_supply_propval ret = {0,};
+-	int err = 0;
++	union power_supply_propval online;
++	int ret;
+ 
+-	if (strcmp(psy->desc->name, "usb"))
+-		return NOTIFY_OK;
++	if (val != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc ||
++	    !psy->desc->name || strcmp(psy->desc->name, "usb"))
++		return NOTIFY_DONE;
+ 
+-	if (!usb_psy)
+-		usb_psy = power_supply_get_by_name("usb");
+-	if (usb_psy) {
+-		err = power_supply_get_property(usb_psy,
+-				POWER_SUPPLY_PROP_ONLINE, &ret);
+-		if (err) {
+-			pr_err("usb online read error:%d\n",err);
+-			return err;
+-		}
+-		mi_thermal_dev.usb_online = ret.intval;
+-		sysfs_notify(&mi_thermal_dev.dev->kobj, NULL, "usb_online");
++	/* changed_work owns psy until this blocking notification returns. */
++	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online);
++	if (ret) {
++		if (ret != -ENODEV && ret != -EAGAIN)
++			pr_err_ratelimited("Thermal: USB online read failed: %d\n", ret);
++		return NOTIFY_DONE;
+ 	}
+ 
++	WRITE_ONCE(usb_online, online.intval);
++	sysfs_notify(&thermal_message_dev.kobj, NULL, "usb_online");
+ 	return NOTIFY_OK;
+ }
+ 
+-static int create_thermal_message_node(void)
+-{
+-	int ret = 0;
+-	mi_thermal_dev.class = &thermal_class;
+-	mi_thermal_dev.dev = &thermal_message_dev;
+-	mi_thermal_dev.attrs.attrs = mi_thermal_dev_attr_group;
+-	ret = sysfs_create_group(&mi_thermal_dev.dev->kobj, &mi_thermal_dev.attrs);
+-	if (ret) {
+-		pr_err("%s ERROR: Cannot create sysfs structure!:%d\n", __func__, ret);
+-		ret = -ENODEV;
+-		return ret;
+-	}
+-	return ret;
+-}
++static struct notifier_block screen_nb = {
++	.notifier_call = screen_state_for_thermal_callback,
++};
+ 
+-static void destroy_thermal_message_node(void)
+-{
+-	sysfs_remove_group(&mi_thermal_dev.dev->kobj, &mi_thermal_dev.attrs);
+-	mi_thermal_dev.class = NULL;
+-	mi_thermal_dev.dev = NULL;
+-	mi_thermal_dev.attrs.attrs = NULL;
+-}
++static struct notifier_block usb_nb = {
++	.notifier_call = usb_online_callback,
++};
+ 
+ static int __init mi_thermal_interface_init(void)
+ {
+-	int ret = 0;
+-	if (create_thermal_message_node()){
+-		pr_warn("Thermal: create screen state failed\n");
+-	}
+-	sm.thermal_notifier.notifier_call = screen_state_for_thermal_callback;
+-	if (mi_disp_register_client(&sm.thermal_notifier) < 0) {
+-		pr_warn("Thermal: register screen state callback failed\n");
+-	}
+-	mi_thermal_dev.psy_nb.notifier_call = usb_online_callback;
+-	ret = power_supply_reg_notifier(&mi_thermal_dev.psy_nb);
+-	if (ret < 0) {
+-		pr_err("usb online notifier registration error. defer. err:%d\n",
+-			ret);
+-		ret = -EPROBE_DEFER;
+-	}
+-	return 0;
++	int ret;
++
++	ret = sysfs_create_group(&thermal_message_dev.kobj, &mi_thermal_group);
++	if (ret)
++		return ret;
++	ret = mi_disp_register_client(&screen_nb);
++	if (ret)
++		goto remove_group;
++	ret = power_supply_reg_notifier(&usb_nb);
++	if (!ret)
++		return 0;
++
++	mi_disp_unregister_client(&screen_nb);
++remove_group:
++	sysfs_remove_group(&thermal_message_dev.kobj, &mi_thermal_group);
++	return ret;
+ }
+ 
+ static void __exit mi_thermal_interface_exit(void)
+ {
+-	mi_disp_unregister_client(&sm.thermal_notifier);
+-	destroy_thermal_message_node();
++	power_supply_unreg_notifier(&usb_nb);
++	mi_disp_unregister_client(&screen_nb);
++	sysfs_remove_group(&thermal_message_dev.kobj, &mi_thermal_group);
+ }
+ 
+ module_init(mi_thermal_interface_init);

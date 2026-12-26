@@ -94,6 +94,12 @@ def inspect(stream, path, symbols, release):
     needed = {s.name for s in obj.get_section_by_name(".symtab").iter_symbols()
               if s["st_shndx"] == "SHN_UNDEF" and s["st_info"]["bind"] == "STB_GLOBAL"}
     require(needed <= imports.keys(), (name, "unversioned imports", needed - imports.keys()))
+    if name == "mi_thermal_interface":
+        require({"power_supply_get_property", "power_supply_reg_notifier",
+                 "power_supply_unreg_notifier", "mi_disp_register_client",
+                 "mi_disp_unregister_client", "sysfs_create_group", "sysfs_remove_group",
+                 "sysfs_notify", "thermal_message_dev"} <= needed and
+                "power_supply_get_by_name" not in needed, "thermal notification lifetime")
     owners = set()
     for sym, crc in imports.items():
         require(sym in symbols and symbols[sym][0] == crc, (name, sym, hex(crc)))
