@@ -51,6 +51,16 @@
 
 这些证据固定了本地原厂参考，无法证明手机现在接受的公钥、回滚索引、槽位和恢复条件。详见[配套验收](assembly.md#恢复与实机准入)。
 
+### 同版本线刷包复核
+
+[小米 Fastboot 包](https://cdnorg.d.miui.com/OS1.0.12.0.ULPCNXM/zijin_images_OS1.0.12.0.ULPCNXM_20250212.0000.00_14.0_cn_9001687e75.tgz)共 7,121,060,121 字节，SHA-256 为 `e1c36a7ff2f8176ef29344f1974ffa4dd1d4053e44f11b9c95853c9e6c665660`。已检查 gzip CRC，MD5 与[公开索引](https://mirom.ezbox.idv.tw/en/phone/zijin/)一致。归档包含 94 个文件。信任依据限于下述与签名 OTA 逐项核对的内容，未验证 TGZ 整包签名或额外文件的真实性。
+
+对照包中脚本的文件映射，从归档直接核对 22 项，用 Android 14 的 simg2img 和 lpunpack 从 super 提取 6 项。按大小和 SHA-256 比对，16 项原样一致，包括 boot、vendor_boot、dtbo、vbmeta、vbmeta_system 及全部 6 项逻辑分区。另 12 项只在比较时向 4 KiB 边界补零后与 OTA 一致，包括 aop、cpucp、devcfg、featenabler、hyp、keymaster、qupfw、shrm、tz、uefisecapp、xbl、xbl_config。没有改写原文件。
+
+线刷包的 super 展开后为 9,126,805,504 字节。按 [AOSP 动态分区格式](https://android.googlesource.com/platform/system/core/+/refs/tags/android-14.0.0_r1/fs_mgr/liblp/include/liblp/metadata_format.h)复核几何信息、元数据头和分区表摘要，3 份元数据内容一致，各自的备份也相符。它们描述同一个布局。6 项 A 槽逻辑分区合计 7,158,583,296 字节，B 槽对应项均为 0 字节。这个布局只属于线刷包。见[恢复限制](assembly.md#恢复与实机准入)。
+
+### 模块内容复核
+
 将完整 vendor 中的 341 份模块和两个加载清单再次逐项核对，另从两个启动盘复核 51 个位置，均与原清单相符。压缩前，普通 vendor 模块共 52,553,000 字节，GKI 模块共 70,526,424 字节。两组文件数据分别占 4,600 和 6,096 个 4 KiB 块，合计 43,810,816 字节，未计目录和索引。
 
 ## 判定规则
