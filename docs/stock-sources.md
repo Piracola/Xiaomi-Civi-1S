@@ -14,7 +14,7 @@
 
 ## 固定输入
 
-从[小米官方完整更新包](https://bn.d.miui.com/OS1.0.12.0.ULPCNXM/miui_ZIJIN_OS1.0.12.0.ULPCNXM_cac67dee4a_14.0.zip)按 HTTP Range 读取 ZIP 元数据及所需的 payload 分块。清单起点为 ZIP 文件偏移 3850，含签名区的元数据长度 214093 字节。解读分区表和写入区间后，按每个操作的 SHA-256 核对压缩数据，解压对应块，从 [EROFS](https://docs.kernel.org/filesystems/erofs.html) 读取目录、两个加载清单和全部 341 份 vendor 模块。仅按需读取，没有下载整包或重算整个 vendor 分区摘要。下表的分区目标值来自 payload 元数据，本地已有的两份启动盘也已逐字节计算摘要并比对。
+从[小米官方完整更新包](https://bn.d.miui.com/OS1.0.12.0.ULPCNXM/miui_ZIJIN_OS1.0.12.0.ULPCNXM_cac67dee4a_14.0.zip)按 HTTP Range 读取 ZIP 元数据及所需的 payload 分块。清单起点为 ZIP 文件偏移 3850，含签名区的元数据长度 214093 字节。解读分区表和写入区间后，按每个操作的 SHA-256 核对压缩数据，解压对应块，从 [EROFS](https://docs.kernel.org/filesystems/erofs.html) 读取目录、两个加载清单和全部 341 份 vendor 模块。初次建立清单时仅按需读取，完整 vendor 的后续复核见下文。下表的分区目标值来自 payload 元数据，本地已有的两份启动盘也已逐字节计算摘要并比对。
 
 | 输入 | SHA-256 |
 | --- | --- |
@@ -26,6 +26,20 @@
 | vendor 5.4-gki/modules.load | `17ee31f50bbdf1ba5d7c95d5f1ea416fccde90fa17005ef151a4271668bbc785` |
 
 [从 0.11.0 到 0.12.0 的官方差分包](https://bn.d.miui.com/OS1.0.12.0.ULPCNXM/miui-blockota-zijin-OS1.0.11.0.ULPCNXM-OS1.0.12.0.ULPCNXM-21f51b36c4-14.0.zip) SHA-256 为 `a2c9a59324f97116c0c0c8b70d995892fca5a6941d1f90f98f02d3c5fd4a9fa7`，其目标分区摘要与完整包一致。常规 111 份模块与[同机型公开样本](https://github.com/mseoje05-cell/civi1s/tree/dec45d95f5ca563cc1614532ea6d150a5be75807/vendor_modules)逐个摘要相同。对于[相邻版本公开 GKI 目录](https://github.com/gm-stuffs/xiaomi_zijin_dump/tree/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/lib/modules/5.4-gki)，230 个名称都相同，222 个位置的文件名有变化。229 个模块内容相同，GKI 的 `msm_drm.ko` 在目标版本多出 `vfree`、`vzalloc` 两条导入。以目标版本为准。
+
+### 集成复核
+
+本次离线集成评估另行补齐了完整 vendor 分区，未下载整份 ZIP。六份本地原厂参考的完整 SHA-256 均与目标分区表相符。除上表中的 boot、vendor_boot 和 vendor，下列三项也已复核。
+
+| 输入 | SHA-256 |
+| --- | --- |
+| dtbo | `3eda69942e20bceff4c62041681869b850993a9a61cd985bbc3f44a63aebedcd` |
+| vbmeta | `4aa243f0beb4d43f2ea9e49ee7b4eca5008d32ed0aac0152720986b00e7f44b4` |
+| vbmeta_system | `406a35417b43b87f3052485f4814ed61263e53fa317b88d7bf319e3bacc2f3ee` |
+
+按 [AVB 格式](https://android.googlesource.com/platform/external/avb/+/refs/heads/main/README.md)使用内嵌公钥验证了两个 vbmeta 文件的签名，并核对了主表至 vbmeta_system 的链式公钥。boot、vendor_boot、dtbo 按签名描述符复算的摘要均相符。vendor 完整长度 1,723,322,368 字节。[Android 14 avbtool](https://android.googlesource.com/platform/external/avb/+/refs/tags/android-14.0.0_r1/avbtool.py) 的哈希树验证对 1,679,269,888 字节数据复算根摘要，并核对了 13,230,080 字节的树。未独立检验纠错数据的纠错能力。这里仅证明参考文件内部一致，未从独立可信根验证整包签名、其余分区、设备信任锚或回滚索引。
+
+将完整 vendor 中的 341 份模块和两个加载清单再次逐项核对，另从两个启动盘复核 51 个位置，均与原清单相符。压缩前，普通 vendor 模块共 52,553,000 字节，GKI 模块共 70,526,424 字节。两组文件数据分别占 4,600 和 6,096 个 4 KiB 块，合计 43,810,816 字节，未计目录和索引。
 
 ## 判定规则
 

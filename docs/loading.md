@@ -21,6 +21,20 @@
 
 init.target.rc 第 40、86、87、270、271 行合计 34 个不同请求名，重复目录只计一次。四组新构建各有 30 个能按名称匹配独立模块，`cdsprm` 已内置。剩余 `tfa98xx_dlkm`、`qca_cld3_wlan`、`qca_cld3_qca6390` 均未匹配新文件或导出别名。其中后两项不能一律映射到本机 WLAN。原厂脚本跳过的名称与新文件 `wlan.ko` 不同，直接替换目录可能改变早期批量加载时机。脚本第 40 行也没有显式请求 K8 充电模块，仍须核对批量装载、依赖和服务侧使用的名称。
 
+## vendor 其他脚本的请求
+
+对 0.12.0 的 `/vendor/etc/init` 与 `/vendor/bin` 递归检查了 191 个普通文件，其中 157 个 .rc、34 个 .sh。以下只统计静态可见、明确指向 `/vendor/lib/modules` 的模块名，包括按属性触发的加载和卸载。同一名称跨目录、触发器重复时只算一次。公开链接中的相邻版本脚本均与目标版本逐字节相同。
+
+| 文件 | 额外请求 | 核对结果 |
+| --- | --- | --- |
+| [netmgrd.rc](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/netmgrd.rc#L16-L77) | rmnet_ctl、rmnet_core、rmnet_shs、rmnet_offload、rmnet_perf | 前四项有独立模块。原厂和新版清单均无 rmnet_perf。第 55 至 69 行按 `persist.vendor.data.perf_ko_load` 选择参数、装入或卸载，未证明本机会触发。 |
+| [exfat.rc](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/exfat.rc#L1-L2) | exfat | 原厂两个目录均有此文件。候选内核已内置 exFAT，改用候选目录后原脚本的 insmod 将找不到 exfat.ko，需随配置适配。 |
+| [slad.rc](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/slad.rc#L12-L14) | sla | 文件存在。还要核对 post-fs-data 请求与批量装载重叠时的结果。 |
+
+加上上文 init.target.rc 的 34 项，共 41 个不同名称。四组候选均有 35 项匹配独立模块、2 项有内置记录、4 项未按名称匹配。内置状态不能使原有 insmod 或 modprobe 命令自动成功。基线 [datarmnet-ext](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/datarmnet-ext/Makefile) 构建 offload 与 shs。rmnet_core 导出的若干 rmnet_perf 前缀符号不能证明存在同名独立驱动。先查实际触发条件和用户态需求，避免仅为补齐脚本名称引入另一平台的网络驱动。
+
+[旧平台视频](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/bin/init.qcom.class_core.sh#L201-L205)、[QCA6234](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/bin/qca6234-service.sh#L66-L72) 和[工厂 Wi-Fi 模式](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/vendor/etc/init/hw/init.qcom.rc#L690-L691) 的引用指向 `/system/lib/modules`，未计入上述数字。扫描没有覆盖所有可执行文件、运行时拼接的名称或其他分区。
+
 ## 可验证的依赖关系
 
 [Android 的早期模块装载机制](https://source.android.com/docs/core/architecture/kernel/kernel-module-support)依赖可见目录、加载清单与依赖表。新构建应重新生成匹配文件名和内核的依赖、别名和软依赖元数据。原厂脚本的路径、文件名、内部模块名要分别验证。下列结果均为离线约束。
