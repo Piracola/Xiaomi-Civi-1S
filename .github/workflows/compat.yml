@@ -68,7 +68,8 @@ jobs:
           set -euo pipefail
           for change in display-thermal embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 \
-                        panel panel-esd panel-alpha display-feature panel-icon panel-aod charger charger-display media; do
+                        panel panel-esd panel-alpha display-feature panel-icon panel-aod \
+                        charger charger-display charger-auth hyperos-io media; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 tests/display_thermal.py kernel
@@ -169,7 +170,9 @@ jobs:
             grep -Fx "CONFIG_$opt=m" out/.config
           done
           for opt in ARCH_KEEP_MEMBLOCK QCOM_SMEM MODVERSIONS NETFILTER POWER_RESET_MSM AKSYS_QRD_FF INPUT_FF_MEMLESS \
-                     SCSI_UFSHCD_QTI PROC_FS OF TREE_SRCU ZIJIN_K8_CHARGER BQ_FG_1S BQ_FUEL_GAUGE; do
+                     SCSI_UFSHCD_QTI PROC_FS OF TREE_SRCU ZIJIN_K8_CHARGER BQ_FG_1S BQ_FUEL_GAUGE \
+                     BQ_CLOUD_AUTHENTICATION BLK_WBT BLK_WBT_MQ ZRAM ZRAM_WRITEBACK TASK_DELAY_ACCT \
+                     NETFILTER_XT_MATCH_CONNBYTES; do
             grep -Fx "CONFIG_$opt=y" out/.config
           done
           cp out/.config report/zijin.config
@@ -186,6 +189,10 @@ jobs:
             techpack/display/ 2>&1 | tee report/candidates.log
           make -C kernel O="$PWD/out" -j"$(nproc)" Image modules 2>&1 | tee report/build.log
           make -C kernel O="$PWD/out" -j"$(nproc)" dtbs 2>&1 | tee report/dtbs.log
+          test -s out/block/blk-wbt.o
+          test -s out/kernel/delayacct.o
+          test -s out/net/netfilter/xt_connbytes.o
+          test -s out/drivers/block/zram/zram_drv.o
           test -s out/techpack/display/msm/mi_disp/k9e_display.o
           test -s out/techpack/display/msm/mi_disp/k9e_aod.o
           if grep -E '(k9e_(display|aod)|k8_capacity)\.[ch]:.*warning:' report/candidates.log report/build.log; then exit 1; fi

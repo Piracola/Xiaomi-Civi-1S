@@ -1,0 +1,16 @@
+--- a/arch/arm64/configs/vendor/zijin_QGKI.config
++++ b/arch/arm64/configs/vendor/zijin_QGKI.config
+@@ -3,6 +3,13 @@
+ #
+ # SPDX-License-Identifier: Apache-2.0
+ #
++
++# HyperOS storage and accounting interfaces
++CONFIG_BLK_WBT=y
++CONFIG_BLK_WBT_MQ=y
++CONFIG_ZRAM_WRITEBACK=y
++CONFIG_TASK_DELAY_ACCT=y
++CONFIG_NETFILTER_XT_MATCH_CONNBYTES=y
+ 
+ # Fingerprint
+ CONFIG_FINGERPRINT_GOODIX_FOD=m

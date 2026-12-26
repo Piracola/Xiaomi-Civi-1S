@@ -15,7 +15,7 @@ import tempfile
 from elftools.elf.elffile import ELFFile
 
 
-CONFIG = {"BQ_FG_1S", "BQ_FUEL_GAUGE", "BQ2597X", "ZIJIN_K8_CHARGER"}
+CONFIG = {"BQ_CLOUD_AUTHENTICATION", "BQ_FG_1S", "BQ_FUEL_GAUGE", "BQ2597X", "ZIJIN_K8_CHARGER"}
 OTHER_LAYOUTS = {"AI_RSOC_M20", "DUAL_FUEL_GAUGE", "MI_WIRELESS",
                  "RENOIR_FOR_BUILD", "VENUS_FOR_BUILD", "REDWOOD_FOR_BUILD"}
 EXPORT = "qti_battery_charger_get_prop"
@@ -31,7 +31,8 @@ FB_BLANK_STATE THERMAL_TEMP TYPEC_MODE NIGHT_CHARGING SMART_BATT FG1_QMAX FG1_RM
 FG1_FCC FG1_SOH FG1_FCC_SOH FG1_CYCLE FG1_FAST_CHARGE FG1_CURRENT_MAX FG1_VOL_MAX
 FG1_TSIM FG1_TAMBIENT FG1_TREMQ FG1_TFULLQ""".split()
 IDS = {name: i for i, name in enumerate(NAMES, 62)}
-IDS.update(dict(SHIPMODE_COUNT_RESET=94, SPORT_MODE=95, CELL1_VOLT=96,
+IDS.update(dict(SERVER_SN=91, SERVER_RESULT=92, ADSP_RESULT=93,
+                SHIPMODE_COUNT_RESET=94, SPORT_MODE=95, CELL1_VOLT=96,
                 CELL2_VOLT=97, FG_VENDOR_ID=98, LAST_NODE=99))
 
 
@@ -76,6 +77,10 @@ def host_check(kernel, opts):
                  "battery_psy_set_charge_current", "power_supply_read_temp"):
         body += re.search(r"^static (?:int|void) " + name + r"\(.*?^\}",
                           source, re.MULTILINE | re.DOTALL)[0] + "\n"
+    vendor = (path / "qti_battery_charger_xiaomi.c").read_text()
+    require("int rc = k8_read_server_sn(bcdev, test);" in vendor, "serial reader disconnected")
+    body += re.search(r"^static int k8_read_server_sn\(.*?^\}", vendor,
+                      re.MULTILINE | re.DOTALL)[0]
     parts = [*definitions, PRELUDE, get_struct(hdr, "psy_type"),
              get_struct(hdr, "battery_property_id"), get_struct(lib, "battery_charger_prop"),
              enum, get_struct(hdr, "battery_charger_req_msg"),
@@ -112,6 +117,10 @@ def check_elf(charger, flash, stock):
         data = charger.get_section(sym["st_shndx"]).data()
         mode, = struct.unpack_from("<H", data, sym["st_value"] + 8)
         require(mode == (0o644 if stock and key in READ_ONLY[:2] else 0o444), key)
+    for key, mode in (("server_sn", 0o444), ("server_result", 0o644), ("adsp_result", 0o444)):
+        sym = symbols["class_attr_" + key]
+        data = charger.get_section(sym["st_shndx"]).data()
+        require(struct.unpack_from("<H", data, sym["st_value"] + 8)[0] == mode, key)
     if not stock:
         return
     # The pinned ARM64 ELF has MOVZ Xn, #property_id, LSL #32 before the call.
@@ -139,12 +148,14 @@ def check_elf(charger, flash, stock):
         else:
             fn = aliases.get(name, name.lower())
             request[fn + "_show"] = value
-            if value in (64, 65, 67, 68, 69, 76, 77):
+            if value in (64, 65, 67, 68, 69, 76, 77, 92):
                 request[fn + "_store"] = value
     for name, value in request.items():
         fn = functions[name]
         start = fn["st_value"]
         end = start + fn["st_size"]
+        if name == "server_sn_show":
+            require(sum(start <= pos < end for pos in calls) == 8, "K8 serial word count")
         immediates = set()
         for pos in range(start, end, 4):
             word, = struct.unpack_from("<I", text, pos)
@@ -176,7 +187,7 @@ def main():
         require("CONFIG_LEDS_QTI_FLASH=m" in opts, "flash linkage")
         check_elf(module(args.out / "drivers/power/supply/qti_battery_charger_main.ko"),
                   module(args.out / "drivers/leds/leds-qti-flash.ko"), False)
-        results.update(read_only_nodes=len(READ_ONLY), flash_crc=hex(CRC))
+        results.update(read_only_nodes=len(READ_ONLY), auth_nodes=3, flash_crc=hex(CRC))
     if args.stock:
         results["stock_requests"] = check_elf(
             module(args.stock / "qti_battery_charger_main_k8.ko", CHARGER_SHA),
@@ -261,7 +272,9 @@ static int pmic_glink_write(struct battery_chg_dev *, void *, int);
 
 SCENARIOS = r"""
 enum { SUCCESS, SILENT, TRANSPORT_ERROR, DENIED, WRONG_ID, WRONG_OP, TRUNCATED,
-       WRONG_OWNER, LINK_DROP, QUIESCE };
+       WRONG_OWNER, WRONG_TYPE, LINK_DROP, QUIESCE, SERIAL, PARTIAL, RESET_DURING_SN,
+       RESET_BEFORE_TX };
+static unsigned int serial_words;
 static unsigned int scenario, calls;
 static struct battery_charger_resp_msg reply;
 static int pmic_glink_write(struct battery_chg_dev *dev, void *data, int len)
@@ -270,6 +283,11 @@ static int pmic_glink_write(struct battery_chg_dev *dev, void *data, int len)
     assert(dev->rw_lock && len == sizeof(*req));
     if (req->hdr.opcode == BC_XM_STATUS_SET && req->property_id == XM_PROP_FB_BLANK_STATE)
         assert(req->value == dev->blank_state);
+    if (scenario == RESET_BEFORE_TX) {
+        /* The link can cycle after request setup and before the wire send. */
+        battery_chg_state_cb(dev, PMIC_GLINK_STATE_DOWN);
+        battery_chg_state_cb(dev, PMIC_GLINK_STATE_UP);
+    }
     ++calls;
     reply = (struct battery_charger_resp_msg){
         .hdr = req->hdr, .property_id = req->property_id, .value = 459
@@ -282,6 +300,24 @@ static int pmic_glink_write(struct battery_chg_dev *dev, void *data, int len)
     case WRONG_OP: reply.hdr.opcode = BC_XM_STATUS_SET; break;
     case TRUNCATED: --len; break;
     case WRONG_OWNER: ++reply.hdr.owner; break;
+    case WRONG_TYPE: ++reply.hdr.type; break;
+    case SERIAL:
+    case PARTIAL:
+    case RESET_DURING_SN: {
+        int competing[8];
+        assert(req->hdr.opcode == BC_XM_STATUS_GET && req->property_id == XM_PROP_SERVER_SN);
+        assert(k8_read_server_sn(dev, competing) == -EBUSY);
+        reply.value = ++serial_words;
+        if (serial_words == 4) {
+            if (scenario == PARTIAL)
+                return -EIO;
+            if (scenario == RESET_DURING_SN) {
+                battery_chg_state_cb(dev, PMIC_GLINK_STATE_DOWN);
+                battery_chg_state_cb(dev, PMIC_GLINK_STATE_UP);
+            }
+        }
+        break;
+    }
     case LINK_DROP: dev->state = PMIC_GLINK_STATE_DOWN; break;
     case QUIESCE: k8_abort(dev, -ESHUTDOWN); return 0;
     }
@@ -322,12 +358,13 @@ int main(void)
     d.debug_battery_detected = d.block_tx = true;
     assert(read_property_id(&d, xm, id) == -EBUSY);
     d.block_tx = false;
-    for (scenario = WRONG_ID; scenario <= WRONG_OWNER; ++scenario) {
+    for (scenario = WRONG_ID; scenario <= WRONG_TYPE; ++scenario) {
         xm->prop[id] = 71;
         assert(read_property_id(&d, xm, id) == -ETIMEDOUT);
         unsigned int before = calls;
         assert(read_property_id(&d, xm, id) == -EAGAIN && calls == before);
         reply.hdr.owner = MSG_OWNER_BC;
+        reply.hdr.type = MSG_TYPE_REQ_RESP;
         reply.hdr.opcode = BC_XM_STATUS_GET;
         reply.property_id = id;
         assert(k8_handle_reply(&d, &reply, sizeof(reply)));
@@ -391,6 +428,50 @@ int main(void)
     now_ms += 5000;
     assert(power_supply_read_temp(&tzd, &temp) == -EREMOTEIO);
     assert(power_supply_read_temp(&tzd, &temp) == -EREMOTEIO);
+    int words[8];
+    unsigned int result = XM_PROP_SERVER_RESULT;
+    assert(write_property_id(&d, xm, XM_PROP_SERVER_SN, 0) == -EOPNOTSUPP);
+    assert(write_property_id(&d, xm, XM_PROP_ADSP_RESULT, 0) == -EOPNOTSUPP);
+    assert(write_property_id(&d, xm, result, 0) == -EREMOTEIO);
+    assert(read_property_id(&d, xm, XM_PROP_ADSP_RESULT) == -EREMOTEIO);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_DOWN);
+    before = calls;
+    assert(read_property_id(&d, xm, result) == -ENOTCONN);
+    assert(write_property_id(&d, xm, result, 0) == -ENOTCONN);
+    assert(k8_read_server_sn(&d, words) == -ENOTCONN && calls == before);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    scenario = WRONG_OP;
+    assert(read_property_id(&d, xm, result) == -ETIMEDOUT);
+    assert(read_property_id(&d, xm, result) == -EAGAIN);
+    reply.hdr.opcode = BC_XM_STATUS_GET;
+    assert(k8_handle_reply(&d, &reply, sizeof(reply)));
+    assert(!xm->prop[result]);
+    d.block_tx = true;
+    assert(k8_read_server_sn(&d, words) == -EBUSY && !d.k8.sn_uncertain);
+    d.block_tx = false;
+    scenario = PARTIAL;
+    assert(k8_read_server_sn(&d, words) == -EIO && serial_words == 4);
+    assert(k8_read_server_sn(&d, words) == -EAGAIN && serial_words == 4);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_DOWN);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    scenario = RESET_DURING_SN;
+    serial_words = 0;
+    assert(k8_read_server_sn(&d, words) == -ENOTCONN && serial_words == 4);
+    assert(k8_read_server_sn(&d, words) == -EAGAIN);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_DOWN);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    scenario = RESET_BEFORE_TX;
+    before = calls;
+    assert(k8_read_server_sn(&d, words) == -ENOTCONN && calls == before + 1);
+    assert(k8_read_server_sn(&d, words) == -EAGAIN && calls == before + 1);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_DOWN);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    scenario = SERIAL;
+    serial_words = 0;
+    assert(!k8_read_server_sn(&d, words) && serial_words == 8);
+    for (int i = 0; i < 8; ++i)
+        assert(words[i] == i + 1);
+    assert(!d.k8.sn_busy && !d.k8.sn_uncertain);
     assert(!d.rw_lock && !d.k8.lock && !d.k8.opcode);
     return 0;
 }

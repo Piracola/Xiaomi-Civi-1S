@@ -1,0 +1,165 @@
+--- a/arch/arm64/configs/vendor/zijin_QGKI.config
++++ b/arch/arm64/configs/vendor/zijin_QGKI.config
+@@ -19,6 +19,7 @@
+ CONFIG_BQ2597X=y
+ CONFIG_BQ_FUEL_GAUGE=y
+ CONFIG_BQ_FG_1S=y
++CONFIG_BQ_CLOUD_AUTHENTICATION=y
+ CONFIG_ZIJIN_K8_CHARGER=y
+ 
+ # Proximity
+--- a/drivers/power/supply/qti_battery_charger.h
++++ b/drivers/power/supply/qti_battery_charger.h
+@@ -476,6 +476,11 @@
+ 	int status;
+ 	int requested_level;
+ 	bool level_valid;
++#ifdef CONFIG_BQ_CLOUD_AUTHENTICATION
++	bool sn_busy;
++	bool sn_interrupted;
++	bool sn_uncertain;
++#endif
+ 	u32 capacity_seq;
+ 	u32 capacity_raw;
+ 	DECLARE_BITMAP(stale, 4 * XM_PROP_MAX);
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -175,6 +175,10 @@
+ 		return id == BATT_CHG_CTRL_LIM;
+ 	if (opcode != BC_XM_STATUS_GET && opcode != BC_XM_STATUS_SET)
+ 		return false;
++#ifdef CONFIG_BQ_CLOUD_AUTHENTICATION
++	if (id >= XM_PROP_SERVER_SN && id <= XM_PROP_ADSP_RESULT)
++		return true;
++#endif
+ 	return (id >= XM_PROP_FASTCHGMODE && id <= XM_PROP_FG1_TFULLQ) ||
+ 		(id >= XM_PROP_SHIPMODE_COUNT_RESET && id < XM_PROP_MAX);
+ }
+@@ -195,6 +199,10 @@
+ 
+ 	spin_lock_irqsave(&k8->lock, flags);
+ 	k8->level_valid = false;
++#ifdef CONFIG_BQ_CLOUD_AUTHENTICATION
++	k8->sn_interrupted = k8->sn_busy;
++	k8->sn_uncertain = false;
++#endif
+ 	if (k8->opcode) {
+ 		k8->opcode = 0;
+ 		k8->status = error;
+@@ -230,6 +238,15 @@
+ 		spin_unlock_irqrestore(&k8->lock, flags);
+ 		goto out;
+ 	}
++#ifdef CONFIG_BQ_CLOUD_AUTHENTICATION
++	if (req->hdr.opcode == BC_XM_STATUS_GET &&
++	    req->property_id == XM_PROP_SERVER_SN &&
++	    (!k8->sn_busy || k8->sn_interrupted)) {
++		rc = -ENOTCONN;
++		spin_unlock_irqrestore(&k8->lock, flags);
++		goto out;
++	}
++#endif
+ 	if (test_bit(k8_key(req->hdr.opcode, req->property_id), k8->stale)) {
+ 		rc = -EAGAIN;
+ 		spin_unlock_irqrestore(&k8->lock, flags);
+@@ -330,6 +347,11 @@
+ #ifdef CONFIG_ZIJIN_K8_CHARGER
+ 	if (prop_id >= pst->prop_count)
+ 		return -EINVAL;
++#ifdef CONFIG_BQ_CLOUD_AUTHENTICATION
++	if (pst->opcode_set == BC_XM_STATUS_SET &&
++	    (prop_id == XM_PROP_SERVER_SN || prop_id == XM_PROP_ADSP_RESULT))
++		return -EOPNOTSUPP;
++#endif
+ 	if (pst->opcode_set == BC_XM_STATUS_SET &&
+ 	    prop_id >= XM_PROP_SHIPMODE_COUNT_RESET)
+ 		return -EOPNOTSUPP;
+@@ -2428,6 +2450,11 @@
+ #ifdef CONFIG_ZIJIN_K8_CHARGER
+ 	BUILD_BUG_ON(XM_PROP_FASTCHGMODE != 62);
+ 	BUILD_BUG_ON(XM_PROP_FG1_TFULLQ != 90);
++#ifdef CONFIG_BQ_CLOUD_AUTHENTICATION
++	BUILD_BUG_ON(XM_PROP_SERVER_SN != 91);
++	BUILD_BUG_ON(XM_PROP_SERVER_RESULT != 92);
++	BUILD_BUG_ON(XM_PROP_ADSP_RESULT != 93);
++#endif
+ 	BUILD_BUG_ON(XM_PROP_MAX != 100);
+ 	spin_lock_init(&bcdev->k8.lock);
+ 	init_completion(&bcdev->k8.done);
+--- a/drivers/power/supply/qti_battery_charger_xiaomi.c
++++ b/drivers/power/supply/qti_battery_charger_xiaomi.c
+@@ -3078,11 +3078,66 @@
+ #endif
+ 
+ #if defined(CONFIG_BQ_CLOUD_AUTHENTICATION)
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++/*
++ * The stock reader makes eight requests with no word index on the wire.
++ * Exclude competing readers, but allow thermal traffic between requests.
++ * After a partial read, wait for a link reset before trying again.
++ */
++static int k8_read_server_sn(struct battery_chg_dev *bcdev, int words[8])
++{
++	struct k8_pending_reply *k8 = &bcdev->k8;
++	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
++	unsigned long flags;
++	int rc, i;
++
++	if (READ_ONCE(bcdev->debug_battery_detected) && READ_ONCE(bcdev->block_tx))
++		return -EBUSY;
++
++	spin_lock_irqsave(&k8->lock, flags);
++	if (k8->sn_busy || k8->sn_uncertain) {
++		rc = k8->sn_busy ? -EBUSY : -EAGAIN;
++		spin_unlock_irqrestore(&k8->lock, flags);
++		return rc;
++	}
++	if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP) {
++		spin_unlock_irqrestore(&k8->lock, flags);
++		return -ENOTCONN;
++	}
++	k8->sn_busy = true;
++	k8->sn_interrupted = false;
++	spin_unlock_irqrestore(&k8->lock, flags);
++
++	for (i = 0; i < 8; i++) {
++		rc = read_property_id(bcdev, pst, XM_PROP_SERVER_SN);
++		if (rc)
++			break;
++		words[i] = pst->prop[XM_PROP_SERVER_SN];
++	}
++
++	spin_lock_irqsave(&k8->lock, flags);
++	if (k8->sn_interrupted)
++		rc = -ENOTCONN;
++	if (rc)
++		k8->sn_uncertain = true;
++	k8->sn_busy = false;
++	spin_unlock_irqrestore(&k8->lock, flags);
++	return rc;
++}
++#endif
++
+ static ssize_t server_sn_show(struct class *c,
+ 					struct class_attribute *attr, char *buf)
+ {
+ 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+ 						battery_class);
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	int test[8];
++	int rc = k8_read_server_sn(bcdev, test);
++
++	if (rc)
++		return rc;
++#else
+ 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
+ 	int rc;
+ 	int test[8] = {0};
+@@ -3095,6 +3150,7 @@
+ 			return rc;
+ 		test[i] = pst->prop[XM_PROP_SERVER_SN];
+ 	}
++#endif
+ 	return scnprintf(buf, PAGE_SIZE, "0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x 0x%0x\n", 
+ 		(test[0]>>24)&0xff, (test[0]>>16)&0xff, (test[0]>>8)&0xff, (test[0]>>0)&0xff,
+ 		(test[1]>>24)&0xff, (test[1]>>16)&0xff, (test[1]>>8)&0xff, (test[1]>>0)&0xff,
