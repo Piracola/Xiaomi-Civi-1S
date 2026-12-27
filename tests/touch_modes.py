@@ -218,6 +218,14 @@ static void observed_lock(pthread_mutex_t *m)
     assert(!pthread_mutex_lock(m));
 }
 static void syna_tcm_power_status_handle(struct syna_tcm_hcd *h) { abort(); }
+/* The real transition and contact release are exercised by touch_input.py. */
+static int touch_set_fod_mode(struct syna_tcm_hcd *h, int value, bool enabled, int *requested)
+{
+    h->finger_unlock_status = enabled ? value : FOD_STATUS_INVALID;
+    h->fod_enabled = enabled;
+    *requested = value;
+    return 0;
+}
 static int grip_status, grip_writes, report_writes, set_error, read_error;
 static int config_writes[256];
 static int sleep_error, irq_error, sleeps, wakes, irq_stops, irq_starts;

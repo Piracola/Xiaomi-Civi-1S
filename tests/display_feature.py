@@ -199,6 +199,7 @@ struct dsi_panel {
     struct mutex panel_lock;
     bool panel_initialized, esd_recovery_pending, fod_hbm_enabled, fod_hbm_dirty;
     bool fod_hbm_requested, fod_ui, k9e_icon_ready;
+    u64 k9e_fod_session, k9e_release_session;
     enum dsi_doze_mode_type doze_mode_active, doze_mode_requested;
     struct { bool valid; } k9e_alpha;
     struct { u32 normal, session; bool valid, selected, zero, uncertain, mode_uncertain; } k9e_aod;
@@ -601,6 +602,8 @@ def check(root):
     text = (folder / "k9e_display.c").read_text()
     code = extract((folder / "k9e_display.h").read_text(),
                    r"^static inline bool k9e_aod_lock\(.*?^\}") + "\n"
+    code += extract((folder.parent / "dsi/dsi_panel.h").read_text(),
+                    r"^static inline bool k9e_fod_released\(.*?^\}")
     code += text[text.index("#define K9E_MAX_CLONE"):text.index("static __poll_t feature_poll")]
     aod = (folder / "k9e_aod.c").read_text()
     code += aod[aod.index("static int k9e_aod_tx"):]

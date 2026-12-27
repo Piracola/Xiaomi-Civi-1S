@@ -1,0 +1,188 @@
+--- a/techpack/display/msm/dsi/dsi_panel.h
++++ b/techpack/display/msm/dsi/dsi_panel.h
+@@ -303,6 +303,7 @@
+ 
+ 	bool fod_hbm_enabled;
+ 	u64 k9e_fod_session;
++	u64 k9e_release_session;
+ 	bool fod_hbm_requested;
+ 	bool fod_ui;
+ 	bool k9e_icon_ready;
+@@ -447,6 +448,16 @@
+ 
+ void dsi_panel_dealloc_cmd_packets(struct dsi_panel_cmd_set *set);
+ 
++/* The input callback publishes the released session without sleeping.
++ * Readers hold panel_lock, except the event producer under events_lock.
++ */
++static inline bool k9e_fod_released(struct dsi_panel *panel)
++{
++	return panel->k9e_fod_session &&
++	       READ_ONCE(panel->k9e_release_session) == panel->k9e_fod_session;
++}
++
++void dsi_panel_drop_released_fod(struct dsi_panel *panel);
+ int dsi_panel_is_fod_hbm_applied(struct dsi_panel *panel);
+ int dsi_panel_apply_requested_fod_hbm(struct dsi_panel *panel, u64 session);
+ void dsi_panel_set_fod_ui(struct dsi_panel *panel, u64 session, bool icon);
+--- a/techpack/display/msm/dsi/dsi_panel.c
++++ b/techpack/display/msm/dsi/dsi_panel.c
+@@ -952,12 +952,22 @@
+ 	return 0;
+ }
+ 
++/* Caller holds panel_lock. A contact release is scoped to one request. */
++static void dsi_panel_expire_fod(struct dsi_panel *panel)
++{
++	if (panel->fod_hbm_requested && k9e_fod_released(panel)) {
++		panel->fod_hbm_requested = false;
++		WRITE_ONCE(panel->k9e_fod_session, panel->k9e_fod_session + 1);
++	}
++}
++
+ int dsi_panel_is_fod_hbm_applied(struct dsi_panel *panel)
+ {
+ 	bool value;
+ 	mutex_lock(&panel->panel_lock);
+ 	/* An OFF command can succeed while its deferred doze change fails. */
+ 	value = !panel->fod_hbm_dirty && !panel->k9e_aod.mode_uncertain &&
++		(!panel->fod_hbm_requested || !k9e_fod_released(panel)) &&
+ 		panel->fod_hbm_requested == panel->fod_hbm_enabled &&
+ 		(panel->fod_hbm_enabled ||
+ 		 panel->doze_mode_active == panel->doze_mode_requested);
+@@ -971,6 +981,7 @@
+ 	int rc = 0;
+ 
+ 	mutex_lock(&panel->panel_lock);
++	dsi_panel_expire_fod(panel);
+ 	if (!panel->bl_config.allow_bl_update) {
+ 		rc = -EINVAL;
+ 		goto done;
+@@ -987,11 +998,13 @@
+ 			goto done;
+ 	}
+ 
++	dsi_panel_expire_fod(panel);
+ 	rc = dsi_panel_set_fod_hbm(panel, panel->fod_hbm_requested);
+ 	if (!rc && !panel->fod_hbm_requested)
+ 		rc = dsi_panel_update_doze(panel);
+ 
+ done:
++	dsi_panel_expire_fod(panel);
+ 	/* A failed OFF can have partially changed the panel. A subsequent
+ 	 * ON must wait for a new successful transfer and frame notification.
+ 	 */
+@@ -4000,26 +4013,51 @@
+ 	}
+ }
+ 
+-void dsi_panel_request_fod_hbm(struct dsi_panel *panel, bool status)
++static bool dsi_panel_withdraw_fod_ui(struct dsi_panel *panel)
++{
++	if (!panel->fod_ui)
++		return false;
++	panel->fod_ui = false;
++	k9e_update_icon(panel, false);
++	return true;
++}
++
++void dsi_panel_drop_released_fod(struct dsi_panel *panel)
+ {
+ 	bool notify = false;
+ 
+ 	mutex_lock(&panel->panel_lock);
+-	if (panel->fod_hbm_requested != status) {
+-		WRITE_ONCE(panel->k9e_fod_session, panel->k9e_fod_session + 1);
+-		panel->fod_hbm_requested = status;
+-	}
+-	/* Withdraw readiness immediately. The next kickoff still owns OFF. */
+-	if (!status && panel->fod_ui) {
+-		panel->fod_ui = false;
+-		k9e_update_icon(panel, false);
+-		notify = true;
++	if (panel->fod_hbm_requested && k9e_fod_released(panel)) {
++		dsi_panel_expire_fod(panel);
++		notify = dsi_panel_withdraw_fod_ui(panel);
+ 	}
+ 	mutex_unlock(&panel->panel_lock);
+ 	if (notify)
+ 		sysfs_notify(&panel->parent->kobj, NULL, "fod_ui");
+ }
+ 
++void dsi_panel_request_fod_hbm(struct dsi_panel *panel, bool status)
++{
++	bool notify = false;
++
++	mutex_lock(&panel->panel_lock);
++	dsi_panel_expire_fod(panel);
++	/* An ON after release must wait for a fresh frame even when the
++	 * worker has not run yet. Only the normal kickoff can issue OFF.
++	 */
++	if (!status || !panel->fod_hbm_requested)
++		notify = dsi_panel_withdraw_fod_ui(panel);
++	if (panel->fod_hbm_requested != status) {
++		if (!status)
++			k9e_forget_contact(panel, false);
++		WRITE_ONCE(panel->k9e_fod_session, panel->k9e_fod_session + 1);
++		panel->fod_hbm_requested = status;
++	}
++	mutex_unlock(&panel->panel_lock);
++	if (notify)
++		sysfs_notify(&panel->parent->kobj, NULL, "fod_ui");
++}
++
+ static ssize_t sysfs_fod_hbm_write(struct device *dev, struct device_attribute *attr,
+ 				   const char *buf, size_t count)
+ {
+@@ -4067,7 +4105,7 @@
+ 		return -ENODEV;
+ 
+ 	mutex_lock(&panel->panel_lock);
+-	status = panel->fod_ui;
++	status = panel->fod_ui && !k9e_fod_released(panel);
+ 	mutex_unlock(&panel->panel_lock);
+ 
+ 	return snprintf(buf, PAGE_SIZE, "%d\n", status);
+@@ -4091,7 +4129,8 @@
+ 
+ 	mutex_lock(&panel->panel_lock);
+ 	/* A cancellation followed by another ON can leave HBM enabled. */
+-	if (session != panel->k9e_fod_session || !panel->fod_hbm_requested ||
++	if (session != panel->k9e_fod_session || k9e_fod_released(panel) ||
++	    !panel->fod_hbm_requested ||
+ 	    !panel->fod_hbm_enabled || panel->fod_hbm_dirty ||
+ 	    !panel->panel_initialized || atomic_read(&panel->esd_recovery_pending)) {
+ 		mutex_unlock(&panel->panel_lock);
+@@ -5474,6 +5513,7 @@
+ 	panel->doze_mode_active = DSI_DOZE_MODE_NOLP;
+ 	panel->doze_mode_requested = DSI_DOZE_MODE_NOLP;
+ 	panel->fod_hbm_enabled = false;
++	k9e_forget_contact(panel, true);
+ 	WRITE_ONCE(panel->k9e_fod_session, panel->k9e_fod_session + 1);
+ 	panel->fod_hbm_requested = false;
+ 	panel->fod_hbm_dirty = false;
+--- a/techpack/display/msm/sde/sde_connector.c
++++ b/techpack/display/msm/sde/sde_connector.c
+@@ -1033,7 +1033,8 @@
+ 	frame = to_sde_crtc_state(next);
+ 	session = frame->k9e_fod_session;
+ 	mutex_lock(&panel->panel_lock);
+-	if (!session || session != panel->k9e_fod_session) {
++	if (!session || session != panel->k9e_fod_session ||
++	    k9e_fod_released(panel)) {
+ 		mutex_unlock(&panel->panel_lock);
+ 		return;
+ 	}
+--- /dev/null
++++ b/include/linux/k9e_fod.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_K9E_FOD_H
++#define _LINUX_K9E_FOD_H
++
++#include <linux/types.h>
++
++/* Real S3908P contact edges. Never a request to enable illumination. */
++void k9e_fod_contact(bool down);
++
++#endif

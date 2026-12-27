@@ -69,7 +69,11 @@ def build_modes(out):
     panel = nodes[path]
     require(panel["qcom,mdss-dsi-panel-name"] == b"xiaomi 42 02 0a cmd mode dsc dsi panel\0", path)
     require(panel["mi,local-hbm-enabled"] == b"", "local HBM disabled")
+    require(panel["mi,lhbm-update-flag"] == b"", "missing panel calibration flag")
+    require("mi,lhbm-fod-touch-mode-ctl-by-sf" not in panel, "unexpected SF control path")
     for key, value in (("doze-lbm-dbv-level", 20), ("doze-hbm-dbv-level", 245),
+                       ("fod-low-brightness-clone-threshold", 38),
+                       ("fod-low-brightness-lux-threshold", 1),
                        ("local-hbm-on-87-index", 5), ("local-hbm-hlpm-on-87-index", 10)):
         require(panel["mi," + key] == struct.pack(">I", value), key)
     for number, fps in enumerate((60, 120)):
@@ -86,6 +90,12 @@ def build_modes(out):
                 require(0 < n <= len(data) - 7, (fps, name, "truncated packet"))
                 packets.append((data[0], data[7:7 + n]))
                 data = data[7 + n:]
+            require(len(packets) == slot + 4, (fps, name, "packet count"))
+            kind, d0 = packets[slot - 3]
+            require(kind == 0x39 and len(d0) == 7 and d0[0] == 0xd0 and
+                    hashlib.sha256(d0).hexdigest() ==
+                    "33008a0a37863f6ab925faef46cd4e751648031e54a563940e860a16be60bdbc",
+                    (fps, name, "D0 template"))
             require(packets[slot] == (0x39, b"\x87\x0f\xff"), (fps, name, slot))
             require(packets[slot + 2][1] == b"\x6f\x02" and packets[slot + 3][1] == b"\x87\x05",
                     (fps, name, "adjacent registers"))
@@ -198,6 +208,8 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
     struct dsi_panel_cmd_set *set = &info.cmd_sets[type];
     *set = (struct dsi_panel_cmd_set){commands, count};
     u8 *bytes = commands[slot].msg.tx_buf;
+    u8 saved_d0[7];
+    memcpy(saved_d0, commands[slot - 3].msg.tx_buf, sizeof(saved_d0));
     p.doze_mode_active = slot == 5 ? DSI_DOZE_MODE_NOLP : DSI_DOZE_MODE_LP_LBM;
     writes = 0;
     for (missing = 1; missing <= 6; ++missing) {
@@ -248,6 +260,7 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
             p.fod_hbm_enabled = false;
             assert(!dsi_panel_set_fod_hbm(&p, true) && p.fod_hbm_enabled);
             assert(bytes[0] == 0x87 && bytes[1] == (expected >> 8) && bytes[2] == (expected & 0xff));
+            assert(!memcmp(commands[slot - 3].msg.tx_buf, saved_d0, sizeof(saved_d0)));
             assert(!memcmp(commands[slot + 1].msg.tx_buf, "\x51\x07\xff", 3));
             assert(!memcmp(commands[slot + 2].msg.tx_buf, "\x6f\x02", 2));
             assert(!memcmp(commands[slot + 3].msg.tx_buf, "\x87\x05", 2));

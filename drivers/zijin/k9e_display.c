@@ -2,6 +2,7 @@
 /* K9E primary panel. The UAPI is from Xiaomi's zijin-s-oss release. */
 #include <linux/cdev.h>
 #include <linux/fs.h>
+#include <linux/k9e_fod.h>
 #include <linux/kfifo.h>
 #include <linux/moduleparam.h>
 #include <linux/poll.h>
@@ -175,16 +176,18 @@ void k9e_doze_event(struct dsi_panel *panel)
 void k9e_update_icon(struct dsi_panel *panel, bool visible)
 {
 	unsigned long flags;
-	bool ready = visible && panel->fod_ui && panel->fod_hbm_enabled &&
-		     panel->fod_hbm_requested && !panel->fod_hbm_dirty &&
-		     panel->panel_initialized && !atomic_read(&panel->esd_recovery_pending);
+	bool ready;
 
-	if (panel->k9e_icon_ready == ready)
-		return;
-	panel->k9e_icon_ready = ready;
 	spin_lock_irqsave(&events_lock, flags);
-	if (primary && primary->panel == panel)
-		emit_locked(MI_DISP_EVENT_FOD, ready ? 3 : 0);
+	ready = visible && panel->fod_ui && panel->fod_hbm_enabled &&
+		panel->fod_hbm_requested && !panel->fod_hbm_dirty &&
+		panel->panel_initialized && !atomic_read(&panel->esd_recovery_pending) &&
+		!k9e_fod_released(panel);
+	if (panel->k9e_icon_ready != ready) {
+		panel->k9e_icon_ready = ready;
+		if (primary && primary->panel == panel)
+			emit_locked(MI_DISP_EVENT_FOD, ready ? 3 : 0);
+	}
 	spin_unlock_irqrestore(&events_lock, flags);
 }
 
@@ -715,6 +718,57 @@ free_number:
 	return rc;
 }
 
+/* The input path holds report_mutex and may run during panel transitions.
+ * Never take a sleeping display lock or issue a DSI command from it.
+ */
+static bool contact_down;
+
+static void contact_release_worker(struct work_struct *work)
+{
+	mutex_lock(&access_lock);
+	if (primary)
+		dsi_panel_drop_released_fod(primary->panel);
+	mutex_unlock(&access_lock);
+}
+static DECLARE_WORK(contact_release, contact_release_worker);
+
+void k9e_forget_contact(struct dsi_panel *panel, bool reset)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&events_lock, flags);
+	/* UP and a fresh DOWN can race the icon withdrawal. In that case
+	 * the old session was already released and the new contact survives.
+	 */
+	if (primary && primary->panel == panel &&
+	    (reset || !k9e_fod_released(panel)))
+		contact_down = false;
+	spin_unlock_irqrestore(&events_lock, flags);
+}
+
+void k9e_fod_contact(bool down)
+{
+	struct dsi_panel *panel;
+	unsigned long flags;
+	u64 session;
+
+	spin_lock_irqsave(&events_lock, flags);
+	if (!primary || down == contact_down)
+		goto out;
+	contact_down = down;
+	if (!down) {
+		panel = primary->panel;
+		session = READ_ONCE(panel->k9e_fod_session);
+		if (session) {
+			WRITE_ONCE(panel->k9e_release_session, session);
+			schedule_work(&contact_release);
+		}
+	}
+out:
+	spin_unlock_irqrestore(&events_lock, flags);
+}
+EXPORT_SYMBOL_GPL(k9e_fod_contact);
+
 void k9e_display_bind(struct dsi_display *display)
 {
 	struct device_node *node, *mdp;
@@ -760,6 +814,7 @@ void k9e_display_unbind(struct dsi_display *display)
 	mutex_lock(&access_lock);
 	spin_lock_irq(&events_lock);
 	primary = NULL;
+	contact_down = false;
 	aod.pending = false;
 	list_for_each_entry_safe(reader, next, &readers, link) {
 		list_del_init(&reader->link);
@@ -769,6 +824,7 @@ void k9e_display_unbind(struct dsi_display *display)
 	spin_unlock_irq(&events_lock);
 	mutex_unlock(&access_lock);
 
+	cancel_work_sync(&contact_release);
 	cancel_delayed_work_sync(&aod_work);
 	number = feature->dev;
 	sysfs_remove_group(&display->dev->kobj, &k9e_group);
