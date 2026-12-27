@@ -1,0 +1,286 @@
+diff --git a/techpack/display/msm/dsi/dsi_panel.c b/techpack/display/msm/dsi/dsi_panel.c
+index 755a1ba..fae04b2 100644
+--- a/techpack/display/msm/dsi/dsi_panel.c
++++ b/techpack/display/msm/dsi/dsi_panel.c
+@@ -5,7 +5,9 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/io.h>
+ #include <linux/ktime.h>
++#include <linux/soc/qcom/smem.h>
+ #include <linux/slab.h>
+ #include <linux/gpio.h>
+ #include <linux/of_gpio.h>
+@@ -796,6 +798,40 @@ static int dsi_panel_update_cmd_reg51(struct dsi_panel *panel, enum dsi_cmd_set_
+ 
+ #define DSI_K9E_PANEL_ID 0x004b394500420200ULL
+ 
++/* K9E DisplayDxe publishes item 499 only after a successful read. It
++ * fills 14 bytes of a zeroed 20-byte record. SMEM v11 reports the padded
++ * allocation, v12 deducts padding. Never copy a producer-provided length.
++ */
++static bool dsi_panel_read_k9e_rgb(struct dsi_k9e_alpha *cfg, bool initial)
++{
++	u8 data[20];
++	const void *item;
++	size_t size = 0, i;
++
++	item = qcom_smem_get(QCOM_SMEM_HOST_ANY, 499, &size);
++	if (IS_ERR(item)) {
++		if (initial && (PTR_ERR(item) == -EPROBE_DEFER ||
++				PTR_ERR(item) == -ETIMEDOUT))
++			cfg->rgb_retry = true;
++		return false;
++	}
++	if (!item || (size != sizeof(data) && size != ALIGN(sizeof(data), 8)))
++		return false;
++	memcpy_fromio(data, (const void __iomem *)item, sizeof(data));
++	for (i = 14; i < sizeof(data); i++)
++		if (data[i])
++			return false;
++
++	/* Only the first white triplet belongs to the 1000 nit templates.
++	 * Reject missing channels and values outside the 12-bit D0 fields.
++	 */
++	for (i = 0; i < sizeof(cfg->white_rgb); i += 2)
++		if ((data[i] & 0xf0) || !(data[i] | data[i + 1]))
++			return false;
++	memcpy(cfg->white_rgb, data, sizeof(cfg->white_rgb));
++	return true;
++}
++
+ static int dsi_panel_parse_k9e_alpha(struct dsi_panel *panel)
+ {
+ 	struct dsi_parser_utils *utils = &panel->utils;
+@@ -809,6 +845,8 @@ static int dsi_panel_parse_k9e_alpha(struct dsi_panel *panel)
+ 	rc = utils->read_u64(utils->data, "mi,panel-id", &id);
+ 	cfg->identified = named || (!rc && id == DSI_K9E_PANEL_ID);
+ 	cfg->valid = false;
++	cfg->rgb_valid = false;
++	cfg->rgb_retry = false;
+ 	if (!cfg->identified)
+ 		return 0;
+ 	if (rc || !named || id != DSI_K9E_PANEL_ID ||
+@@ -831,32 +869,51 @@ static int dsi_panel_parse_k9e_alpha(struct dsi_panel *panel)
+ 	    cfg->doze_hbm >= ARRAY_SIZE(k9e_alpha_table))
+ 		return -EINVAL;
+ 	cfg->valid = true;
++	/* Keep the SMEM hardware lock out of the frame and release paths. */
++	if (utils->read_bool(utils->data, "mi,lhbm-update-flag"))
++		cfg->rgb_valid = dsi_panel_read_k9e_rgb(cfg, true);
+ 	return 0;
+ }
+ 
+-static int dsi_panel_update_k9e_alpha(struct dsi_panel *panel,
+-				      enum dsi_cmd_set_type type)
++/* The attribute already exists at bind. Reserve the only retry before
++ * waiting on SMEM, then publish the complete triplet to concurrent readers.
++ */
++static void dsi_panel_retry_k9e_rgb(struct dsi_panel *panel)
+ {
+-	struct dsi_display_mode_priv_info *mode = panel->cur_mode->priv_info;
++	struct dsi_k9e_alpha *cfg = &panel->k9e_alpha;
++
++	if (cfg->identified && xchg(&cfg->rgb_retry, false) &&
++	    dsi_panel_read_k9e_rgb(cfg, false))
++		smp_store_release(&cfg->rgb_valid, true);
++}
++
++static int dsi_panel_prepare_k9e_alpha(struct dsi_panel *panel,
++				       enum dsi_cmd_set_type type, u32 index,
++				       u8 *aa)
++{
++	const struct dsi_display_mode_priv_info *mode = panel->cur_mode->priv_info;
+ 	const struct dsi_k9e_alpha *cfg = &panel->k9e_alpha;
+ 	const struct dsi_panel_cmd_set *set;
+-	struct dsi_cmd_desc *cmd;
+-	u32 index, level, alpha;
+-	u8 *payload;
++	const struct dsi_cmd_desc *cmd;
++	u32 level, alpha;
++	static const u8 original[] = { 0x87, 0x0f, 0xff };
+ 
+-	if (!cfg->identified && mode->dsc.config.dsc_panel_id != DSI_K9E_PANEL_ID)
+-		return 0;
+-	if (!cfg->valid || !mode->dsc_enabled ||
++	if (!cfg->identified || !cfg->valid || !mode->dsc_enabled ||
+ 	    mode->dsc.config.dsc_panel_id != DSI_K9E_PANEL_ID)
+ 		return -EINVAL;
+ 
++	if (!smp_load_acquire(&cfg->rgb_valid))
++		return -ENODATA;
++
+ 	level = cfg->last_nonzero;
+ 	if (level >= ARRAY_SIZE(k9e_alpha_table))
+ 		return -ERANGE;
+ 	if (type == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT) {
+-		index = cfg->normal_index;
++		if (index != cfg->normal_index)
++			return -EINVAL;
+ 	} else if (type == DSI_CMD_SET_MI_LOCAL_HBM_HLPM_WHITE_1000NIT) {
+-		index = cfg->hlpm_index;
++		if (index != cfg->hlpm_index)
++			return -EINVAL;
+ 		if (panel->doze_mode_active == DSI_DOZE_MODE_LP_LBM)
+ 			level = min(level, cfg->doze_lbm);
+ 		else if (panel->doze_mode_active == DSI_DOZE_MODE_LP_HBM)
+@@ -871,23 +928,84 @@ static int dsi_panel_update_k9e_alpha(struct dsi_panel *panel,
+ 	if (!set->cmds || index >= set->count)
+ 		return -EINVAL;
+ 	cmd = &set->cmds[index];
+-	payload = (u8 *)cmd->msg.tx_buf;
+-	if (!payload || cmd->msg.type != MIPI_DSI_DCS_LONG_WRITE ||
+-	    cmd->msg.tx_len != 3 || payload[0] != 0x87)
++	if (cmd->msg.type != MIPI_DSI_DCS_LONG_WRITE ||
++	    !cmd->msg.tx_buf || cmd->msg.tx_len != sizeof(original) ||
++	    memcmp(cmd->msg.tx_buf, original, sizeof(original)))
+ 		return -EINVAL;
+ 
+ 	/* Only the selected three-byte AA command belongs to this table. */
+ 	alpha = k9e_alpha_table[level];
+-	payload[1] = (alpha >> 8) & 0x0f;
+-	payload[2] = alpha & 0xff;
++	aa[0] = original[0];
++	aa[1] = (alpha >> 8) & 0x0f;
++	aa[2] = alpha & 0xff;
+ 	return 0;
+ }
+ 
++/* Use the selected mode only. Keep both DT packets intact on success,
++ * failure and cancellation, including when a new mode shares the table.
++ */
++static int dsi_panel_tx_k9e_white(struct dsi_panel *panel,
++				enum dsi_cmd_set_type type,
++				const struct dsi_panel_cmd_set *set)
++{
++	static const u8 page[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x02 };
++	static const u8 offset[] = { 0x6f, 0x08 };
++	static const u8 original[] = { 0xd0, 0x0b, 0x07, 0x09, 0x7b, 0x0c, 0x1d };
++	const struct dsi_k9e_alpha *cfg = &panel->k9e_alpha;
++	struct dsi_panel_cmd_set tx = *set;
++	const struct dsi_cmd_desc *cmd;
++	u8 packet[sizeof(original)], aa[3];
++	u32 slot;
++	int rc;
++
++	if (type == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT)
++		slot = 2;
++	else if (type == DSI_CMD_SET_MI_LOCAL_HBM_HLPM_WHITE_1000NIT)
++		slot = 7;
++	else
++		return -EINVAL;
++	if (set->count != slot + 7 || !set->cmds)
++		return -EINVAL;
++	rc = dsi_panel_prepare_k9e_alpha(panel, type, slot + 3, aa);
++	if (rc)
++		return rc;
++	cmd = &set->cmds[slot - 2];
++	if (cmd[0].msg.type != MIPI_DSI_DCS_LONG_WRITE ||
++	    !cmd[0].msg.tx_buf || cmd[0].msg.tx_len != sizeof(page) ||
++	    memcmp(cmd[0].msg.tx_buf, page, sizeof(page)) ||
++	    cmd[1].msg.type != MIPI_DSI_DCS_LONG_WRITE ||
++	    !cmd[1].msg.tx_buf || cmd[1].msg.tx_len != sizeof(offset) ||
++	    memcmp(cmd[1].msg.tx_buf, offset, sizeof(offset)) ||
++	    cmd[2].msg.type != MIPI_DSI_DCS_LONG_WRITE ||
++	    !cmd[2].msg.tx_buf || cmd[2].msg.tx_len != sizeof(original) ||
++	    memcmp(cmd[2].msg.tx_buf, original, sizeof(original)))
++		return -EINVAL;
++
++	tx.cmds = kmemdup(set->cmds, set->count * sizeof(*tx.cmds), GFP_NOWAIT);
++	if (!tx.cmds)
++		return -ENOMEM;
++	packet[0] = original[0];
++	memcpy(packet + 1, cfg->white_rgb, sizeof(cfg->white_rgb));
++	tx.cmds[slot].msg.tx_buf = packet;
++	tx.cmds[slot + 3].msg.tx_buf = aa;
++	if (!panel->fod_hbm_requested || k9e_fod_released(panel))
++		rc = -ECANCELED;
++	else if (atomic_read(&panel->esd_recovery_pending))
++		rc = -EAGAIN;
++	else {
++		panel->fod_hbm_dirty = true;
++		rc = dsi_panel_tx_cmds(panel, type, &tx);
++	}
++	kfree(tx.cmds);
++	return rc;
++}
++
+ static int dsi_panel_set_fod_hbm(struct dsi_panel *panel, bool status)
+ {
+ 	const struct dsi_panel_cmd_set *set;
+ 	enum dsi_cmd_set_type type;
+ 	bool doze = panel->doze_mode_active != DSI_DOZE_MODE_NOLP;
++	bool k9e_on;
+ 	int rc;
+ 
+ 	if (!panel->fod_hbm_dirty && status == panel->fod_hbm_enabled)
+@@ -915,11 +1033,10 @@ static int dsi_panel_set_fod_hbm(struct dsi_panel *panel, bool status)
+ 	if (!set->count || !set->cmds)
+ 		return -EOPNOTSUPP;
+ 
+-	if (status) {
+-		rc = dsi_panel_update_k9e_alpha(panel, type);
+-		if (rc)
+-			return rc;
+-	}
++	k9e_on = status && (panel->k9e_alpha.identified ||
++			    panel->cur_mode->priv_info->dsc.config.dsc_panel_id == DSI_K9E_PANEL_ID);
++	if (k9e_on && panel->local_hbm_on_1000nit_51_index != -1)
++		return -EINVAL;
+ 
+ 	/* K9E uses a 12-bit 0x51 placeholder only for OFF_TO_NORMAL. */
+ 	if ((type == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT &&
+@@ -935,8 +1052,12 @@ static int dsi_panel_set_fod_hbm(struct dsi_panel *panel, bool status)
+ 	/* A failed sequence may have reached the panel in part. Even if
+ 	 * the request is cancelled, replay the appropriate exit sequence.
+ 	 */
+-	panel->fod_hbm_dirty = true;
+-	rc = dsi_panel_tx_cmd_set(panel, type);
++	if (k9e_on) {
++		rc = dsi_panel_tx_k9e_white(panel, type, set);
++	} else {
++		panel->fod_hbm_dirty = true;
++		rc = dsi_panel_tx_cmd_set(panel, type);
++	}
+ 	if (rc)
+ 		return rc;
+ 	if (atomic_read(&panel->esd_recovery_pending))
+@@ -4139,6 +4260,15 @@ static ssize_t sysfs_fod_hbm_write(struct device *dev, struct device_attribute *
+ 	if (IS_ERR_OR_NULL(panel))
+ 		return -ENODEV;
+ 
++	/* Do not queue an unsatisfiable ON and block doze updates, even
++	 * while bind is retrying a deferred lookup.
++	 */
++	if (status && panel->k9e_alpha.identified) {
++		if (!smp_load_acquire(&panel->k9e_alpha.rgb_valid))
++			return -ENODATA;
++		if (panel->local_hbm_on_1000nit_51_index != -1)
++			return -EINVAL;
++	}
+ 	dsi_panel_request_fod_hbm(panel, status);
+ 
+ 	return count;
+@@ -4410,6 +4540,7 @@ int dsi_panel_drv_init(struct dsi_panel *panel,
+ 		return -EINVAL;
+ 	}
+ 
++	dsi_panel_retry_k9e_rgb(panel);
+ 	mutex_lock(&panel->panel_lock);
+ 
+ 	dev = &panel->mipi_device;
+diff --git a/techpack/display/msm/dsi/dsi_panel.h b/techpack/display/msm/dsi/dsi_panel.h
+index 7e714d1..15e173b 100644
+--- a/techpack/display/msm/dsi/dsi_panel.h
++++ b/techpack/display/msm/dsi/dsi_panel.h
+@@ -215,6 +215,9 @@ enum dsi_doze_mode_type {
+ struct dsi_k9e_alpha {
+ 	bool identified;
+ 	bool valid;
++	bool rgb_valid;
++	bool rgb_retry;
++	u8 white_rgb[6];
+ 	u32 normal_index;
+ 	u32 hlpm_index;
+ 	u32 doze_lbm;

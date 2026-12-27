@@ -257,6 +257,11 @@ static enum dsi_cmd_set_type last, prev, fail_type = DSI_CMD_SET_MAX;
 #define wait_event_timeout(queue, condition, timeout) \
     (assert((timeout) == 84), (queue)++, wait_rdptr(drm_enc) == 0 && (condition))
 #define dev_get_drvdata(d) ((d)->data)
+static int kstrtobool(const char *text, bool *value) {
+    if (strcmp(text, "1") && strcmp(text, "0")) return -EINVAL;
+    *value = text[0]=='1';
+    return 0;
+}
 #define sysfs_emit(buf, ...) snprintf(buf, 4096, __VA_ARGS__)
 static struct class mock_class;
 static struct device mock_dev;
@@ -299,6 +304,12 @@ static int wait_rdptr(struct drm_encoder *e) {
 }
 static int icon_changes, icon_value, events_lock, access_lock, up_in_tx, switch_on_icon_off;
 static struct dsi_display *primary;
+struct k9e_reader { bool dead; };
+struct disp_base { u32 flag; int disp_id; };
+#define __user
+#define MI_DISP_PRIMARY 0
+#define MI_DISP_FLAG_NONBLOCK 1
+#define copy_from_user(dst,src,n) (assert(!events_lock),memcpy(dst,src,n),0)
 #define spin_lock_irqsave(m,f) do { (f) = 1; mutex_lock(m); } while (0)
 #define spin_unlock_irqrestore(m,f) do { assert(f); mutex_unlock(m); \
     if (switch_on_icon_off && !icon_value) { \
@@ -383,6 +394,13 @@ static int dsi_panel_tx_cmd_set(struct dsi_panel *p, enum dsi_cmd_set_type type)
     if (up_in_tx) k9e_fod_contact(false);
     if (esd_on_transfer) p->esd_recovery_pending = 1;
     return type == fail_type ? -ETIMEDOUT : tx_result;
+}
+static int dsi_panel_tx_cmds(struct dsi_panel *p, enum dsi_cmd_set_type type,
+                             const struct dsi_panel_cmd_set *set) {
+    assert(type == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT);
+    assert(allocated == 1 && set->count == 9);
+    assert(!memcmp(set->cmds[2].msg.tx_buf + 1, p->k9e_alpha.white_rgb, 6));
+    return dsi_panel_tx_cmd_set(p, type);
 }
 """
 
@@ -934,11 +952,18 @@ int main(void) {
     p.bl_config.type=DSI_BACKLIGHT_DCS;
     p.k9e_aod.valid=true;
     p.k9e_aod.normal=p.bl_config.real_bl_level=0xabc;
-    p.k9e_alpha.valid=info.dsc_enabled=true;
+    p.k9e_alpha.identified=p.k9e_alpha.valid=p.k9e_alpha.rgb_valid=info.dsc_enabled=true;
+    p.k9e_alpha.normal_index=5;
+    memcpy(p.k9e_alpha.white_rgb, "\x01\x23\x04\x56\x07\x89", 6);
     info.dsc.config.dsc_panel_id=DSI_K9E_PANEL_ID;
-    u8 aa[] = {0x87,0x0f,0xff};
-    struct dsi_cmd_desc alpha = { .msg = { aa, sizeof(aa), MIPI_DSI_DCS_LONG_WRITE } };
-    info.cmd_sets[DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT].cmds=&alpha;
+    struct dsi_cmd_desc white[9] = {
+        [0].msg = { (u8[]){0xf0,0x55,0xaa,0x52,0x08,0x02}, 6, 0x39 },
+        [1].msg = { (u8[]){0x6f,0x08}, 2, 0x39 },
+        [2].msg = { (u8[]){0xd0,0x0b,0x07,0x09,0x7b,0x0c,0x1d}, 7, 0x39 },
+        [5].msg = { (u8[]){0x87,0x0f,0xff}, 3, 0x39 },
+    };
+    info.cmd_sets[DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT] =
+        (struct dsi_panel_cmd_set){white,9};
     /* The baseline initializes the connector to ON, but panel power is
      * still OFF until the first explicit DPMS switch. Exercise real callbacks.
      */
@@ -954,9 +979,18 @@ int main(void) {
     full_enable();
     assert(!fod_off_work.queued);
     prior=transfers;
+    u64 no_request = p.k9e_fod_session;
+    p.k9e_alpha.rgb_valid=false;
+    assert(sysfs_fod_hbm_write(&mock_dev, NULL, "1", 1)==-ENODATA);
+    assert(sysfs_fod_hbm_write(&mock_dev, NULL, "0", 1)==1);
+    p.k9e_alpha.rgb_valid=true;
+    p.local_hbm_on_1000nit_51_index=6;
+    assert(sysfs_fod_hbm_write(&mock_dev, NULL, "1", 1)==-EINVAL);
+    assert(!p.fod_hbm_requested && p.k9e_fod_session==no_request && transfers==prior);
+    p.local_hbm_on_1000nit_51_index=-1;
     up_in_tx = 1;
     k9e_fod_contact(true);
-    dsi_panel_request_fod_hbm(&p, true);
+    assert(sysfs_fod_hbm_write(&mock_dev, NULL, "1", 1)==1);
     sde_connector_fod_snapshot(&conn, &frame);
     sde_connector_fod_pre_kickoff(&conn);
     up_in_tx = 0;
@@ -964,6 +998,7 @@ int main(void) {
     sde_connector_fod_post_kickoff(&conn, &atomic, true);
     assert(!p.fod_hbm_requested && p.fod_hbm_enabled && !p.fod_ui && !icon_value);
     assert(fod_off_work.queued==1 && transfers==prior+1);
+    assert(!allocated && white[2].msg.tx_buf[1] == 0x0b);
     int *locks[]={&drm.mode_config.connection_mutex.mutex,&vm.vm_res_lock,
                   &display.display_lock,&p.panel_lock};
 #define run_off() do { assert(fod_off_work.queued); fod_off_work.queued=0; \
@@ -1008,6 +1043,28 @@ int main(void) {
     assert(fod_off.expires==deadline && transfers==prior+2);
     run_off();
     assert(!p.fod_hbm_enabled && !p.fod_ui && transfers==prior+3);
+
+    /* Target zero is independent of the touch state. Race the publication
+     * of the requested flag after the session has already been assigned.
+     */
+    struct k9e_reader reader = {0};
+    struct k9e_local_hbm_req cancel = {.base.flag=1};
+    k9e_fod_contact(true);
+    mutex_lock(&p.panel_lock);
+    assert(!k9e_cancel_local_hbm(&reader,&cancel) && contact_down);
+    assert(k9e_fod_released(&p) && contact_release.queued);
+    p.fod_hbm_requested=p.fod_hbm_enabled=true;
+    mutex_unlock(&p.panel_lock);
+    contact_release.queued=0;
+    contact_release_worker(&contact_release);
+    assert(!p.fod_hbm_requested && contact_down && fod_off_work.queued && transfers==prior+3);
+    run_off();
+    assert(!p.fod_hbm_enabled && !p.fod_ui && transfers==prior+4);
+    assert(!k9e_cancel_local_hbm(&reader,&cancel) && contact_release.queued);
+    contact_release.queued=0;
+    contact_release_worker(&contact_release);
+    assert(!fod_off_work.queued && transfers==prior+4 && contact_down);
+    k9e_forget_contact(&p,true);
 
     /* An explicit cancellation uses the same guard. The fixture starts
      * from a previously enabled panel, never requests illumination here.
@@ -1107,6 +1164,13 @@ int main(void) {
      * a failed transmission must not lead to another background write.
      */
     prior=transfers;
+    p.fod_hbm_requested=p.fod_hbm_enabled=true;
+    assert(!k9e_cancel_local_hbm(&reader,&cancel) && contact_release.queued);
+    dsi_panel_request_fod_hbm(&p,true);
+    contact_release.queued=0;
+    contact_release_worker(&contact_release);
+    run_off();
+    assert(p.fod_hbm_enabled && p.fod_hbm_requested && transfers==prior);
     withdraw();
     dsi_panel_request_fod_hbm(&p,true);
     run_off();
@@ -1295,13 +1359,16 @@ def check_callbacks(root):
     code += extract(panel_h, r"^static inline bool k9e_fod_released\(.*?^\}")
     code += extract(features, r"^void k9e_update_icon\(.*?^\}")
     code += features[features.index("static bool contact_down;"):features.index("EXPORT_SYMBOL_GPL(k9e_fod_contact)")]
+    code += extract(features, r"^struct k9e_local_hbm_req \{.*?^\};")
+    code += extract(features, r"^static int k9e_cancel_local_hbm\([^;]+?^\{.*?^\}")
+    code += extract(panel, r"^static ssize_t sysfs_fod_hbm_write\(.*?^\}")
     code += extract(panel, r"^static ssize_t sysfs_fod_ui_read\(.*?^\}")
     for name in ("dsi_display_get_fps", "panel_info_show", "dynamic_fps_show",
                  "dsi_mi_display_init", "dsi_mi_display_deinit", "dsi_display_unpublish",
                  "dsi_display_get_num_of_displays", "dsi_display_get_active_displays"):
         code += extract(display, rf"^(?:static )?(?:int|ssize_t|void) {name}\(.*?^\}}")
     for name in ("update_doze", "set_doze_status", "request_doze_power", "update_cmd_reg51",
-                 "update_k9e_alpha", "set_fod_hbm", "fod_off_locked", "expire_fod",
+                 "prepare_k9e_alpha", "tx_k9e_white", "set_fod_hbm", "fod_off_locked", "expire_fod",
                  "enable", "post_enable", "disable", "is_fod_hbm_applied",
                  "withdraw_fod_ui", "drop_released_fod",
                  "request_fod_hbm", "apply_requested_fod_hbm", "set_fod_ui"):

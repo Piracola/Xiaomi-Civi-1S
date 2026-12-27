@@ -130,9 +130,17 @@ static int copy_to_user(void *p, const void *data, size_t n) {
     if ((uintptr_t)p<4096 || !data) return 1;
     memcpy(p,data,n); return 0;
 }
-#define copy_from_user(p,d,n) copy_to_user(p,d,n)
+static uint64_t *replace_session;
+static bool *close_reader;
+static int copy_from_user(void *dst, const void *src, size_t len) {
+    if (replace_session) ++*replace_session;
+    if (close_reader) *close_reader=true;
+    return copy_to_user(dst,src,len);
+}
 enum dsi_doze_mode_type {DSI_DOZE_MODE_NOLP, DSI_DOZE_MODE_LP_LBM, DSI_DOZE_MODE_LP_HBM};
 struct work_struct { int queued; };
+static struct work_struct contact_release;
+#define schedule_work(w) do { assert(events_lock.taken); ++(w)->queued; } while (0)
 typedef uint8_t u8;
 typedef uint64_t u64;
 static u64 now;
@@ -240,6 +248,9 @@ CHECKS = r"""
 int main(void) {
     _Static_assert(MI_DISP_IOCTL_VERSION == 0x800c4400U, "version");
     _Static_assert(MI_DISP_IOCTL_SET_FEATURE == 0xc0304401U, "feature");
+    _Static_assert(K9E_SET_LOCAL_HBM == 0x400c440eU, "local HBM");
+    _Static_assert(sizeof(struct k9e_local_hbm_req) == 12 &&
+                   offsetof(struct k9e_local_hbm_req,target) == 8, "local HBM payload");
     _Static_assert(DISP_FEATURE_DOZE_BRIGHTNESS == 3, "AOD feature");
     _Static_assert(MI_DISP_IOCTL_GET_BRIGHTNESS == 0x8010440bU, "brightness");
     _Static_assert(MI_DISP_IOCTL_REGISTER_EVENT == 0x400c4407U, "register");
@@ -343,7 +354,48 @@ int main(void) {
     p.bl_config.lp_mode=p.bl_config.allow_bl_update=true;
     struct disp_doze_brightness_req set={.doze_brightness=1};
     assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EBADF);
+    struct k9e_local_hbm_req cancel = {.base={1,0}};
+#define cancel_hbm() feature_ioctl(&a,K9E_SET_LOCAL_HBM,(uintptr_t)&cancel)
+    assert(cancel_hbm()==-EBADF);
     a.f_mode=FMODE_WRITE;
+    assert(feature_ioctl(&a,K9E_SET_LOCAL_HBM,0)==-EFAULT);
+    assert(feature_ioctl(&a,0x4010440eU,(uintptr_t)&cancel)==-ENOTTY);
+    assert(!cancel_hbm() && !contact_release.queued);
+    p.k9e_fod_session = (1ULL << 32) + 5;
+    p.fod_hbm_requested = true;
+    cancel.base.flag=2;
+    assert(cancel_hbm()==-EINVAL);
+    cancel.base.flag=1;
+    cancel.base.disp_id=1;
+    assert(cancel_hbm()==-EINVAL);
+    cancel.base.disp_id=0;
+    for (cancel.target=1;cancel.target<=5;cancel.target++) assert(cancel_hbm()==-EOPNOTSUPP);
+    cancel.target=UINT32_MAX;
+    assert(cancel_hbm()==-EOPNOTSUPP);
+    cancel.target=0;
+    fod_off_stopped=true;
+    assert(cancel_hbm()==-ENODEV);
+    fod_off_stopped=false;
+    replace_session=&p.k9e_fod_session;
+    assert(cancel_hbm()==-ECANCELED);
+    replace_session=NULL;
+    close_reader=&a.private_data->dead;
+    assert(cancel_hbm()==-ENODEV);
+    close_reader=NULL;
+    a.private_data->dead=false;
+    assert(!contact_release.queued && !p.k9e_release_session && !transfers);
+    mutex_lock(&access_lock);
+    mutex_lock(&p.panel_lock);
+    assert(!cancel_hbm() && k9e_fod_released(&p) && contact_release.queued==1);
+    cancel.base.flag=0;
+    assert(!cancel_hbm() && contact_release.queued==1);
+    mutex_unlock(&p.panel_lock);
+    mutex_unlock(&access_lock);
+    assert(!events_lock.taken && !transfers && !feature_ready(a.private_data));
+    assert(p.fod_hbm_requested && !p.fod_hbm_enabled && !p.fod_ui && !p.k9e_icon_ready);
+    ++p.k9e_fod_session;
+    p.fod_hbm_requested=false;
+    assert(!k9e_fod_released(&p));
     assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EAGAIN);
     p.k9e_aod.valid=true;
 #define reject(field,bad) do { __typeof__(field) old=(field); (field)=(bad); \
@@ -612,6 +664,8 @@ def check(root):
     for name in ("aod_tx", "panel_apply", "aod_apply"):
         code += extract(aod, rf"^(?:static )?int k9e_{name}\(.*?^\}}")
     code += text[text.index("static ssize_t feature_read"):text.index("static const struct file_operations")]
+    code += extract(text, r"^static void k9e_release_locked\(.*?^\}")
+    code += extract(text, r"^static int k9e_cancel_local_hbm\([^;]+?^\{.*?^\}")
     for function in ("brightness_clone_store", "clone_max", "clone_get", "clone_set"):
         code += extract(text, rf"^static (?:int|ssize_t) {function}\(.*?^\}}")
     thermal = (root / "drivers/thermal/thermal_sysfs.c").read_text()

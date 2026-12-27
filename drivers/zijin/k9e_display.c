@@ -44,6 +44,7 @@ static DEFINE_MUTEX(access_lock);
 static DEFINE_SPINLOCK(events_lock);
 static LIST_HEAD(readers);
 static struct dsi_display *primary;
+static bool fod_off_stopped;
 static struct cdev *feature;
 static struct thermal_cooling_device *cooler;
 static u32 clone_value;
@@ -60,6 +61,15 @@ struct k9e_info32 {
 
 #define K9E_PANEL32 _IOWR('D', 0x04, struct k9e_info32)
 #define K9E_WP32    _IOWR('D', 0x05, struct k9e_info32)
+
+/* HyperOS disp_ioctls[14] uses the same layout on both ABIs. */
+struct k9e_local_hbm_req {
+	struct disp_base base;
+	u32 target;
+};
+
+#define K9E_SET_LOCAL_HBM _IOW('D', 0x0e, struct k9e_local_hbm_req)
+static int k9e_cancel_local_hbm(struct k9e_reader *reader, void __user *ptr);
 
 static int read_white_point(char *buf, size_t size)
 {
@@ -451,6 +461,10 @@ static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	if (READ_ONCE(reader->dead))
 		return -ENODEV;
 	switch (cmd) {
+	case K9E_SET_LOCAL_HBM:
+		if (!(file->f_mode & FMODE_WRITE))
+			return -EBADF;
+		return k9e_cancel_local_hbm(reader, ptr);
 	case MI_DISP_IOCTL_SET_DOZE_BRIGHTNESS:
 		if (!(file->f_mode & FMODE_WRITE))
 			return -EBADF;
@@ -652,8 +666,6 @@ static struct thermal_cooling_device_ops clone_ops = {
 	.set_cur_state = clone_set,
 };
 
-static bool fod_off_stopped;
-
 static int register_features(struct dsi_display *display, struct device_node *mdp)
 {
 	struct device *dev;
@@ -806,6 +818,15 @@ static void contact_release_worker(struct work_struct *work)
 }
 static DECLARE_WORK(contact_release, contact_release_worker);
 
+/* events_lock serializes release tokens with icon publication and unbind. */
+static void k9e_release_locked(struct dsi_panel *panel, u64 session)
+{
+	if (session && READ_ONCE(panel->k9e_release_session) != session) {
+		WRITE_ONCE(panel->k9e_release_session, session);
+		schedule_work(&contact_release);
+	}
+}
+
 void k9e_forget_contact(struct dsi_panel *panel, bool reset)
 {
 	unsigned long flags;
@@ -824,7 +845,6 @@ void k9e_fod_contact(bool down)
 {
 	struct dsi_panel *panel;
 	unsigned long flags;
-	u64 session;
 
 	spin_lock_irqsave(&events_lock, flags);
 	if (!primary || down == contact_down)
@@ -832,16 +852,53 @@ void k9e_fod_contact(bool down)
 	contact_down = down;
 	if (!down) {
 		panel = primary->panel;
-		session = READ_ONCE(panel->k9e_fod_session);
-		if (session) {
-			WRITE_ONCE(panel->k9e_release_session, session);
-			schedule_work(&contact_release);
-		}
+		k9e_release_locked(panel, READ_ONCE(panel->k9e_fod_session));
 	}
 out:
 	spin_unlock_irqrestore(&events_lock, flags);
 }
 EXPORT_SYMBOL_GPL(k9e_fod_contact);
+
+/* Only target zero unambiguously withdraws K9E illumination. Do not
+ * interpret other panels' target numbers or change physical touch state.
+ * Snapshot before usercopy so a delayed caller cannot cancel a new session.
+ */
+static int k9e_cancel_local_hbm(struct k9e_reader *reader, void __user *ptr)
+{
+	struct k9e_local_hbm_req req;
+	unsigned long flags;
+	u64 session;
+	int rc = 0;
+
+	spin_lock_irqsave(&events_lock, flags);
+	if (reader->dead || !primary || fod_off_stopped) {
+		spin_unlock_irqrestore(&events_lock, flags);
+		return -ENODEV;
+	}
+	session = READ_ONCE(primary->panel->k9e_fod_session);
+	spin_unlock_irqrestore(&events_lock, flags);
+
+	if (copy_from_user(&req, ptr, sizeof(req)))
+		return -EFAULT;
+	if (req.base.disp_id != MI_DISP_PRIMARY ||
+	    req.base.flag > MI_DISP_FLAG_NONBLOCK)
+		return -EINVAL;
+	if (req.target)
+		return -EOPNOTSUPP;
+
+	/* The panel worker checks fod_hbm_requested under panel_lock.
+	 * A request can still be publishing that flag for this session.
+	 */
+	spin_lock_irqsave(&events_lock, flags);
+	if (reader->dead || !primary || fod_off_stopped)
+		rc = -ENODEV;
+	else if (session != READ_ONCE(primary->panel->k9e_fod_session))
+		rc = -ECANCELED;
+	else
+		k9e_release_locked(primary->panel, session);
+	spin_unlock_irqrestore(&events_lock, flags);
+	return rc;
+}
 
 void k9e_display_bind(struct dsi_display *display)
 {

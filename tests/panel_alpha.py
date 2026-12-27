@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Import the pinned MiCode K9E table and exercise the compiled overlay's 0x87 slots."""
+"""Exercise K9E 0x87 and per-panel D0 slots using only offline data."""
 import hashlib
 import os
 from pathlib import Path
@@ -49,9 +49,21 @@ def alpha_declarations(root):
     header = (root / DSI / "dsi_panel.h").read_text()
     panel = (root / DSI / "dsi_panel.c").read_text()
     return (r"""
+#include <stdlib.h>
 typedef uint16_t u16;
 #define MIPI_DSI_DCS_LONG_WRITE 0x39
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define GFP_NOWAIT 0
+static int fail_copy, allocated;
+static int *esd_in_copy;
+static void *kmemdup(const void *src, size_t length, int flags) {
+    if (fail_copy) return NULL;
+    if (esd_in_copy) *esd_in_copy = 1;
+    void *dest = malloc(length);
+    assert(dest && !allocated++);
+    return memcpy(dest, src, length);
+}
+static void kfree(void *p) { assert(p && allocated-- == 1); free(p); }
 #ifndef min
 #define min(a,b) ((a) < (b) ? (a) : (b))
 #endif
@@ -120,6 +132,16 @@ typedef uint8_t u8;
 #define DSI_ERR(...) ((void)0)
 #define ENOTSUPP EOPNOTSUPP
 #define atomic_read(p) (*(p))
+#define READ_ONCE(v) (v)
+#define __iomem
+#define ALIGN(n,a) (((n)+(a)-1)&~((a)-1))
+#define QCOM_SMEM_HOST_ANY (-1)
+#define EPROBE_DEFER 517
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((intptr_t)(p))
+#define xchg(p,v) __atomic_exchange_n((p),(v),__ATOMIC_SEQ_CST)
+#define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define smp_store_release(p,v) __atomic_store_n((p),(v),__ATOMIC_RELEASE)
 enum dsi_cmd_set_type { DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT,
     DSI_CMD_SET_MI_LOCAL_HBM_HLPM_WHITE_1000NIT, DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_HLPM,
     DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_LLPM, DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL };
@@ -155,11 +177,61 @@ struct dsi_panel {
     struct { bool ext_bridge_mode; } host_config;
     struct host *host;
     const char *name;
-    bool panel_initialized, fod_hbm_enabled, fod_hbm_dirty;
+    bool panel_initialized, fod_hbm_requested, fod_hbm_enabled, fod_hbm_dirty;
+    u64 k9e_fod_session, k9e_release_session;
     int esd_recovery_pending, doze_mode_active, doze_mode_requested;
     int local_hbm_on_1000nit_51_index, local_hbm_off_to_normal_51_index;
 };
 static int missing, bad_index, writes, bl_rc;
+/* Distinct synthetic triplets. The second and green-only slots must stay out. */
+static const u8 rgb[6] = { 0x01,0x23,0x04,0x56,0x07,0x89 };
+static u8 smem[24] = { 0x01,0x23,0x04,0x56,0x07,0x89,
+                       0x02,0x34,0x05,0x67,0x08,0x9a,0x09,0x40,
+                       0,0,0,0,0,0,0xaa,0xbb,0xcc,0xdd };
+static size_t item_size = 20;
+static int smem_reads, lookups, tx_rc, item_error;
+static u8 sent_aa[3];
+static struct dsi_panel *retry_in_get;
+static void dsi_panel_retry_k9e_rgb(struct dsi_panel *panel);
+static void *qcom_smem_get(unsigned host, unsigned item, size_t *size) {
+    assert(host == (unsigned)-1 && item == 499);
+    ++lookups;
+    if (retry_in_get) {
+        assert(!retry_in_get->k9e_alpha.rgb_valid && !retry_in_get->k9e_alpha.rgb_retry);
+        dsi_panel_retry_k9e_rgb(retry_in_get);
+    }
+    if (item_error) return item_error == 1 ? NULL : (void *)(intptr_t)item_error;
+    *size = item_size;
+    return smem;
+}
+static void memcpy_fromio(void *dst, const void *src, size_t length) {
+    assert(src == smem && length == 20 && length <= item_size);
+    ++smem_reads;
+    memcpy(dst, src, length);
+}
+static int dsi_panel_tx_cmds(struct dsi_panel *p, enum dsi_cmd_set_type type,
+                            const struct dsi_panel_cmd_set *tx) {
+    struct dsi_panel_cmd_set *dt = &p->cur_mode->priv_info->cmd_sets[type];
+    int slot = type == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT ? 2 : 7;
+    assert(p->fod_hbm_requested && p->fod_hbm_dirty && !p->esd_recovery_pending);
+    assert(tx->cmds != dt->cmds && tx->count == dt->count && allocated == 1);
+    for (int i=0; i<(int)tx->count; ++i) {
+        assert(tx->cmds[i].msg.tx_len == dt->cmds[i].msg.tx_len &&
+               tx->cmds[i].msg.type == dt->cmds[i].msg.type);
+        if (i == slot) {
+            const u8 *data = tx->cmds[i].msg.tx_buf;
+            assert(data != dt->cmds[i].msg.tx_buf && data[0] == 0xd0);
+            assert(!memcmp(data + 1, rgb, 6));
+        } else if (i == slot + 3) {
+            assert(tx->cmds[i].msg.tx_buf != dt->cmds[i].msg.tx_buf);
+            memcpy(sent_aa, tx->cmds[i].msg.tx_buf, sizeof(sent_aa));
+        } else {
+            assert(tx->cmds[i].msg.tx_buf == dt->cmds[i].msg.tx_buf);
+        }
+    }
+    ++writes;
+    return tx_rc;
+}
 static void k9e_doze_event(struct dsi_panel *panel) {
     assert(!panel->k9e_aod.uncertain && !panel->k9e_aod.zero);
 }
@@ -169,6 +241,7 @@ static int panel_id(void *data, const char *name, u64 *id) {
     return missing == 1 ? -EINVAL : 0;
 }
 static bool enabled(void *data, const char *name) {
+    if (!strcmp(name, "mi,lhbm-update-flag")) return missing != 7;
     assert(!strcmp(name, "mi,local-hbm-enabled"));
     return missing != 2;
 }
@@ -202,7 +275,8 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
     struct host host = {&ops};
     struct dsi_panel p = {.host = &host, .cur_mode = &mode, .panel_initialized = true,
         .utils = {NULL, panel_id, enabled, parse}, .local_hbm_on_1000nit_51_index = -1,
-        .name = "xiaomi 42 02 0a cmd mode dsc dsi panel"};
+        .name = "xiaomi 42 02 0a cmd mode dsc dsi panel",
+        .fod_hbm_requested = true, .k9e_fod_session = 1};
     enum dsi_cmd_set_type type = slot == 5 ? DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT :
                                             DSI_CMD_SET_MI_LOCAL_HBM_HLPM_WHITE_1000NIT;
     struct dsi_panel_cmd_set *set = &info.cmd_sets[type];
@@ -210,8 +284,14 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
     u8 *bytes = commands[slot].msg.tx_buf;
     u8 saved_d0[7];
     memcpy(saved_d0, commands[slot - 3].msg.tx_buf, sizeof(saved_d0));
+#define check_templates() do { \
+    assert(!memcmp(commands[slot-3].msg.tx_buf, saved_d0, sizeof(saved_d0))); \
+    assert(!memcmp(commands[slot].msg.tx_buf, "\x87\x0f\xff", 3)); \
+    assert(!memcmp(commands[slot+1].msg.tx_buf, "\x51\x07\xff", 3)); \
+} while (0)
     p.doze_mode_active = slot == 5 ? DSI_DOZE_MODE_NOLP : DSI_DOZE_MODE_LP_LBM;
     writes = 0;
+    lookups = smem_reads = 0;
     for (missing = 1; missing <= 6; ++missing) {
         assert(dsi_panel_parse_k9e_alpha(&p) < 0);
         assert(dsi_panel_set_fod_hbm(&p, true) < 0);
@@ -221,6 +301,62 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
     assert(dsi_panel_parse_k9e_alpha(&p) < 0);
     assert(dsi_panel_set_fod_hbm(&p, true) < 0);
     bad_index = 0;
+    missing = 7;
+    assert(!dsi_panel_parse_k9e_alpha(&p) && p.k9e_alpha.valid && !p.k9e_alpha.rgb_valid);
+    assert(dsi_panel_set_fod_hbm(&p, true) == -ENODATA && !lookups);
+    missing = 0;
+    int permanent[] = {1,-EINVAL,-ENOENT,-ENXIO,-EIO,-EAGAIN};
+    for (u32 i = 0; i < ARRAY_SIZE(permanent); ++i) {
+        item_error = permanent[i];
+        int before = lookups;
+        assert(!dsi_panel_parse_k9e_alpha(&p) && !p.k9e_alpha.rgb_valid);
+        dsi_panel_retry_k9e_rgb(&p);
+        assert(!p.k9e_alpha.rgb_retry && lookups==before+1);
+        assert(dsi_panel_set_fod_hbm(&p, true) == -ENODATA && !smem_reads);
+    }
+    for (int k = 0; k < 8; ++k) {
+        item_error = k & 1 ? -EPROBE_DEFER : -ETIMEDOUT;
+        int before = lookups;
+        assert(!dsi_panel_parse_k9e_alpha(&p) && !p.k9e_alpha.rgb_valid);
+        assert(p.k9e_alpha.rgb_retry && lookups==before+1);
+        assert(dsi_panel_set_fod_hbm(&p,true)==-ENODATA && lookups==before+1);
+        if (k < 6) item_error = 0;
+        item_size = k/2 == 1 ? 14 : 20;
+        smem[14] = k/2 == 2;
+        retry_in_get = &p;
+        dsi_panel_retry_k9e_rgb(&p);
+        retry_in_get = NULL;
+        item_error = smem[14] = 0;
+        item_size = 20;
+        dsi_panel_retry_k9e_rgb(&p);
+        assert(lookups==before+2 && !p.k9e_alpha.rgb_retry && p.k9e_alpha.rgb_valid==(k<2));
+        if (k<2) assert(!memcmp(p.k9e_alpha.white_rgb, rgb, 6));
+        else assert(dsi_panel_set_fod_hbm(&p, true)==-ENODATA);
+    }
+    for (item_size = 0; item_size <= 64; ++item_size) {
+        bool valid = item_size == 20 || item_size == 24;
+        int previous = smem_reads;
+        assert(!dsi_panel_parse_k9e_alpha(&p) && p.k9e_alpha.valid);
+        assert(p.k9e_alpha.rgb_valid == valid && smem_reads == previous + valid);
+        assert(!p.k9e_alpha.rgb_retry);
+        if (valid) assert(!memcmp(p.k9e_alpha.white_rgb, rgb, 6));
+        else assert(dsi_panel_set_fod_hbm(&p, true) == -ENODATA);
+    }
+    item_size = (size_t)-1;
+    assert(!dsi_panel_parse_k9e_alpha(&p) && !p.k9e_alpha.rgb_valid);
+    item_size = slot == 5 ? 20 : 24;
+    for (int i = 14; i < 20; ++i) {
+        smem[i] = 1;
+        assert(!dsi_panel_parse_k9e_alpha(&p) && !p.k9e_alpha.rgb_valid);
+        smem[i] = 0;
+    }
+    for (int i = 0; i < 6; i += 2) {
+        smem[i] = 0x10;
+        assert(!dsi_panel_parse_k9e_alpha(&p) && !p.k9e_alpha.rgb_valid);
+        smem[i] = smem[i+1] = 0;
+        assert(!dsi_panel_parse_k9e_alpha(&p) && !p.k9e_alpha.rgb_valid);
+        memcpy(smem, rgb, 6);
+    }
     assert(!dsi_panel_parse_k9e_alpha(&p));
     info.dsc_enabled = false;
     assert(dsi_panel_set_fod_hbm(&p, true) < 0);
@@ -237,6 +373,9 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
     bytes[0] = 0x6f;
     assert(dsi_panel_set_fod_hbm(&p, true) < 0);
     bytes[0] = 0x87;
+    bytes[1] ^= 1;
+    assert(dsi_panel_set_fod_hbm(&p, true) == -EINVAL);
+    bytes[1] ^= 1;
     commands[slot].msg.tx_len = 2;
     assert(dsi_panel_set_fod_hbm(&p, true) < 0);
     commands[slot].msg.tx_len = 3;
@@ -247,6 +386,55 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
     assert(dsi_panel_set_fod_hbm(&p, true) == -ERANGE);
     assert(!writes && !p.fod_hbm_dirty && !p.fod_hbm_enabled && bytes[1] == 15 && bytes[2] == 255);
     p.k9e_alpha.last_nonzero = 0;
+    set->count = count - 1;
+    assert(dsi_panel_set_fod_hbm(&p, true) == -EINVAL);
+    set->count = count;
+    p.local_hbm_on_1000nit_51_index = -2;
+    assert(dsi_panel_set_fod_hbm(&p, true) == -EINVAL);
+    p.local_hbm_on_1000nit_51_index = slot + 1;
+    assert(dsi_panel_set_fod_hbm(&p, true) == -EINVAL);
+    p.local_hbm_on_1000nit_51_index = -1;
+    check_templates();
+    for (int i = slot-5; i <= (int)slot-3; ++i) {
+        struct dsi_cmd_desc saved = commands[i];
+        commands[i].msg.tx_len--;
+        assert(dsi_panel_set_fod_hbm(&p, true) == -EINVAL);
+        commands[i] = saved;
+        commands[i].msg.type = 0x15;
+        assert(dsi_panel_set_fod_hbm(&p, true) == -EINVAL);
+        commands[i] = saved;
+        commands[i].msg.tx_buf = NULL;
+        assert(dsi_panel_set_fod_hbm(&p, true) == -EINVAL);
+        commands[i] = saved;
+        commands[i].msg.tx_buf[1] ^= 1;
+        assert(dsi_panel_set_fod_hbm(&p, true) == -EINVAL);
+        commands[i].msg.tx_buf[1] ^= 1;
+        check_templates();
+    }
+    fail_copy = 1;
+    assert(dsi_panel_set_fod_hbm(&p, true) == -ENOMEM && !allocated);
+    check_templates();
+    fail_copy = 0;
+    esd_in_copy = &p.esd_recovery_pending;
+    assert(dsi_panel_set_fod_hbm(&p, true) == -EAGAIN && !allocated);
+    check_templates();
+    esd_in_copy = NULL;
+    p.esd_recovery_pending = 0;
+    p.fod_hbm_requested = false;
+    assert(dsi_panel_set_fod_hbm(&p, true) == -ECANCELED && !allocated);
+    check_templates();
+    p.fod_hbm_requested = true;
+    p.k9e_release_session = 1;
+    assert(dsi_panel_set_fod_hbm(&p, true) == -ECANCELED && !allocated);
+    check_templates();
+    p.k9e_release_session = 0;
+    assert(!writes && !p.fod_hbm_dirty && !p.fod_hbm_enabled);
+    tx_rc = -EIO;
+    assert(dsi_panel_set_fod_hbm(&p, true) == -EIO && writes == 1);
+    assert(!allocated && p.fod_hbm_dirty && !p.fod_hbm_enabled);
+    check_templates();
+    tx_rc = writes = 0;
+    int init_reads = lookups;
     for (u32 level = 0; level < 4096; ++level) {
         assert(!dsi_panel_set_backlight(&p, level));
         assert(p.k9e_aod.valid && p.k9e_aod.normal == level);
@@ -259,14 +447,21 @@ static void exercise(struct dsi_cmd_desc *commands, u32 count, u32 slot) {
             u32 expected = k9e_alpha_table[slot == 5 ? level : min(level, cap)];
             p.fod_hbm_enabled = false;
             assert(!dsi_panel_set_fod_hbm(&p, true) && p.fod_hbm_enabled);
-            assert(bytes[0] == 0x87 && bytes[1] == (expected >> 8) && bytes[2] == (expected & 0xff));
-            assert(!memcmp(commands[slot - 3].msg.tx_buf, saved_d0, sizeof(saved_d0)));
-            assert(!memcmp(commands[slot + 1].msg.tx_buf, "\x51\x07\xff", 3));
+            assert(sent_aa[0] == 0x87 && sent_aa[1] == expected >> 8 && sent_aa[2] == (expected & 0xff));
+            check_templates();
             assert(!memcmp(commands[slot + 2].msg.tx_buf, "\x6f\x02", 2));
             assert(!memcmp(commands[slot + 3].msg.tx_buf, "\x87\x05", 2));
         }
     }
     assert(writes == (slot == 5 ? 4096 : 8192));
+    assert(!allocated && init_reads == lookups);
+    p.k9e_alpha.rgb_valid = p.fod_hbm_requested = false;
+    p.local_hbm_off_to_normal_51_index = -1;
+    struct dsi_cmd_desc off = {0};
+    info.cmd_sets[slot == 5 ? DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL :
+                             DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_HLPM] =
+        (struct dsi_panel_cmd_set){&off, 1};
+    assert(!dsi_panel_set_fod_hbm(&p, false) && !p.fod_hbm_enabled);
     bl_rc = -EIO;
     assert(dsi_panel_set_backlight(&p, 12) == -EIO && p.k9e_alpha.last_nonzero == 4095);
     assert(!p.k9e_aod.valid);
@@ -283,7 +478,14 @@ int main(void) {
 def check(root, out):
     panel = (root / DSI / "dsi_panel.c").read_text()
     code = MOCK + alpha_declarations(root) + PANEL
-    for name in ("parse_k9e_alpha", "update_k9e_alpha", "set_fod_hbm", "set_backlight"):
+    code += extract((root / DSI / "dsi_panel.h").read_text(),
+                    r"^static inline bool k9e_fod_released\(.*?^\}")
+    code += extract(panel, r"^static bool dsi_panel_read_k9e_rgb\(.*?^\}")
+    code += extract(panel, r"^static void dsi_panel_retry_k9e_rgb\(.*?^\}")
+    init = extract(panel, r"^int dsi_panel_drv_init\(.*?^\}")
+    assert init.index("dsi_panel_retry_k9e_rgb(panel)") < init.index("mutex_lock(&panel->panel_lock)")
+    assert panel.count("dsi_panel_retry_k9e_rgb(") == 2
+    for name in ("parse_k9e_alpha", "prepare_k9e_alpha", "tx_k9e_white", "set_fod_hbm", "set_backlight"):
         code += extract(panel, rf"^(?:static )?int dsi_panel_{name}\(.*?^\}}")
     code += CASES + "".join(build_modes(out)) + "return 0;\n}\n"
     with tempfile.TemporaryDirectory() as work:
@@ -299,4 +501,4 @@ if __name__ == "__main__":
         import_table(Path(sys.argv[2]), Path(sys.argv[3]))
     else:
         check(Path(sys.argv[1]), Path(sys.argv[2]))
-        print("K9E 0x87: 60/120 Hz, normal and two AOD levels, invalid slots and 4096 values passed")
+        print("K9E 0x87 and D0: 60/120 Hz, two SMEM layouts, normal and two AOD levels, invalid slots and 4096 values passed")
