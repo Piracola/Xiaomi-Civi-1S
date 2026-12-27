@@ -11,7 +11,7 @@
 | [A · c8d3073](https://github.com/Piracola/Xiaomi-Civi-1S/commit/c8d3073f739ce6ee33ece52fedfdb8f95f945d86d59a0428cb6a95c0aa95d89b) | 合并 `ec01367` 的 BakaSU 与 `bd5ecf4` 的[定时器 RCU 和触控自检修复](stability.md)。两条父分支各自缺少另一侧的改动，历史构建不能直接配对。 |
 | [B · dab674f](https://github.com/Piracola/Xiaomi-Civi-1S/commit/dab674f25d63f792006715cf9406881eca2c3b4d4d2cf85551ec2cc231f61e26) | A 加 [zram 补丁](https://github.com/Piracola/Xiaomi-Civi-1S/blob/dab674f25d63f792006715cf9406881eca2c3b4d4d2cf85551ec2cc231f61e26/patches/zram-same.patch)及[差分测试](https://github.com/Piracola/Xiaomi-Civi-1S/blob/dab674f25d63f792006715cf9406881eca2c3b4d4d2cf85551ec2cc231f61e26/tests/zram_same.py)。撤销 `dab674f` 同时撤掉测试和应用入口，保留两项修复及 BakaSU。 |
 
-两版均未包含随后提交的[关机、充电和息屏修复](https://github.com/Piracola/Xiaomi-Civi-1S/tree/ace35d6325e463a5d1f8a0ff6c0a89b2ab146f2ea3a385fd18e776128589bb55)。若采用这些修复，先重新验证不含性能改动的对照，再单独加回候选。真机准入前必须复查这些路径。
+精确复现对照时检出 A。若在本实验分支后续版本用 `git revert dab674f` 撤销候选，保留后续文档和其他提交，同步更新 README，重新跑四组。[主线 3f5a429](https://github.com/Piracola/Xiaomi-Civi-1S/tree/3f5a429495d1f8ac14f7bbdf86ff5e6c6035f1ea2c9c82037cea31beff39689c)已恢复普通内核构建，并包含本轮两版均未采用的关机、充电、温度缓存和息屏修复。主线须单独对照，不能混用两套结果。
 
 ## 选型和顺序
 
@@ -32,6 +32,8 @@
 **明确排除**已经引发[并发槽位泄漏](https://github.com/torvalds/linux/commit/ce4be9e4307c5a60701ff6e0cafa74caffdc54ce)的提前释放、[因写入失败撤销](https://github.com/torvalds/linux/commit/37887783b3fef877bf34b8992c9199864da4afcb)的删除 zram 慢分配，以及[上游已撤销](https://github.com/torvalds/linux/commit/8b52c7261e04f1325f47e2b173a9d4b980e8f858)的 Binder 自旋锁改造。保留安全策略、热保护、频率和功耗限制。
 
 ## 首轮离线证据
+
+**手机配置。** [A 的四项作业](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52072485050)与 [B 的四项作业](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52072761025)均通过。八份报告已按 GitHub 提供的压缩包摘要校验。各配置成对比较，最终配置、14,466 行符号表、设备树、BakaSU 调用点、硬件报告及装载顺序一致。模块版检查 110 个模块，内置版 105 个。每组覆盖 390 个原厂位置，无线配置取并集覆盖 392 个。构建保留两条 Binder 冻结相关的未使用函数告警。四份 B 的 `__zram_bvec_write` 均能看到偏移 4088 的末字加载，A 则先加载相邻两字。
 
 **比较次数有增有减。** 对两个实际函数单独计数。只改末字，A 比较 511 次，B 比较 1 次。只改第二个字，从 1 次增至 2 次。整页相同仍各 511 次。首尾分属不同缓存行，不能把少做的比较直接换算成手机加速比例。
 
