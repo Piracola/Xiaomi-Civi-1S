@@ -95,7 +95,7 @@
  	struct completion		fw_buf_ack;
  	struct completion		fw_update_ack;
  	struct psy_state		psy_list[PSY_TYPE_MAX];
-@@ -505,4 +532,7 @@
+@@ -505,4 +532,17 @@
  	struct delayed_work		charger_debug_info_print_work;
  	/* To track the driver initialization status */
  	bool				initialized;
@@ -104,9 +104,66 @@
 +	ktime_t				last_temp_time;
 +	int				last_temp;
 +};
++
++int battery_chg_write(struct battery_chg_dev *bcdev, void *data, int len);
++int write_property_id(struct battery_chg_dev *bcdev, struct psy_state *pst,
++		      u32 prop_id, u32 val);
++int read_property_id(struct battery_chg_dev *bcdev, struct psy_state *pst,
++		     u32 prop_id);
++int usb_psy_get_prop(struct power_supply *psy, enum power_supply_property prop,
++		     union power_supply_propval *pval);
++void generate_xm_charge_uvent(struct work_struct *work);
++void xm_charger_debug_info_print_work(struct work_struct *work);
 --- a/drivers/power/supply/qti_battery_charger_xiaomi.c
 +++ b/drivers/power/supply/qti_battery_charger_xiaomi.c
-@@ -324,19 +324,17 @@
+@@ -11,16 +11,6 @@
+ 
+ #include "qti_battery_charger.h"
+ 
+-extern int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
+-			     int len);
+-extern int write_property_id(struct battery_chg_dev *bcdev,
+-			     struct psy_state *pst, u32 prop_id, u32 val);
+-extern int read_property_id(struct battery_chg_dev *bcdev,
+-			    struct psy_state *pst, u32 prop_id);
+-extern int usb_psy_get_prop(struct power_supply *psy,
+-			    enum power_supply_property prop,
+-			    union power_supply_propval *pval);
+-
+ extern const char *const power_supply_usb_type_text[];
+ 
+ static const char *const power_supply_usbc_text[] = {
+@@ -42,5 +32,5 @@
+ 
+-int StringToHex(char *str, unsigned char *out, unsigned int *outlen)
++static int StringToHex(char *str, unsigned char *out, unsigned int *outlen)
+ {
+ 	char *p = str;
+ 	char high = 0, low = 0;
+@@ -81,5 +71,5 @@
+ 
+ 	pr_debug(
+-		"psy: prop_id:%d size:%d data[0]:0x%x data[1]:0x%x data[2]:0x%x data[3]:0x%x\n",
++		"psy: prop_id:%u size:%zu data[0]:0x%x data[1]:0x%x data[2]:0x%x data[3]:0x%x\n",
+ 		req_msg.property_id, sizeof(req_msg), req_msg.data[0],
+ 		req_msg.data[1], req_msg.data[2], req_msg.data[3]);
+@@ -117,6 +107,6 @@
+ 	memcpy(req_msg.digest, buff, BATTERY_DIGEST_LEN);
+ 
+-	pr_debug("psy: prop_id:%d size:%d\n", req_msg.property_id,
++	pr_debug("psy: prop_id:%u size:%zu\n", req_msg.property_id,
+ 		 sizeof(req_msg));
+ 
+ 	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
+@@ -161,6 +151,6 @@
+ 		       total_length - serial_number * MAX_STR_LEN);
+ 
+-	pr_debug("psy: prop_id:%d size:%d\n", req_msg.property_id,
++	pr_debug("psy: prop_id:%u size:%zu\n", req_msg.property_id,
+ 		 sizeof(req_msg));
+ 
+ 	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
+@@ -324,19 +314,17 @@
  	struct battery_chg_dev *bcdev =
  		container_of(c, struct battery_chg_dev, battery_class);
  	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
@@ -131,7 +188,15 @@
  }
  static CLASS_ATTR_RO(real_type);
  
-@@ -3182,7 +3180,9 @@
+@@ -2298,6 +2286,6 @@
+ 		for (i = 0; i < USBPD_UVDM_SS_LEN; i++) {
+ 			memset(data, 0, sizeof(data));
+-			snprintf(data, sizeof(data), "%08lx",
++			snprintf(data, sizeof(data), "%08x",
+ 				 bcdev->ss_auth_data[i]);
+ 			strlcat(str_buf, data, sizeof(str_buf));
+ 		}
+@@ -3182,7 +3170,9 @@
  
  	return count;
  }
@@ -142,7 +207,7 @@
  static ssize_t shipmode_count_reset_show(struct class *c,
  					struct class_attribute *attr, char *buf)
  {
-@@ -3197,6 +3197,9 @@
+@@ -3197,6 +3187,9 @@
  
  	return scnprintf(buf, PAGE_SIZE, "%u\n", pst->prop[XM_PROP_SHIPMODE_COUNT_RESET]);
  }
@@ -152,7 +217,7 @@
  static CLASS_ATTR_RW(shipmode_count_reset);
  
  static ssize_t sport_mode_store(struct class *c,
-@@ -3219,6 +3222,8 @@
+@@ -3219,6 +3212,8 @@
  	return count;
  }
  
@@ -161,7 +226,7 @@
  static ssize_t sport_mode_show(struct class *c,
  					struct class_attribute *attr, char *buf)
  {
-@@ -3233,7 +3238,11 @@
+@@ -3233,7 +3228,11 @@
  
  	return scnprintf(buf, PAGE_SIZE, "%u\n", pst->prop[XM_PROP_SPORT_MODE]);
  }
@@ -173,7 +238,7 @@
  
  static ssize_t cell1_volt_show(struct class *c,
  					struct class_attribute *attr, char *buf)
-@@ -3282,6 +3291,24 @@
+@@ -3282,6 +3281,24 @@
  	return scnprintf(buf, PAGE_SIZE, "%d\n", pst->prop[XM_PROP_FG_VENDOR_ID]);
  }
  static CLASS_ATTR_RO(fg_vendor);
@@ -198,7 +263,7 @@
  #endif
  
  #if defined(CONFIG_AI_RSOC_M20)
-@@ -3466,12 +3493,15 @@
+@@ -3466,12 +3483,15 @@
  	&class_attr_server_result.attr,
  	&class_attr_adsp_result.attr,
  #endif
@@ -215,7 +280,7 @@
  #endif
  #endif
  	&class_attr_power_max.attr,
-@@ -3634,6 +3664,8 @@
+@@ -3634,6 +3654,8 @@
  		interval = DISCHARGE_PERIOD_S;
  	}
  
@@ -816,7 +881,7 @@
  #endif
  
  	bcdev->psy_list[PSY_TYPE_USB].psy =
-@@ -2055,13 +2365,39 @@
+@@ -2055,13 +2365,36 @@
  		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
  				XM_PROP_FB_BLANK_STATE, bcdev->blank_state);
  		if (rc < 0)
@@ -826,9 +891,8 @@
  	return NOTIFY_OK;
  }
  
- extern void generate_xm_charge_uvent(struct work_struct *work);
- extern void xm_charger_debug_info_print_work(struct work_struct *work);
-+
+-extern void generate_xm_charge_uvent(struct work_struct *work);
+-extern void xm_charger_debug_info_print_work(struct work_struct *work);
 +static void battery_chg_quiesce(struct battery_chg_dev *bcdev)
 +{
 +	WRITE_ONCE(bcdev->published, false);
@@ -857,7 +921,7 @@
  
  static int battery_chg_probe(struct platform_device *pdev)
  {
-@@ -2120,11 +2456,21 @@
+@@ -2120,11 +2453,21 @@
  
  	mutex_init(&bcdev->rw_lock);
  	init_completion(&bcdev->ack);
@@ -879,7 +943,7 @@
  
  	atomic_set(&bcdev->state, PMIC_GLINK_STATE_UP);
  	bcdev->dev = dev;
-@@ -2144,15 +2490,19 @@
+@@ -2144,15 +2487,19 @@
  		return rc;
  	}
  
@@ -902,7 +966,7 @@
  
  	bcdev->fb_notifier.notifier_call = fb_notifier_callback;
  #if !defined(CONFIG_RENOIR_FOR_BUILD)
-@@ -2162,7 +2512,7 @@
+@@ -2162,7 +2509,7 @@
  #endif
  	if (rc < 0) {
  		dev_err(dev, "Failed to register disp notifier rc=%d\n", rc);
@@ -911,7 +975,7 @@
  	}
  
  	rc = battery_chg_parse_dt(bcdev);
-@@ -2187,12 +2537,11 @@
+@@ -2187,12 +2534,11 @@
  	}
  
  	battery_chg_add_debugfs(bcdev);
@@ -925,7 +989,7 @@
  	schedule_delayed_work(&bcdev->charger_debug_info_print_work, 5 * HZ);
  
  	bcdev->slave_fg_verify_flag = false;
-@@ -2207,13 +2556,16 @@
+@@ -2207,13 +2553,16 @@
  	dev_err(dev, "battery_chg_probe done\n");
  	return 0;
  error:
@@ -945,7 +1009,7 @@
  	return rc;
  }
  
-@@ -2222,14 +2574,16 @@
+@@ -2222,14 +2571,16 @@
  	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
  	int rc;
  
@@ -966,7 +1030,34 @@
  		return rc;
 --- a/drivers/soc/qcom/pmic_glink.c
 +++ b/drivers/soc/qcom/pmic_glink.c
-@@ -427,6 +427,10 @@
+@@ -294,6 +294,7 @@
+ int pmic_glink_write(struct pmic_glink_client *client, void *data,
+ 			size_t len)
+ {
++	int dump_len = min_t(size_t, len, 64);
+ 	int rc;
+ 
+ 	if (!client || !client->pgdev || !client->name)
+@@ -310,15 +311,15 @@
+ 
+ 	if (rc < 0)
+ 		pr_err("Failed to send data [%*ph] for client %s, rc=%d\n",
+-			len, data, client->name, rc);
++			dump_len, data, client->name, rc);
+ 
+ 	if (!rc && client->pgdev->log_enable) {
+ 		struct pmic_glink_hdr *hdr = data;
+ 
+ 		if (client->pgdev->log_filter == hdr->owner)
+-			pr_info("Tx data: %*ph\n", len, data);
++			pr_info("Tx data: %*ph\n", dump_len, data);
+ 		else if (client->pgdev->log_filter == 65535)
+-			pr_info("[%u] Tx data: %*ph\n", hdr->owner, len, data);
++			pr_info("[%u] Tx data: %*ph\n", hdr->owner, dump_len, data);
+ 	}
+ 
+ 	return rc;
+@@ -427,6 +428,10 @@
  	idr_remove(&client->pgdev->client_idr, client->id);
  	mutex_unlock(&client->pgdev->client_lock);
  
@@ -977,7 +1068,22 @@
  	kfree(client->name);
  	kfree(client);
  	return 0;
-@@ -604,6 +608,8 @@
+@@ -452,10 +457,12 @@
+ 
+ 	if (pgdev->log_enable) {
++		int dump_len = min_t(size_t, pbuf->len, 64);
++
+ 		if (pgdev->log_filter == hdr->owner)
+-			pr_info("Rx data: %*ph\n", pbuf->len, pbuf->buf);
++			pr_info("Rx data: %*ph\n", dump_len, pbuf->buf);
+ 		else if (pgdev->log_filter == 65535)
+-			pr_info("[%u] Rx data: %*ph\n", hdr->owner, pbuf->len,
++			pr_info("[%u] Rx data: %*ph\n", hdr->owner, dump_len,
+ 				pbuf->buf);
+ 	}
+ 
+ 	client->msg_cb(client->priv, pbuf->buf, pbuf->len);
+@@ -604,6 +611,8 @@
  	if (atomic_read(&pgdev->pdr_state) ==
  	    SERVREG_NOTIF_SERVICE_STATE_DOWN_V01 ||
  	    atomic_read(&pgdev->prev_state) == SUBSYS_BEFORE_SHUTDOWN) {
