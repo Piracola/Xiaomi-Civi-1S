@@ -40,6 +40,8 @@ K9E 在控制器复位后重新确认三项动态配置和 96 字节握持区域
 
 [内核供电查询](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/power/supply/power_supply_core.c#L348-L384)反映系统外部供电，不区分充电协议或电池是否正在充电。单个电源读取 `ONLINE` 失败时，内核把该项按 0 处理。如果没有其他电源报告在线，触控驱动会收到 0，无法区分查询失败与拔线。尚无系统级电源注册时内核默认返回 1。只有汇总查询本身返回负数时，驱动才按查询错误跳过发令。写入失败后等下一次通知、恢复或复位重试。
 
+中断报告和辅助任务重叠时，报告端在设置待刷新标记后检查辅助任务，辅助任务在清除任务状态后复核标记。两端使用内存屏障，避免双方同时漏读。[供电测试](../tests/touch_supply.py)覆盖只收到识别报告的自发复位、切回应用固件和辅助回调迟到。
+
 ## GT9916 备用触控
 
 [基线驱动](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/input/touchscreen/gt9916)在两种配置下均为 `CONFIG_TOUCHSCREEN_GOODIX_BRL_9916=m`。两套产物中，覆盖树片段 44、79、81 分别对应 `xiaomi-touch`、`xiaomi,k9e-spi`、`goodix,fingerprint`，未找到 GT9916 触控节点。[补丁](../patches/gt9916.patch)保留原有设备树和选屏逻辑。
@@ -48,7 +50,7 @@ K9E 在控制器复位后重新确认三项动态配置和 96 字节握持区域
 
 ## 离线验收与实机待办
 
-按[工作流](../.github/workflows/compat.yml)依次应用 `touch-fod`、`touch-modes`、`touch-input`、`gt9916`、`touch-supply`，显示侧另应用 `fod-session` 和 `fod-contact`。五组主机测试用 GCC 编译实际驱动函数，模拟传输和输入事件，均已通过。真实中断并发、插拔电源时的触控表现、屏幕亮度和生物识别仍待验证。
+按[工作流](../.github/workflows/compat.yml)依次应用 `touch-fod`、`touch-modes`、`touch-input`、`gt9916`、`touch-supply`，显示侧另应用 `fod-session`、`fod-contact` 和 `fod-cancel`。五组主机测试用 GCC 编译实际驱动函数，模拟传输和输入事件，均已通过。真实中断并发、插拔电源时的触控表现、屏幕亮度和生物识别仍待验证。
 
 | 命令 | 覆盖范围 |
 | --- | --- |

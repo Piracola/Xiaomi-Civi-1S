@@ -1,5 +1,7 @@
 # HyperOS 驱动与内存回收
 
+> 此页记录的是 `db83d6169e`。后续[系统服务与驱动移植](framework.md)已更新 Binder 冻结、MI 回收、ZRAM 写回、触控供电和缺帧时的高亮退出。下文保留当时的测试结论。
+
 从[上一轮验收](runtime.md)的 `ab0bbd2` 继续，目标为 Civi 1S、原厂 HyperOS V816.0.12.0.ULPCNXM 和[普通 5.4.302 qGKI](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa)。本轮只在电脑上运行，未操作手机、重建配套分区或验证实机启动。**暂不可刷。**
 
 ## 驱动进度
