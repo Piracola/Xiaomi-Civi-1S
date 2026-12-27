@@ -51,9 +51,13 @@ K8 模块先将固件的百分之一百分点读数除以 100 向下取整，记
 
 [闪光灯驱动](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/leds/leds-qti-flash.c#L885-L906)与公开样本的 `qti_flash_led_calc_max_avail_current` 均向 `qti_battery_charger_get_prop` 请求 battery 的内阻。公开样本调用位于闪光灯模块 .text 的 0x778，外部枚举为 0，充电模块在 0x770 调用传输函数，电池内部编号为 22，导出版本值为 `0x47653d56`。零值在调用方有特殊含义，传输错误需明确上报。
 
-电池内阻、控制档位、恒流写入与指定的 XM 请求按操作码和属性号匹配回复。电量仍走通用传输。等待刚超时而回复或断开通知已经先取得锁时，读取锁内的最终结果。恒流写入向上层返回传输或固件错误。控制属性 10 同时传递档位与微安值，后者和断线都会使档位去重失效。档位读回反映历史缓存，首次确认前还可能是初始值 0。缓存无效时读回不能证明硬件已应用该档位。
+电池内阻、控制档位、恒流写入与指定的 XM 请求按操作码和属性号匹配回复。等待刚超时而回复或断开通知已经先取得锁时，读取锁内的最终结果。恒流写入向上层返回传输或固件错误。控制属性 10 同时传递档位与微安值，后者和断线都会使档位去重失效。档位读回反映历史缓存，首次确认前还可能是初始值 0。缓存无效时读回不能证明硬件已应用该档位。
 
-[底层发送等待](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/rpmsg/qcom_glink_native.c#L1656-L1706)在发出标量前就可能超时。发送失败允许调用方再次请求。已经发出却未收到回复时，同一属性和方向返回 `-EAGAIN`，直至消费迟到回复或链路重建。由于[端点先上线，通知异步送达](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/soc/qcom/pmic_glink.c#L527-L541)，跨断线的成功发送可能落在新链路上。若没有匹配回复，首次上线后仍隔离该请求，可能要等下一次完整重连。隔离逻辑不会按时间放行，也不会自动重发未确认的请求。[原有上线任务](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/power/supply/qti_battery_charger.c#L1239-L1269)仍可能重新设置已记录的微安限流和 USB 输入限流。面板回调记录错误后继续分发通知。
+K8 电量读取单独经过 `battery_chg_write_locked`，在同一把传输锁内重置 ACK，再检查链路状态并记录样本序号。拒绝重连前的样本，单次请求只收第一份合格回复。协议没有事务号，无法完全排除旧的同属性回复恰好落入新窗口。这条路径不使用下述标量请求的超时隔离。
+
+[底层发送等待](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/rpmsg/qcom_glink_native.c#L1656-L1706)在发出标量前就可能超时。发送失败允许调用方再次请求。`k8_transfer` 的标量请求已经发出却未收到回复时，同一属性和方向返回 `-EAGAIN`，直至消费迟到回复或链路重建。由于[端点先上线，通知异步送达](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/soc/qcom/pmic_glink.c#L527-L541)，跨断线的成功发送可能落在新链路上。若没有匹配回复，首次上线后仍隔离该请求，可能要等下一次完整重连。隔离逻辑不会按时间放行，也不会自动重发未确认的请求。[原有上线任务](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/power/supply/qti_battery_charger.c#L1239-L1269)仍可能重新设置已记录的微安限流和 USB 输入限流。
+
+主屏的 ON、LP1、LP2、POWERDOWN 经工作队列通知充电固件。副屏、未知状态和空数据不会发包。等待发送期间只保留最新主屏状态，进入关机或运输模式时先停止接受新通知。该路径不改变充电电流、温控上限或电池认证。
 
 原厂 `power_supply_read_temp` 在 `.text` 的 `0x27e4` 比较样本年龄，满 5 秒请求新值。在 `0x282c` 调用 `battery_chg_write` 后，未先检查返回值就读取并缓存属性 74。`0x2844` 至 `0x284c` 将数值乘以 1000 后写入输出参数。本地编译的 `3f5a429495` 保留了属性编号、换算倍率和缓存期限。
 
