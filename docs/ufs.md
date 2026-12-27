@@ -26,6 +26,8 @@ PA 和 DL 参照[小米按位统计](https://github.com/MiCode/Xiaomi_Kernel_Ope
 
 每次读取按 [Yupik 设备树](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/arch/arm64/boot/dts/vendor/qcom/yupik.dtsi#L46) 的 `ufshc1` 定位控制器，核实兼容串和驱动绑定。内核导出 `zijin_ufs_read_info`，只接受四种固定查询，向调用方复制数据，不导出控制器或 SCSI 设备指针。设备引用和设备锁保护绑定生命周期。软件统计不唤醒设备。读取描述符要求逻辑单元 0 在线、运行时电源管理引用有效、控制器可用且未进入错误恢复或电源切换。返回长度、类型、字符串索引或内容无效时拒绝输出，型号及修订版索引与序列号索引相同时拒绝查询。
 
+[生命周期测试](../tests/ufs_lifecycle.py)覆盖申请电源引用前与各项描述符查询前的状态检查，拒绝空白型号和修订号。已发出的命令及同一描述符内部重试无法由这层检查撤销。基线中未找到 `ufshcd_mark_shutdown_ongoing()` 调用点，模拟关机标志只能核对分支。
+
 [标准健康接口](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/scsi/ufs/ufs-sysfs.c#L443-L460)只能核对预寿命终止状态和寿命估计。[小米的 hr](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/61397e524093d1ccb94769b5460825e2eaf8871e/drivers/misc/mi-memory/mi_ufs_info.c#L605-L815)按厂商分派，部分路径使用私有命令或写缓冲区。尚无证据证明标准查询能返回相同报告，因此不创建 `hr`，不发送私有或写入命令，不注册 `dump_string_desc_serial`，不修改安全策略。
 
 在固定内核基线上用 `git -C kernel apply --check --whitespace=error ../patches/ufs-health.patch` 检查补丁。[主机测试](../tests/ufs.c)用 `cc -std=gnu11 -Wall -Wextra -Werror tests/ufs.c -o /tmp/zijin-ufs && /tmp/zijin-ufs` 检查精确文本、截断、短描述符、大端值和容量边界。[两种配置](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51914175414)已核对 `zijin_ufs_read_info` 的内核导出、`mi_memory` 导入及同批版本。后续[构建摘要](build-summary.csv)对应 51916861070。这些检查无法确认真实闪存响应。

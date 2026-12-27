@@ -12,21 +12,21 @@
 
 另用同版本 OTA 重建 vendor 并校验分区摘要。其 `lib/modules` 直接目录下 111 个 qGKI 模块中，仍是上述三个模块导入显示队列，没有模块直接导入 `update_fod_press_status`。这项检查不涵盖模块内部调用和运行时分支。
 
-`mfp-daemon` 包含 `/dev/mi_display/disp_feature` 和 `/sys/class/touch/touch_dev/fod_press_status`，64 位 Goodix 指纹库包含主屏类的 `disp_param`，64 位显示库还包含 DRM 目录下的 `fod_ui_ready`。后者与现有 `fod_ui` 名称不同。路径字符串只能确定待核对接口。后续优先用正常亮屏和息屏场景确认实际消费者、先后顺序和撤销事件，再决定需要实现哪些路径。
+同版 `mfp-daemon` 有一条触控线程启动路径，先检查 `ro.hardware.fp.fod.touch.ctl.version` 是否为 `2.0`。线程以只读、非阻塞方式打开 `fod_press_status`，成功后才匹配输入设备名称，`synaptics_tcm_touch` 是四种候选之一。对照原厂六个分区的 16 份 `.prop`、265 份 `.rc` 和 53 份 `.sh` 文件，未见该属性设置。实际是否启用这条路径、是否选中 Synaptics 仍待确认。保留现有节点，不从 `BTN_INFO` 生成额外的按压事件。
 
 小米公开的 [K9E 驱动](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c#L6273-L6281)注册触控接口 0，[按下和抬起](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c#L196-L223)同时上报 `BTN_INFO` 并调用显示队列。[显示侧](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L3379-L3462)还检查动画图层、指纹会话状态并合并重复事件。
 
 [目标基线](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c#L6296-L6306)注释了注册调用。[第二份补丁](../patches/touch-modes.patch)在 K9E 触控初始化完成后注册接口 0，允许触控和小米服务按任意顺序探测。Synaptics 与备用 GT9916 分别在解绑前撤销自己的接口，未注册、冲突或无回调的请求会返回错误。小米服务对已打开的文件及映射保留原分配，拒绝旧文件访问重绑后的设备。THP 命令独立传给用户态，避免用扩展命令号索引触控模式数组。
 
-K9E 单独修改上报率时也会下发请求，动态配置按固件实际回读值更新。写入或回读失败保留上一次的值，后续请求可重试。防误触矩形按控制器报告的坐标上限校验，握持模式回复过短或校验失败时不覆盖缓存。
+K9E 在控制器复位后重新确认三项动态配置和 96 字节握持区域，未确认的写入留给后续任务重试。普通模式复位时，缺少长参数就跳过空矩形写入。显式退出游戏模式时仍会写回。非界面模式（Nonui）与休眠、恢复任务互斥，发生争用返回 `-EBUSY`。恢复工作线程丢失唤醒回包时，要等下一次恢复事件才能重试。Nonui 直接唤醒失败时仍保留休眠标记，可再次提交模式请求。
 
-原厂 `syna_tcm_get_mode_value+0x24..+0x38` 按 24 字节步长查表。`syna_tcm_probe` 只填充[设备树的七组模式](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/arch/arm64/boot/dts/vendor/qcom/zijin-sm7325.dtsi#L112-L125)，其他开关读到的零值无法反映当前设置。补丁让双击、息屏显示等返回驱动的逻辑状态。`Touch_Fod_Enable` 返回最近接受的状态码，保留 0 与 100 的不同含义。这些值不能证明固件已执行命令。没有实际处理路径的 `Touch_Active_MODE`、`Touch_Aim_Sensitivity` 等返回 `-EOPNOTSUPP`，需实机核对 HyperOS 对错误返回的处理。
+原厂 `syna_tcm_get_mode_value+0x24..+0x38` 按 24 字节步长查表。`syna_tcm_probe` 只填充[设备树的七组模式](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/arch/arm64/boot/dts/vendor/qcom/zijin-sm7325.dtsi#L112-L125)，其他开关读到的零值无法反映当前设置。补丁让双击、息屏显示等返回驱动的逻辑状态。`Touch_Fod_Enable` 返回最近接受的状态码，保留 0 与 100 的不同含义。这些值不能证明固件已执行命令。`Touch_Active_MODE` 只支持已配置的范围和默认值，不具备读取当前值、写入或复位的实现。`Touch_Aim_Sensitivity` 等缺少可核对的固件命令，返回 `-EOPNOTSUPP`。
 
 [原厂 Synaptics 模块](https://github.com/mseoje05-cell/civi1s/blob/dec45d95f5ca563cc1614532ea6d150a5be75807/vendor_modules/synaptics_tcm_core_module.ko)的 `touch_set_input_dev+0x330/+0x350` 为宽度轴 `0x32/0x33` 注册 0 至 100 的范围。`touch_report+0x1eac/+0x1ec4` 上报这两个轴，`touch_fod_up_event+0x84/+0x9c` 清零。[小米源码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c#L939-L953)按触点坐标匹配槽位。[第三份补丁](../patches/touch-input.patch)恢复 `ABS_MT_WIDTH_MAJOR/MINOR`，仅给匹配的活动触点上报宽度，切换或抬起先清零。保留原有位置、按键与多指跟踪，不向显示驱动发送高亮命令。
 
 同机型 [Miku 设备配置](https://github.com/Diva-Room/Miku_device_xiaomi_zijin/blob/9792a5e25e4cd2aabfe0d968521f9728922c7895/miku.dependencies)引用的[共享实现](https://github.com/Diva-Room/Miku_device_xiaomi_mojin/blob/a0e06734ebe01be36c7004302810da39cc3bd038/platform/fingerprint/BiometricsFingerprint.cpp#L402-L415)通过 `/dev/xiaomi-touch` 设置模式，另写 `disp_param`。[其 5.4.292 内核](https://github.com/Diva-Room/Miku_kernel_xiaomi_modina/blob/8096b7f67029e88ebab416cbd882416090c475bc/techpack/display/msm/mi_disp/mi_dsi_panel.c#L3379-L3462)保留小米完整显示队列。另一个 [LineageOS 方案](https://github.com/LineageOS/android_device_xiaomi_sm8350-common/blob/778db2d3f47287814165ef7518b7be05fd9b7cf7/udfps/UdfpsHandler.cpp#L68-L104)由用户态写 `fod_hbm` 并轮询 `fod_ui`。其[双击唤醒请求](https://github.com/LineageOS/android_device_xiaomi_sm8350-common/blob/778db2d3f47287814165ef7518b7be05fd9b7cf7/power/power-mode.cpp#L40-L44)仅传三个整数，补丁按命令的实际字数拷贝，兼容两种缓冲区。
 
-目标基线的 `mi_disp_register_client` 传递屏幕电源事件。本次移植补了[合成图标状态与显示就绪通知](display.md#显示服务与温控)，仍缺原厂指纹会话和触控高亮请求链。尚未证明 HyperOS 会消费现有 `fod_hbm` 和 `fod_ui` 接口。需核实实际显示服务的请求、首帧、取消和就绪事件，不能把按键直接接到局部高亮开关。
+[接触通知](../patches/fod-contact.patch)只接受 K9E 设备树匹配的 S3908P 物理报告。真实按下记录接触，配对抬起、禁用和移除只撤销原请求，不影响已重开的会话。重复报告、孤立 MOVE 和诊断缓冲区不会创建新接触。通过 `k9e_fod_contact` 传递边沿，触控中断不等待面板锁。该接口只负责撤销，原厂由会话和动画驱动的主动点亮尚未接通。尚无证据证明 HyperOS 会使用 `fod_hbm` 和 `fod_ui`。
 
 ## GT9916 备用触控
 
@@ -36,13 +36,13 @@ K9E 单独修改上报率时也会下发请求，动态配置按固件实际回�
 
 ## 离线验收与实机待办
 
-按[工作流](../.github/workflows/compat.yml)依次应用 `touch-fod`、`touch-modes`、`touch-input`、`gt9916`。四组主机测试用 GCC 编译实际驱动函数，模拟传输和输入事件，均已通过。真实中断并发、屏幕亮度和生物识别仍待验证。
+按[工作流](../.github/workflows/compat.yml)依次应用 `touch-fod`、`touch-modes`、`touch-input`、`gt9916`，显示侧另应用 `fod-session` 和 `fod-contact`。四组主机测试用 GCC 编译实际驱动函数，模拟传输和输入事件，均已通过。真实中断并发、屏幕亮度和生物识别仍待验证。
 
 | 命令 | 覆盖范围 |
 | --- | --- |
 | [`python3 tests/touch_lifecycle.py kernel`](../tests/touch_lifecycle.py) | 自检错误与真实不合格的区分、恢复重试、探测前卸载、辅助模块重绑、旧文件隔离、GPIO 和 IRQ 回收 |
 | [`python3 tests/touch_modes.py kernel`](../tests/touch_modes.py) | 并发读取与注销、模式请求和回读失败、长命令边界、旧映射隔离 |
-| [`python3 tests/touch_input.py kernel`](../tests/touch_input.py) | 普通多指、坐标翻转、无匹配或重叠触点、宽度范围、息屏禁用后下一帧释放、输入注册重试 |
+| [`python3 tests/touch_input.py kernel`](../tests/touch_input.py) | 驱动解析模拟控制器报文、按压边沿、禁用和移除、普通多指、坐标翻转、无匹配或重叠触点、宽度范围、息屏禁用时立即释放且后续帧不重复释放、输入注册重试 |
 | [`python3 -B tests/gt9916.py kernel`](../tests/gt9916.py) | 初始化期间解绑、分配和供电失败回滚、唤醒引用、自检及通信错误、服务重绑和旧句柄失效 |
 
 获准试机后先核对触控型号、输入设备、普通多指与休眠唤醒，再检查面板信息和触控模式是否可读。最后分别在亮屏、息屏和 60/120 Hz 下核对按下、抬起、取消、熄屏时的局部高亮与就绪事件，确认无残留亮斑、重复通知和异常唤醒。只有确认存在 GT9916 硬件后才核对其 AVDD GPIO、IOVDD 调节器、触点宽度及充电时的表现。手工异步升级固件与解绑并发的路径尚未验证。
