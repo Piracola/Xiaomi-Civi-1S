@@ -1,0 +1,121 @@
+--- a/include/linux/compaction.h
++++ b/include/linux/compaction.h
+@@ -87,6 +87,8 @@
+ extern int sysctl_compact_memory;
+ extern int sysctl_compaction_handler(struct ctl_table *table, int write,
+ 			void *buffer, size_t *length, loff_t *ppos);
++extern int sysctl_reclaim_pages_handler(struct ctl_table *table, int write,
++			void *buffer, size_t *length, loff_t *ppos);
+ extern int sysctl_extfrag_threshold;
+ extern int sysctl_compact_unevictable_allowed;
+ 
+--- a/kernel/sysctl.c
++++ b/kernel/sysctl.c
+@@ -1892,6 +1892,11 @@
+ 		.proc_handler	= sysctl_compaction_handler,
+ 	},
+ 	{
++		.procname	= "reclaim_pages",
++		.mode		= 0200,
++		.proc_handler	= sysctl_reclaim_pages_handler,
++	},
++	{
+ 		.procname	= "extfrag_threshold",
+ 		.data		= &sysctl_extfrag_threshold,
+ 		.maxlen		= sizeof(int),
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -38,6 +38,7 @@
+ #include <linux/cpuset.h>
+ #include <linux/compaction.h>
+ #include <linux/notifier.h>
++#include <linux/mutex.h>
+ #include <linux/rwsem.h>
+ #include <linux/delay.h>
+ #include <linux/kthread.h>
+@@ -201,6 +202,11 @@
+ 
+ static LIST_HEAD(shrinker_list);
+ static DECLARE_RWSEM(shrinker_rwsem);
++
++#if defined(CONFIG_COMPACTION) && defined(CONFIG_SYSCTL)
++/* Serialize vendor requests only. The normal reclaim paths never take it. */
++static DEFINE_MUTEX(vendor_reclaim_lock);
++#endif
+ 
+ #ifdef CONFIG_MEMCG
+ /*
+@@ -4121,6 +4127,73 @@
+ 	wake_up_interruptible(&pgdat->kswapd_wait);
+ }
+ 
++#if defined(CONFIG_COMPACTION) && defined(CONFIG_SYSCTL)
++/*
++ * HyperOS init requests a page count before a separate compact_memory
++ * write. Use the normal global reclaim path, without hibernation or any
++ * change to the caller's CPU affinity. The target is best effort.
++ */
++static void reclaim_requested_pages(unsigned long pages)
++{
++	struct scan_control sc = {
++		.nr_to_reclaim = pages,
++		.gfp_mask = GFP_HIGHUSER_MOVABLE,
++		.reclaim_idx = MAX_NR_ZONES - 1,
++		.priority = DEF_PRIORITY,
++		.may_writepage = 1,
++		.may_unmap = 1,
++		.may_swap = 1,
++	};
++	struct zonelist *zonelist = node_zonelist(numa_node_id(), sc.gfp_mask);
++	unsigned int noreclaim_flag;
++
++	fs_reclaim_acquire(sc.gfp_mask);
++	noreclaim_flag = memalloc_noreclaim_save();
++	set_task_reclaim_state(current, &sc.reclaim_state);
++
++	do_try_to_free_pages(zonelist, &sc);
++
++	set_task_reclaim_state(current, NULL);
++	memalloc_noreclaim_restore(noreclaim_flag);
++	fs_reclaim_release(sc.gfp_mask);
++}
++
++int sysctl_reclaim_pages_handler(struct ctl_table *table, int write,
++			void *buffer, size_t *length, loff_t *ppos)
++{
++	char text[sizeof("18446744073709551615\n")];
++	unsigned long pages;
++	int ret;
++
++	if (!write)
++		return -EPERM;
++	if (*ppos || !*length || *length >= sizeof(text))
++		return -EINVAL;
++
++	/* One decimal count per write. This tree passes a kernel buffer. */
++	memcpy(text, buffer, *length);
++	text[*length] = '\0';
++	if (text[0] == '+' || memchr(text, '\0', *length))
++		return -EINVAL;
++	ret = kstrtoul(text, 10, &pages);
++	if (ret)
++		return ret;
++
++	/* The target is in pages and cannot exceed all managed RAM. */
++	if (!pages || pages > totalram_pages())
++		return -ERANGE;
++	if (current->reclaim_state || (current->flags & PF_MEMALLOC))
++		return -EBUSY;
++	if (!mutex_trylock(&vendor_reclaim_lock))
++		return -EBUSY;
++
++	reclaim_requested_pages(pages);
++	mutex_unlock(&vendor_reclaim_lock);
++	*ppos += *length;
++	return 0;
++}
++#endif
++
+ #ifdef CONFIG_HIBERNATION
+ /*
+  * Try to free `nr_to_reclaim' of memory, system-wide, and return the number of

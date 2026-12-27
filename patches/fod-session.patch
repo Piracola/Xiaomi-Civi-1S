@@ -1,0 +1,400 @@
+--- a/techpack/display/msm/dsi/dsi_panel.h
++++ b/techpack/display/msm/dsi/dsi_panel.h
+@@ -302,6 +302,7 @@
+ 	} k9e_aod;
+ 
+ 	bool fod_hbm_enabled;
++	u64 k9e_fod_session;
+ 	bool fod_hbm_requested;
+ 	bool fod_ui;
+ 	bool k9e_icon_ready;
+@@ -447,9 +448,8 @@
+ void dsi_panel_dealloc_cmd_packets(struct dsi_panel_cmd_set *set);
+ 
+ int dsi_panel_is_fod_hbm_applied(struct dsi_panel *panel);
+-int dsi_panel_get_fod_hbm(struct dsi_panel *panel);
+-int dsi_panel_apply_requested_fod_hbm(struct dsi_panel *panel);
+-void dsi_panel_set_fod_ui(struct dsi_panel *panel, bool status);
++int dsi_panel_apply_requested_fod_hbm(struct dsi_panel *panel, u64 session);
++void dsi_panel_set_fod_ui(struct dsi_panel *panel, u64 session, bool icon);
+ void dsi_panel_request_fod_hbm(struct dsi_panel *panel, bool status);
+ 
+ #endif /* _DSI_PANEL_H_ */
+--- a/techpack/display/msm/dsi/dsi_panel.c
++++ b/techpack/display/msm/dsi/dsi_panel.c
+@@ -965,16 +965,7 @@
+ 	return value;
+ }
+ 
+-int dsi_panel_get_fod_hbm(struct dsi_panel *panel)
+-{
+-	bool value;
+-	mutex_lock(&panel->panel_lock);
+-	value = panel->fod_hbm_enabled;
+-	mutex_unlock(&panel->panel_lock);
+-	return value;
+-}
+-
+-int dsi_panel_apply_requested_fod_hbm(struct dsi_panel *panel)
++int dsi_panel_apply_requested_fod_hbm(struct dsi_panel *panel, u64 session)
+ {
+ 	bool notify = false;
+ 	int rc = 0;
+@@ -987,6 +978,10 @@
+ 
+ 	/* Resolve a previous failed doze transition before choosing ON. */
+ 	if (panel->fod_hbm_requested) {
++		if (!session || panel->k9e_fod_session != session) {
++			rc = -EAGAIN;
++			goto done;
++		}
+ 		rc = dsi_panel_update_doze(panel);
+ 		if (rc)
+ 			goto done;
+@@ -4007,11 +4002,22 @@
+ 
+ void dsi_panel_request_fod_hbm(struct dsi_panel *panel, bool status)
+ {
++	bool notify = false;
++
+ 	mutex_lock(&panel->panel_lock);
+-
+-	panel->fod_hbm_requested = status;
+-
++	if (panel->fod_hbm_requested != status) {
++		WRITE_ONCE(panel->k9e_fod_session, panel->k9e_fod_session + 1);
++		panel->fod_hbm_requested = status;
++	}
++	/* Withdraw readiness immediately. The next kickoff still owns OFF. */
++	if (!status && panel->fod_ui) {
++		panel->fod_ui = false;
++		k9e_update_icon(panel, false);
++		notify = true;
++	}
+ 	mutex_unlock(&panel->panel_lock);
++	if (notify)
++		sysfs_notify(&panel->parent->kobj, NULL, "fod_ui");
+ }
+ 
+ static ssize_t sysfs_fod_hbm_write(struct device *dev, struct device_attribute *attr,
+@@ -4079,24 +4085,24 @@
+ 	.attrs = panel_attrs,
+ };
+ 
+-void dsi_panel_set_fod_ui(struct dsi_panel *panel, bool status)
+-{
++void dsi_panel_set_fod_ui(struct dsi_panel *panel, u64 session, bool icon)
++{
++	bool notify;
++
+ 	mutex_lock(&panel->panel_lock);
+-	/* A request may have been cancelled while waiting for the frame. */
+-	if (panel->fod_ui == status ||
+-	    (status && (!panel->fod_hbm_requested ||
+-			!panel->fod_hbm_enabled || panel->fod_hbm_dirty ||
+-			!panel->panel_initialized ||
+-			atomic_read(&panel->esd_recovery_pending)))) {
++	/* A cancellation followed by another ON can leave HBM enabled. */
++	if (session != panel->k9e_fod_session || !panel->fod_hbm_requested ||
++	    !panel->fod_hbm_enabled || panel->fod_hbm_dirty ||
++	    !panel->panel_initialized || atomic_read(&panel->esd_recovery_pending)) {
+ 		mutex_unlock(&panel->panel_lock);
+ 		return;
+ 	}
+-	panel->fod_ui = status;
+-	if (!status)
+-		k9e_update_icon(panel, false);
++	notify = !panel->fod_ui;
++	panel->fod_ui = true;
++	k9e_update_icon(panel, icon);
+ 	mutex_unlock(&panel->panel_lock);
+-
+-	sysfs_notify(&panel->parent->kobj, NULL, "fod_ui");
++	if (notify)
++		sysfs_notify(&panel->parent->kobj, NULL, "fod_ui");
+ }
+ 
+ static int dsi_panel_sysfs_init(struct dsi_panel *panel)
+@@ -5468,6 +5474,7 @@
+ 	panel->doze_mode_active = DSI_DOZE_MODE_NOLP;
+ 	panel->doze_mode_requested = DSI_DOZE_MODE_NOLP;
+ 	panel->fod_hbm_enabled = false;
++	WRITE_ONCE(panel->k9e_fod_session, panel->k9e_fod_session + 1);
+ 	panel->fod_hbm_requested = false;
+ 	panel->fod_hbm_dirty = false;
+ 	if (panel->fod_ui) {
+--- a/techpack/display/msm/sde/sde_crtc.h
++++ b/techpack/display/msm/sde/sde_crtc.h
+@@ -436,6 +436,7 @@
+  */
+ struct sde_crtc_state {
+ 	struct drm_crtc_state base;
++	u64 k9e_fod_session;
+ 	bool k9e_frame_sent;
+ 
+ 	struct drm_connector *connectors[MAX_CONNECTORS];
+--- a/techpack/display/msm/sde/sde_crtc.c
++++ b/techpack/display/msm/sde/sde_crtc.c
+@@ -3927,6 +3927,7 @@
+ 
+ 	/* duplicate base helper */
+ 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
++	cstate->k9e_fod_session = 0;
+ 	cstate->k9e_frame_sent = false;
+ 
+ 	return &cstate->base;
+@@ -5023,6 +5024,7 @@
+ 	dev = crtc->dev;
+ 	sde_crtc = to_sde_crtc(crtc);
+ 	cstate = to_sde_crtc_state(state);
++	cstate->k9e_fod_session = 0;
+ 
+ 	if (!state->enable || !state->active) {
+ 		SDE_DEBUG("crtc%d -> enable %d, active %d, skip atomic_check\n",
+@@ -5057,6 +5059,7 @@
+ 		if ((state->connector_mask & (1 << drm_connector_index(conn)))
+ 				&& cstate->num_connectors < MAX_CONNECTORS) {
+ 			cstate->connectors[cstate->num_connectors++] = conn;
++			sde_connector_fod_snapshot(conn, state);
+ 		}
+ 	drm_connector_list_iter_end(&conn_iter);
+ 
+--- a/techpack/display/msm/sde/sde_connector.h
++++ b/techpack/display/msm/sde/sde_connector.h
+@@ -1116,6 +1116,9 @@
+  */
+ int sde_connector_esd_status(struct drm_connector *connector);
+ 
+-void sde_connector_fod_post_kickoff(struct drm_connector *connector, bool committed);
++void sde_connector_fod_snapshot(struct drm_connector *connector,
++		struct drm_crtc_state *state);
++void sde_connector_fod_post_kickoff(struct drm_connector *connector,
++		struct drm_atomic_state *state, bool committed);
+ 
+ #endif /* _SDE_CONNECTOR_H_ */
+--- a/techpack/display/msm/sde/sde_kms.c
++++ b/techpack/display/msm/sde/sde_kms.c
+@@ -1473,7 +1473,7 @@
+ 			    conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
+ 			    !conn->state || conn->state->crtc != crtc)
+ 				continue;
+-			sde_connector_fod_post_kickoff(conn, cs->k9e_frame_sent);
++			sde_connector_fod_post_kickoff(conn, state, cs->k9e_frame_sent);
+ 		}
+ 	}
+ }
+@@ -1532,7 +1532,7 @@
+ 					 rc);
+ 		}
+ 
+-		sde_connector_fod_post_kickoff(connector, !rc);
++		sde_connector_fod_post_kickoff(connector, old_state, !rc);
+ 	}
+ 	sde_kms_k9e_crtc_events(old_state);
+ 
+--- a/techpack/display/msm/sde/sde_encoder.h
++++ b/techpack/display/msm/sde/sde_encoder.h
+@@ -372,6 +372,8 @@
+ int sde_encoder_wait_for_event(struct drm_encoder *drm_encoder,
+ 						enum msm_event_wait event);
+ 
++bool sde_encoder_wait_for_k9e_frame(struct drm_encoder *drm_enc);
++
+ /**
+  * sde_encoder_idle_request - request for idle request to avoid 4 vsync cycle
+  *                            to turn off the clocks.
+--- a/techpack/display/msm/sde/sde_encoder.c
++++ b/techpack/display/msm/sde/sde_encoder.c
+@@ -5222,6 +5222,56 @@
+ 	return ret;
+ }
+ 
++/* Only a live command-mode primary can acknowledge a K9E frame. */
++static bool sde_k9e_sync_active(struct sde_encoder_virt *enc,
++				struct sde_encoder_phys *master)
++{
++	int i;
++
++	if (!master || READ_ONCE(enc->cur_master) != master ||
++	    READ_ONCE(master->intf_mode) != INTF_MODE_CMD ||
++	    READ_ONCE(master->enable_state) != SDE_ENC_ENABLED ||
++	    READ_ONCE(master->irq[INTR_IDX_PINGPONG].irq_idx) < 0 ||
++	    READ_ONCE(master->irq[INTR_IDX_RDPTR].irq_idx) < 0)
++		return false;
++
++	for (i = 0; i < enc->num_phys_encs; ++i)
++		if (enc->phys_cmd_encs[i] == master && enc->phys_encs[i] == master)
++			return true;
++	return false;
++}
++
++bool sde_encoder_wait_for_k9e_frame(struct drm_encoder *drm_enc)
++{
++	struct sde_encoder_virt *enc;
++	struct sde_encoder_phys *master;
++	struct sde_encoder_phys_cmd *cmd;
++	int before;
++
++	if (!drm_enc)
++		return false;
++	enc = to_sde_encoder_virt(drm_enc);
++	master = READ_ONCE(enc->cur_master);
++	if (!sde_k9e_sync_active(enc, master) || !master->ops.wait_for_tx_complete ||
++	    sde_encoder_wait_for_event(drm_enc, MSM_ENC_TX_COMPLETE) ||
++	    !sde_k9e_sync_active(enc, master) ||
++	    atomic_read(&master->pending_kickoff_cnt))
++		return false;
++
++	/* The common IRQ wait may report success when the IRQ is disabled.
++	 * Observe the next RDPTR callback without changing shared wait counts.
++	 */
++	cmd = container_of(master, struct sde_encoder_phys_cmd, base);
++	before = atomic_read(&master->vsync_cnt);
++	if (!wait_event_timeout(cmd->pending_vblank_wq,
++			atomic_read(&master->vsync_cnt) != before,
++			KICKOFF_TIMEOUT_JIFFIES))
++		return false;
++
++	return sde_k9e_sync_active(enc, master) &&
++	       !atomic_read(&master->pending_kickoff_cnt);
++}
++
+ void sde_encoder_helper_get_jitter_bounds_ns(struct drm_encoder *drm_enc,
+ 		u64 *l_bound, u64 *u_bound)
+ {
+--- a/techpack/display/msm/sde/sde_connector.c
++++ b/techpack/display/msm/sde/sde_connector.c
+@@ -935,12 +935,29 @@
+ 	return &c_state->dyn_hdr_meta;
+ }
+ 
++/* Bind the request during atomic check, before an asynchronous commit
++ * can block on the previous frame or an input fence. Never take a panel
++ * lock under the DRM modeset locks. ON and readiness recheck under lock.
++ */
++void sde_connector_fod_snapshot(struct drm_connector *connector,
++		struct drm_crtc_state *state)
++{
++	struct sde_connector *c_conn = to_sde_connector(connector);
++	struct dsi_display *display = c_conn->display;
++
++	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI && display &&
++	    display->display_selection_type == DSI_PRIMARY && display->panel)
++		to_sde_crtc_state(state)->k9e_fod_session =
++			READ_ONCE(display->panel->k9e_fod_session);
++}
++
+ void sde_connector_fod_pre_kickoff(struct drm_connector *connector)
+ {
+ 	struct sde_connector *c_conn;
+ 	struct dsi_display *display;
+ 	struct dsi_panel *panel;
+-	int rc;
++	struct drm_crtc *crtc;
++	u64 session = 0;
+ 
+ 	if (!connector)
+ 		return;
+@@ -963,32 +980,29 @@
+ 	if (dsi_panel_is_fod_hbm_applied(panel))
+ 		return;
+ 
+-	rc = dsi_panel_apply_requested_fod_hbm(panel);
+-	if (rc)
+-		return;
+-
+-	if (!dsi_panel_get_fod_hbm(panel))
+-		dsi_panel_set_fod_ui(panel, 0);
+-}
+-
+-static bool sde_k9e_icon_visible(struct drm_connector *connector)
+-{
+-	struct drm_crtc *crtc = connector->state ? connector->state->crtc : NULL;
+-	struct sde_crtc_state *state;
+-
+-	if (!crtc || !crtc->state || !crtc->state->active ||
+-	    !to_sde_crtc(crtc)->num_mixers || to_sde_crtc(crtc)->needs_hw_reset)
+-		return false;
+-	state = to_sde_crtc_state(crtc->state);
+-	return state->k9e_frame_sent &&
+-	       !!(sde_crtc_get_property(state, CRTC_PROP_MI_FOD_SYNC_INFO) & BIT(1));
+-}
+-
+-void sde_connector_fod_post_kickoff(struct drm_connector *connector, bool committed)
++	crtc = connector->state ? connector->state->crtc : NULL;
++	if (crtc && crtc->state)
++		session = to_sde_crtc_state(crtc->state)->k9e_fod_session;
++	dsi_panel_apply_requested_fod_hbm(panel, session);
++}
++
++static bool sde_k9e_frame_ready(struct drm_crtc *crtc, struct drm_crtc_state *next)
++{
++	return next == crtc->state && next->enable && next->active &&
++	       to_sde_crtc(crtc)->num_mixers && !to_sde_crtc(crtc)->needs_hw_reset &&
++	       to_sde_crtc_state(next)->k9e_frame_sent;
++}
++
++void sde_connector_fod_post_kickoff(struct drm_connector *connector,
++		struct drm_atomic_state *state, bool committed)
+ {
+ 	struct sde_connector *c_conn;
+ 	struct dsi_display *display;
+ 	struct dsi_panel *panel;
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *next;
++	struct sde_crtc_state *frame;
++	u64 session;
+ 	bool notify, icon;
+ 
+ 	if (!connector)
+@@ -1009,27 +1023,37 @@
+ 	if (!panel)
+ 		return;
+ 
+-	icon = committed && sde_k9e_icon_visible(connector);
++	crtc = connector->state ? connector->state->crtc : NULL;
++	if (!crtc || !state)
++		return;
++	next = drm_atomic_get_new_crtc_state(state, crtc);
++	if (!next || next != crtc->state)
++		return;
++
++	frame = to_sde_crtc_state(next);
++	session = frame->k9e_fod_session;
+ 	mutex_lock(&panel->panel_lock);
+-	notify = committed && panel->fod_hbm_requested && panel->fod_hbm_enabled &&
+-		 !panel->fod_hbm_dirty &&
+-		 panel->panel_initialized &&
++	if (!session || session != panel->k9e_fod_session) {
++		mutex_unlock(&panel->panel_lock);
++		return;
++	}
++	notify = committed && sde_k9e_frame_ready(crtc, next) &&
++		 panel->fod_hbm_requested && panel->fod_hbm_enabled &&
++		 !panel->fod_hbm_dirty && panel->panel_initialized &&
+ 		 !atomic_read(&panel->esd_recovery_pending);
+-	if (!notify || !icon)
++	icon = notify && (sde_crtc_get_property(frame, CRTC_PROP_MI_FOD_SYNC_INFO) & BIT(1));
++	if (!icon)
+ 		k9e_update_icon(panel, false);
+ 	notify = notify && (!panel->fod_ui || (icon && !panel->k9e_icon_ready));
+ 	mutex_unlock(&panel->panel_lock);
+ 	if (!notify)
+ 		return;
+ 
+-	if (sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_TX_COMPLETE))
+-		return;
+-	if (sde_encoder_wait_for_event(c_conn->encoder, MSM_ENC_VBLANK))
+-		return;
+-	dsi_panel_set_fod_ui(panel, true);
+-	mutex_lock(&panel->panel_lock);
+-	k9e_update_icon(panel, icon && sde_k9e_icon_visible(connector));
+-	mutex_unlock(&panel->panel_lock);
++	if (!sde_encoder_wait_for_k9e_frame(c_conn->encoder))
++		return;
++	if (sde_k9e_frame_ready(crtc, next))
++		dsi_panel_set_fod_ui(panel, session, icon &&
++			(sde_crtc_get_property(frame, CRTC_PROP_MI_FOD_SYNC_INFO) & BIT(1)));
+ }
+ 
+ int sde_connector_pre_kickoff(struct drm_connector *connector)

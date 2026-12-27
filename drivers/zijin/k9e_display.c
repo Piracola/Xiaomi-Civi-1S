@@ -314,6 +314,25 @@ static int current_doze(struct dsi_display *display)
 	return value;
 }
 
+/* MiCode reports the last scaled normal backlight and the separate UI clone. */
+static int current_brightness(struct dsi_panel *panel, struct disp_brightness_req *req)
+{
+	int rc = 0;
+
+	mutex_lock(&panel->panel_lock);
+	if (!panel->panel_initialized || atomic_read(&panel->esd_recovery_pending) ||
+	    !panel->k9e_aod.valid || panel->k9e_aod.uncertain ||
+	    panel->k9e_aod.mode_uncertain || panel->fod_hbm_dirty ||
+	    panel->k9e_aod.normal != panel->bl_config.real_bl_level) {
+		rc = -EAGAIN;
+	} else {
+		req->brightness = panel->k9e_aod.normal;
+		req->brightness_clone = READ_ONCE(clone_value);
+	}
+	mutex_unlock(&panel->panel_lock);
+	return rc;
+}
+
 /* One K9E panel. Keep queued commands inside the LP session that accepted
  * them, and bound the wait for the compositor to finish a pending frame.
  */
@@ -418,6 +437,8 @@ static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	struct disp_event_req event;
 	struct disp_panel_info info;
 	struct k9e_info32 info32;
+	struct disp_version version = { .version = MI_DISP_FEATURE_VERSION };
+	struct disp_brightness_req brightness = {};
 	struct disp_fps_info fps = {};
 	struct disp_doze_brightness_req doze = {};
 	char name[sizeof(panel_name)];
@@ -454,6 +475,8 @@ static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		info.info_len = info32.info_len;
 		info.info = (char __user *)(uintptr_t)info32.info;
 		break;
+	case MI_DISP_IOCTL_VERSION:
+	case MI_DISP_IOCTL_GET_BRIGHTNESS:
 	case MI_DISP_IOCTL_GET_FPS:
 	case MI_DISP_IOCTL_GET_DOZE_BRIGHTNESS:
 		/* These _IOR requests have no display ID input. */
@@ -471,9 +494,11 @@ static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		rc = read_white_point(name, sizeof(name));
 		if (rc > 0)
 			rc = 0;
+	} else if (cmd == MI_DISP_IOCTL_GET_BRIGHTNESS) {
+		rc = current_brightness(primary->panel, &brightness);
 	} else if (cmd == MI_DISP_IOCTL_GET_FPS) {
 		rc = dsi_display_get_fps(primary, &fps.fps);
-	} else {
+	} else if (cmd == MI_DISP_IOCTL_GET_DOZE_BRIGHTNESS) {
 		rc = current_doze(primary);
 		if (rc >= 0) {
 			doze.doze_brightness = rc;
@@ -484,6 +509,10 @@ static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	if (rc)
 		return rc;
 
+	if (cmd == MI_DISP_IOCTL_VERSION)
+		return copy_to_user(ptr, &version, sizeof(version)) ? -EFAULT : 0;
+	if (cmd == MI_DISP_IOCTL_GET_BRIGHTNESS)
+		return copy_to_user(ptr, &brightness, sizeof(brightness)) ? -EFAULT : 0;
 	if (cmd == MI_DISP_IOCTL_GET_FPS)
 		return copy_to_user(ptr, &fps, sizeof(fps)) ? -EFAULT : 0;
 	if (cmd == MI_DISP_IOCTL_GET_DOZE_BRIGHTNESS)

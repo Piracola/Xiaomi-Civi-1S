@@ -102,19 +102,40 @@
  	return err;
  }
  
-@@ -3552,6 +3626,227 @@
+@@ -3552,6 +3626,250 @@
  	return ret;
  }
  
 +#ifdef CONFIG_SCSI_UFSHCD_QTI
++/*
++ * A reference pins LU0 but does not keep it running. Inspect the host
++ * before waking it and again before each descriptor in a summary. No
++ * spinlock may span runtime PM or a device management command.
++ */
++static bool zijin_ufs_ready(struct ufs_hba *hba, struct scsi_device *sdev)
++{
++	unsigned long flags;
++	bool ready;
++
++	spin_lock_irqsave(hba->host->host_lock, flags);
++	ready = READ_ONCE(sdev->sdev_state) == SDEV_RUNNING &&
++		!scsi_host_in_recovery(hba->host) &&
++		hba->ufshcd_state == UFSHCD_STATE_OPERATIONAL &&
++		!ufshcd_eh_in_progress(hba) && !READ_ONCE(hba->pm_op_in_progress);
++	spin_unlock_irqrestore(hba->host->host_lock, flags);
++	return ready;
++}
++
 +/* The UFS sysfs readers use the same serialized, read-only query path. */
-+static int zijin_read_prefix(struct ufs_hba *hba, enum desc_idn id,
-+			     u8 *dst, size_t size)
++static int zijin_read_prefix(struct ufs_hba *hba, struct scsi_device *sdev,
++			     enum desc_idn id, u8 *dst, size_t size)
 +{
 +	u8 desc[QUERY_DESC_MAX_SIZE] = {};
 +	int len = sizeof(desc);
 +	int ret;
 +
++	if (!zijin_ufs_ready(hba, sdev))
++		return -EBUSY;
 +	ret = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
 +					    id, 0, 0, desc, &len);
 +	if (ret)
@@ -126,16 +147,19 @@
 +	return 0;
 +}
 +
-+static int zijin_read_product(struct ufs_hba *hba, u8 index, u8 serial_index,
-+			      char *dst, size_t size)
++static int zijin_read_product(struct ufs_hba *hba, struct scsi_device *sdev,
++			      u8 index, u8 serial_index, char *dst, size_t size)
 +{
 +	u8 *str = NULL;
 +	int ret;
 +
 +	if (!index || index == serial_index)
 +		return -ENODATA;
++	if (!zijin_ufs_ready(hba, sdev))
++		return -EBUSY;
 +	ret = ufshcd_read_string_desc(hba, index, &str, SD_ASCII_STD);
-+	if (ret > 0 && str && *str) {
++	/* The UFS ASCII decoder replaces non-printable bytes with spaces. */
++	if (ret > 0 && str && *skip_spaces((char *)str)) {
 +		ret = strscpy(dst, (char *)str, size);
 +		if (ret >= 0)
 +			ret = 0;
@@ -146,35 +170,36 @@
 +	return ret;
 +}
 +
-+static int zijin_collect_info(struct ufs_hba *hba, enum zijin_ufs_page page,
-+			      struct zijin_ufs_info *info)
++static int zijin_collect_info(struct ufs_hba *hba, struct scsi_device *sdev,
++			      enum zijin_ufs_page page, struct zijin_ufs_info *info)
 +{
 +	u8 geometry[GEOMETRY_DESC_PARAM_DEV_CAP + sizeof(u64)];
 +	const u8 *d = info->desc;
 +	int ret;
 +
 +	if (page == ZIJIN_UFS_HEALTH)
-+		return zijin_read_prefix(hba, QUERY_DESC_IDN_HEALTH, info->desc,
++		return zijin_read_prefix(hba, sdev, QUERY_DESC_IDN_HEALTH,
++					 info->desc,
 +					 HEALTH_DESC_PARAM_LIFE_TIME_EST_B + 1);
 +
 +	BUILD_BUG_ON(sizeof(info->desc) != DEVICE_DESC_PARAM_PRDCT_REV + 1);
-+	ret = zijin_read_prefix(hba, QUERY_DESC_IDN_DEVICE, info->desc,
++	ret = zijin_read_prefix(hba, sdev, QUERY_DESC_IDN_DEVICE, info->desc,
 +				 sizeof(info->desc));
 +	if (ret || page == ZIJIN_UFS_DEVICE)
 +		return ret;
 +
-+	ret = zijin_read_prefix(hba, QUERY_DESC_IDN_GEOMETRY, geometry,
++	ret = zijin_read_prefix(hba, sdev, QUERY_DESC_IDN_GEOMETRY, geometry,
 +				 sizeof(geometry));
 +	if (ret)
 +		return ret;
 +	info->sectors = get_unaligned_be64(geometry + GEOMETRY_DESC_PARAM_DEV_CAP);
 +
-+	ret = zijin_read_product(hba, d[DEVICE_DESC_PARAM_PRDCT_NAME],
++	ret = zijin_read_product(hba, sdev, d[DEVICE_DESC_PARAM_PRDCT_NAME],
 +				  d[DEVICE_DESC_PARAM_SN], info->model,
 +				  sizeof(info->model));
 +	if (ret)
 +		return ret;
-+	return zijin_read_product(hba, d[DEVICE_DESC_PARAM_PRDCT_REV],
++	return zijin_read_product(hba, sdev, d[DEVICE_DESC_PARAM_PRDCT_REV],
 +				  d[DEVICE_DESC_PARAM_SN], info->revision,
 +				  sizeof(info->revision));
 +}
@@ -269,8 +294,6 @@
 +	struct scsi_device *sdev;
 +	struct ufs_hba *hba;
 +	struct device *dev;
-+	unsigned long flags;
-+	bool ready;
 +	int ret = -ENODEV;
 +
 +	if (!info || (page != ZIJIN_UFS_HEALTH && page != ZIJIN_UFS_DEVICE &&
@@ -306,16 +329,16 @@
 +		goto out_unlock;
 +	if (!scsi_device_online(sdev))
 +		goto out_scsi;
++	if (!zijin_ufs_ready(hba, sdev)) {
++		ret = -EBUSY;
++		goto out_scsi;
++	}
 +	ret = pm_runtime_get_sync(dev);
 +	if (ret < 0) {
 +		pm_runtime_put_noidle(dev);
 +		goto out_scsi;
 +	}
-+	spin_lock_irqsave(hba->host->host_lock, flags);
-+	ready = hba->ufshcd_state == UFSHCD_STATE_OPERATIONAL &&
-+		!ufshcd_eh_in_progress(hba) && !hba->pm_op_in_progress;
-+	spin_unlock_irqrestore(hba->host->host_lock, flags);
-+	ret = ready ? zijin_collect_info(hba, page, info) : -EBUSY;
++	ret = zijin_collect_info(hba, sdev, page, info);
 +	pm_runtime_put_sync(dev);
 +out_scsi:
 +	scsi_device_put(sdev);
@@ -330,7 +353,7 @@
  /**
   * ufshcd_read_unit_desc_param - read the specified unit descriptor parameter
   * @hba: Pointer to adapter instance
-@@ -4172,6 +4467,8 @@
+@@ -4172,6 +4490,8 @@
  		ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_ENTER,
  								POST_CHANGE);
  
@@ -339,7 +362,7 @@
  	return ret;
  }
  EXPORT_SYMBOL_GPL(ufshcd_uic_hibern8_enter);
-@@ -4190,6 +4487,7 @@
+@@ -4190,6 +4510,7 @@
  			     ktime_to_us(ktime_sub(ktime_get(), start)), ret);
  
  	if (ret) {
@@ -347,7 +370,7 @@
  		dev_err(hba->dev, "%s: hibern8 exit failed. ret = %d\n",
  			__func__, ret);
  	} else {
-@@ -4392,6 +4690,7 @@
+@@ -4392,6 +4713,7 @@
  			| pwr_mode->pwr_tx);
  
  	if (ret) {
@@ -355,7 +378,7 @@
  		dev_err(hba->dev,
  			"%s: power mode change failed %d\n", __func__, ret);
  	} else {
-@@ -4400,6 +4699,9 @@
+@@ -4400,6 +4722,9 @@
  
  		memcpy(&hba->pwr_info, pwr_mode,
  			sizeof(struct ufs_pa_layer_attr));
@@ -365,7 +388,7 @@
  	}
  
  	return ret;
-@@ -4709,9 +5011,12 @@
+@@ -4709,9 +5034,12 @@
  			return ret;
  
  		ret = ufshcd_dme_link_startup(hba);
@@ -378,7 +401,7 @@
  			ufshcd_update_reg_hist(&hba->ufs_stats.link_startup_err,
  					       0);
  			dev_err(hba->dev, "%s: Device not present\n", __func__);
-@@ -5132,6 +5437,9 @@
+@@ -5132,6 +5460,9 @@
  		break;
  	} /* end of switch */
  
@@ -388,7 +411,7 @@
  	if ((host_byte(result) != DID_OK) &&
  	    (host_byte(result) != DID_REQUEUE) && !hba->silence_err_logs)
  		ufshcd_print_trs(hba, 1 << lrbp->task_tag, true);
-@@ -5973,6 +6281,7 @@
+@@ -5973,6 +6304,7 @@
  		spin_unlock_irqrestore(hba->host->host_lock, flags);
  		return;
  	}
@@ -396,7 +419,7 @@
  	ufshcd_set_eh_in_progress(hba);
  	spin_unlock_irqrestore(hba->host->host_lock, flags);
  	ufshcd_err_handling_prepare(hba);
-@@ -6117,8 +6426,12 @@
+@@ -6117,8 +6449,12 @@
  	/* PHY layer lane error */
  	reg = ufshcd_readl(hba, REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER);
  #if defined(CONFIG_SCSI_UFSHCD_QTI)
@@ -410,7 +433,7 @@
  #endif
  	/* Ignore LINERESET indication, as this is not an error */
  	if ((reg & UIC_PHY_ADAPTER_LAYER_ERROR) &&
-@@ -6129,6 +6442,12 @@
+@@ -6129,6 +6465,12 @@
  		 */
  		dev_dbg(hba->dev, "%s: UIC Lane error reported\n", __func__);
  		ufshcd_update_reg_hist(&hba->ufs_stats.pa_err, reg);
@@ -423,7 +446,7 @@
  		retval |= IRQ_HANDLED;
  	}
  
-@@ -6137,6 +6456,12 @@
+@@ -6137,6 +6479,12 @@
  	if ((reg & UIC_DATA_LINK_LAYER_ERROR) &&
  	    (reg & UIC_DATA_LINK_LAYER_ERROR_CODE_MASK)) {
  		ufshcd_update_reg_hist(&hba->ufs_stats.dl_err, reg);
@@ -436,7 +459,7 @@
  
  		if (reg & UIC_DATA_LINK_LAYER_ERROR_PA_INIT)
  			hba->uic_error |= UFSHCD_UIC_DL_PA_INIT_ERROR;
-@@ -6172,6 +6497,9 @@
+@@ -6172,6 +6520,9 @@
  	if ((reg & UIC_DME_ERROR) &&
  	    (reg & UIC_DME_ERROR_CODE_MASK)) {
  		ufshcd_update_reg_hist(&hba->ufs_stats.dme_err, reg);
@@ -446,7 +469,7 @@
  		hba->uic_error |= UFSHCD_UIC_DME_ERROR;
  		retval |= IRQ_HANDLED;
  	}
-@@ -6784,6 +7112,7 @@
+@@ -6784,6 +7135,7 @@
  	hba = shost_priv(host);
  	tag = cmd->request->tag;
  	lrbp = &hba->lrb[tag];
@@ -454,7 +477,7 @@
  	if (!ufshcd_valid_tag(hba, tag)) {
  		dev_err(hba->dev,
  			"%s: invalid command tag %d: cmd=0x%p, cmd->request=0x%p",
-@@ -8626,6 +8955,7 @@
+@@ -8626,6 +8978,7 @@
  		 */
  		ret = ufshcd_uic_hibern8_enter(hba);
  		if (ret) {
@@ -462,7 +485,7 @@
  			dev_err(hba->dev, "%s: hibern8 enter failed %d\n",
  					__func__, ret);
  			goto out;
-@@ -8930,8 +9260,10 @@
+@@ -8930,8 +9283,10 @@
  
  	hba->pm_op_in_progress = 0;
  
@@ -474,7 +497,7 @@
  	return ret;
  }
  
-@@ -9096,8 +9428,10 @@
+@@ -9096,8 +9451,10 @@
  #endif
  out:
  	hba->pm_op_in_progress = 0;
@@ -486,7 +509,7 @@
  	return ret;
  }
  
-@@ -9318,6 +9652,7 @@
+@@ -9318,6 +9675,7 @@
   */
  void ufshcd_remove(struct ufs_hba *hba)
  {
@@ -494,7 +517,7 @@
  	ufs_bsg_remove(hba);
  	ufs_sysfs_remove_nodes(hba->dev);
  	scsi_remove_host(hba->host);
-@@ -9420,6 +9755,7 @@
+@@ -9420,6 +9778,7 @@
  	 * sysfs).
  	 */
  	dev_set_drvdata(dev, hba);
@@ -502,7 +525,7 @@
  
  	if (!mmio_base) {
  		dev_err(hba->dev,
-@@ -9606,6 +9942,7 @@
+@@ -9606,6 +9965,7 @@
  	hba->is_irq_enabled = false;
  	ufshcd_hba_exit(hba);
  out_error:

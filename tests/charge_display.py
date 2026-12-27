@@ -23,6 +23,14 @@ def callbacks(root):
         (ui, r'\.name = "power_debug",'),
     ):
         extract(text, pattern)
+    hdr = (supply / "qti_battery_charger.h").read_text()
+    yield extract(hdr, r"^#define BATTERY_DIGEST_LEN 32$")
+    yield extract(hdr, r"^#define BATTERY_SS_AUTH_DATA_LEN 4$")
+    for name in ("xm_verify_digest_resp_msg", "xm_ss_auth_resp_msg"):
+        yield extract(hdr, rf"^struct {name} \{{.*?^\}};")
+    yield extract(qti, r"^static bool validate_message\(.*?^\}")
+    yield extract(qti, r"^static int battery_chg_write_locked\(.*?^\}")
+    yield extract(qti, r"^static void k8_abort\(.*?^\}")
     yield extract(qti, r"^static void k8_note_capacity\(.*?^\}")
     yield extract(qti, r"^static int battery_psy_get_prop\(.*?^\}")
     yield extract(qti, r"^static int k8_capacity_hundredths\(.*?^\}")
@@ -39,6 +47,7 @@ def callbacks(root):
 MOCK = r"""
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <errno.h>
 #include <stdio.h>
@@ -61,6 +70,7 @@ MOCK = r"""
 #define power_supply_get_drvdata(psy) ((psy)->priv)
 #define PSY_TYPE_BATTERY 0
 #define BATT_CAPACITY 4
+typedef uint8_t u8;
 typedef uint32_t u32;
 enum power_supply_property {
     POWER_SUPPLY_PROP_CAPACITY, POWER_SUPPLY_PROP_MODEL_NAME,
@@ -71,19 +81,44 @@ enum power_supply_property {
 union power_supply_propval { int intval; const char *strval; };
 struct class;
 struct class_attribute;
-struct psy_state { u32 prop[8]; const char *model; };
+struct psy_state { u32 prop[8], opcode_get, prop_count; const char *model; };
 #define MSG_OWNER_BC 32778
 #define MSG_TYPE_REQ_RESP 1
+#define BC_BATTERY_STATUS_GET 0x30
+#define U32_MAX UINT32_MAX
+#define PMIC_GLINK_STATE_UP 1
+#ifndef ESHUTDOWN
+#define ESHUTDOWN 108
+#endif
+#define lockdep_assert_held(p) assert(*(p))
+#define mutex_lock(p) take_mutex(p)
+#define mutex_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
+#define complete(p) (*(p) = 1)
+#define reinit_completion(p) reset_ack(p)
+#define wait_for_completion_timeout(p, t) (*(p))
+#define pr_err(...) ((void)0)
 #define spin_lock_irqsave(l, f) do { assert(!*(l)); (f) = 1; ++*(l); } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert((f) && *(l)); --*(l); } while (0)
-struct k8_pending_reply { int lock; u32 capacity_seq, capacity_raw; };
+struct k8_pending_reply {
+    int lock, done, status;
+    bool level_valid, sending, capacity_armed;
+    u32 opcode, interrupted_opcode, capacity_seq, capacity_raw;
+};
+struct pmic_glink_hdr { u32 owner, type, opcode; };
+struct battery_charger_req_msg {
+    struct pmic_glink_hdr hdr;
+    u32 battery_id, property_id, value;
+};
 struct battery_charger_resp_msg {
-    struct { u32 owner, type; } hdr;
+    struct pmic_glink_hdr hdr;
     u32 property_id, value, ret_code;
 };
 struct battery_chg_dev {
     struct k8_pending_reply k8;
     struct psy_state psy_list[1];
+    struct battery_chg_dev *client;
+    int rw_lock, state, last_temp_time, ack;
+    bool initialized, debug_battery_detected, block_tx;
     int fake_soc, curr_thermal_level, num_thermal_levels;
 };
 struct power_supply;
@@ -103,25 +138,88 @@ static int get_property_id(struct psy_state *pst, enum power_supply_property p)
     return p == POWER_SUPPLY_PROP_CAPACITY ? BATT_CAPACITY : 3;
 }
 static void k8_note_capacity(struct battery_chg_dev *, const struct battery_charger_resp_msg *, size_t);
+static void k8_abort(struct battery_chg_dev *, int);
+static bool validate_message(struct battery_charger_resp_msg *, size_t);
 static int fault, calls;
-enum sample { RECEIVE, SILENT, WRONG_ID, WRONG_OWNER, WRONG_TYPE, DENIED, SHORT_REPLY, LONG_REPLY };
+enum sample {
+    RECEIVE, SILENT, WRONG_ID, WRONG_OWNER, WRONG_TYPE, WRONG_OPCODE, DENIED,
+    SHORT_REPLY, LONG_REPLY, PREVIOUS_READER, RESET_BEFORE_REPLY, RESET_AFTER_REPLY,
+    DUPLICATE, TIMEOUT, SHUTDOWN, OLD_AT_REINIT
+};
 static enum sample outcome;
+static bool unrelated_ack;
+static void reset_ack(int *ack)
+{
+    struct battery_chg_dev *dev =
+        (struct battery_chg_dev *)((char *)ack - offsetof(struct battery_chg_dev, ack));
+    assert(dev->rw_lock && !dev->k8.lock);
+    if (outcome == OLD_AT_REINIT) {
+        /* A previous timeout's response must not claim the new sample. */
+        struct battery_charger_resp_msg late = {
+            .hdr = {MSG_OWNER_BC, MSG_TYPE_REQ_RESP, BC_BATTERY_STATUS_GET},
+            .property_id = BATT_CAPACITY, .value = 1450
+        };
+        k8_note_capacity(dev, &late, sizeof(late));
+        complete(ack);
+    }
+    *ack = 0;
+}
+static void take_mutex(int *lock)
+{
+    struct battery_chg_dev *dev =
+        (struct battery_chg_dev *)((char *)lock - offsetof(struct battery_chg_dev, rw_lock));
+    assert(!*lock && !dev->k8.lock);
+    if (outcome == PREVIOUS_READER) {
+        /* A kernel reader is finishing as the display path acquires rw_lock. */
+        struct battery_charger_resp_msg reply = {
+            .hdr = {MSG_OWNER_BC, MSG_TYPE_REQ_RESP, BC_BATTERY_STATUS_GET},
+            .property_id = BATT_CAPACITY, .value = 1450
+        };
+        assert(!dev->k8.capacity_armed);
+        k8_note_capacity(dev, &reply, sizeof(reply));
+    }
+    *lock = 1;
+}
 static int read_property_id(struct battery_chg_dev *dev, struct psy_state *pst, int id)
 {
-    assert(pst == &dev->psy_list[0]);
-    assert(id == BATT_CAPACITY || id == 3);
+    assert(pst == &dev->psy_list[0] && (id == BATT_CAPACITY || id == 3));
+    assert(!dev->rw_lock && !dev->k8.lock && !dev->k8.capacity_armed);
     ++calls;
-    assert(!dev->k8.lock);
-    if (fault || outcome == SILENT) return fault;
+    return fault;
+}
+static int pmic_glink_write(struct battery_chg_dev *dev, void *data, int len)
+{
+    struct battery_charger_req_msg *req = data;
+    assert(len == sizeof(*req) && req->hdr.owner == MSG_OWNER_BC);
+    assert(req->hdr.type == MSG_TYPE_REQ_RESP && req->hdr.opcode == BC_BATTERY_STATUS_GET);
+    assert(req->property_id == BATT_CAPACITY && !req->battery_id && !req->value);
+    assert(dev->rw_lock && !dev->k8.lock && dev->k8.capacity_armed && !dev->ack);
+    ++calls;
+    if (fault || outcome == TIMEOUT) return fault;
+    if (unrelated_ack) complete(&dev->ack);
+    if (outcome == SILENT || outcome == PREVIOUS_READER) return 0;
     struct battery_charger_resp_msg msg = {
-        .hdr = {MSG_OWNER_BC, MSG_TYPE_REQ_RESP}, .property_id = id, .value = pst->prop[id]
+        .hdr = req->hdr, .property_id = req->property_id,
+        .value = dev->psy_list[0].prop[BATT_CAPACITY]
     };
     if (outcome == WRONG_ID) ++msg.property_id;
     if (outcome == WRONG_OWNER) ++msg.hdr.owner;
     if (outcome == WRONG_TYPE) ++msg.hdr.type;
+    if (outcome == WRONG_OPCODE) ++msg.hdr.opcode;
     if (outcome == DENIED) ++msg.ret_code;
-    size_t len = sizeof(msg) + (outcome == LONG_REPLY) - (outcome == SHORT_REPLY);
-    k8_note_capacity(dev, &msg, len);
+    if (outcome == RESET_BEFORE_REPLY) k8_abort(dev, -ENOTCONN);
+    size_t len_rx = sizeof(msg) + (outcome == LONG_REPLY) - (outcome == SHORT_REPLY);
+    if (msg.hdr.opcode == BC_BATTERY_STATUS_GET && validate_message(&msg, len_rx) &&
+        msg.property_id < dev->psy_list[0].prop_count) {
+        k8_note_capacity(dev, &msg, len_rx);
+        complete(&dev->ack);
+    }
+    if (outcome == RESET_AFTER_REPLY) k8_abort(dev, -ENOTCONN);
+    if (outcome == DUPLICATE) {
+        msg.value = 100;
+        k8_note_capacity(dev, &msg, len_rx);
+    }
+    if (outcome == SHUTDOWN) dev->initialized = false;
     return 0;
 }
 static int kstrtouint(const char *s, unsigned int base, unsigned int *dest)
@@ -181,7 +279,10 @@ static unsigned int reference(unsigned int raw, unsigned int mode)
 
 int main(void)
 {
-    struct battery_chg_dev dev = {0};
+    struct battery_chg_dev dev = { .initialized = true, .state = PMIC_GLINK_STATE_UP };
+    dev.client = &dev;
+    dev.psy_list[0].opcode_get = BC_BATTERY_STATUS_GET;
+    dev.psy_list[0].prop_count = 8;
     struct power_supply_desc desc = {battery_psy_get_prop, k8_capacity_hundredths};
     struct power_supply psy = {&desc, &dev, 1, true};
     union power_supply_propval v;
@@ -219,11 +320,50 @@ int main(void)
     dev.psy_list[0].prop[3] = 259;
     assert(!add_prop_uevent(&battery, &env, cap, buf) && !env.count);
     assert(!add_prop_uevent(&battery, &env, POWER_SUPPLY_PROP_TEMP, buf) && env.count == 1);
+    /* Leave a plausible old value to catch readers that skip freshness. */
+    *raw = 1450;
+    assert(!k8_supply_property(&psy, cap, &v) && v.intval == 18);
+    v.intval = -1;
     *raw = 1951;
-    for (outcome = SILENT; outcome <= LONG_REPLY; ++outcome) {
+    /* A generic ACK alone must not produce a capacity sample. */
+    unrelated_ack = true;
+    for (outcome = SILENT; outcome <= RESET_AFTER_REPLY; ++outcome) {
         assert(k8_supply_property(&psy, cap, &v) == -ENODATA && v.intval == -1);
         assert(!add_prop_uevent(&battery, &env, cap, buf) && env.count == 1);
     }
+    unrelated_ack = false;
+    for (outcome = DENIED; outcome <= LONG_REPLY; ++outcome) {
+        assert(k8_supply_property(&psy, cap, &v) == -ETIMEDOUT && v.intval == -1);
+        assert(!dev.ack && !dev.rw_lock && !dev.k8.lock && !dev.k8.capacity_armed);
+    }
+    int before = calls;
+    dev.psy_list[0].opcode_get++;
+    assert(k8_supply_property(&psy, cap, &v) == -EINVAL && calls == before);
+    dev.psy_list[0].opcode_get--;
+    dev.psy_list[0].prop_count = BATT_CAPACITY;
+    assert(k8_supply_property(&psy, cap, &v) == -EINVAL && calls == before);
+    dev.psy_list[0].prop_count = 8;
+    fault = 100;
+    assert(k8_supply_property(&psy, cap, &v) == -EIO && v.intval == -1);
+    fault = 0;
+    outcome = TIMEOUT;
+    assert(k8_supply_property(&psy, cap, &v) == -ETIMEDOUT && v.intval == -1);
+    assert(!dev.rw_lock && !dev.k8.lock && !dev.k8.capacity_armed);
+    outcome = SHUTDOWN;
+    assert(k8_supply_property(&psy, cap, &v) == -ESHUTDOWN && v.intval == -1);
+    int sent = calls;
+    assert(k8_supply_property(&psy, cap, &v) == -ESHUTDOWN && calls == sent);
+    dev.initialized = true;
+    dev.state = 0;
+    assert(k8_supply_property(&psy, cap, &v) == -ENODATA && calls == sent);
+    dev.state = PMIC_GLINK_STATE_UP;
+    dev.debug_battery_detected = dev.block_tx = true;
+    assert(k8_supply_property(&psy, cap, &v) == -ENODATA && calls == sent);
+    dev.debug_battery_detected = dev.block_tx = false;
+    outcome = OLD_AT_REINIT;
+    assert(!k8_supply_property(&psy, cap, &v) && v.intval == 24);
+    outcome = DUPLICATE;
+    assert(!k8_supply_property(&psy, cap, &v) && v.intval == 24);
     outcome = RECEIVE;
     int failures[] = {-ETIMEDOUT, -EAGAIN, -ENOTCONN, -EIO};
     for (size_t i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
@@ -231,6 +371,7 @@ int main(void)
         fault = failures[i];
         v.intval = -1;
         assert(k8_supply_property(&psy, cap, &v) == fault && v.intval == -1);
+        assert(!dev.rw_lock && !dev.k8.lock && !dev.k8.capacity_armed);
         assert(!add_prop_uevent(&battery, &env, cap, buf) && !env.count);
         fault = 0;
         assert(!add_prop_uevent(&battery, &env, POWER_SUPPLY_PROP_TEMP, buf));
