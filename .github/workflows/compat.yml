@@ -69,9 +69,10 @@ jobs:
           for change in posix-timer-rcu forced-poweroff display-thermal thermal-notify embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 \
                         panel panel-esd panel-alpha display-feature panel-icon panel-aod \
-                        charger charger-display charger-auth hyperos-io media; do
+                        charger charger-display charger-auth hyperos-io media zram-same; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
+          python3 -B tests/zram_same.py kernel
           python3 -B tests/posix_timer.py kernel
           python3 -B tests/forced_poweroff.py kernel
           python3 tests/display_thermal.py kernel
@@ -197,6 +198,9 @@ jobs:
           test -s out/kernel/delayacct.o
           test -s out/net/netfilter/xt_connbytes.o
           test -s out/drivers/block/zram/zram_drv.o
+          sha256sum kernel/drivers/block/zram/zram_drv.c > report/zram-source.sha256
+          llvm-objdump -d --disassemble-symbols=__zram_bvec_write out/vmlinux > report/zram-write.txt
+          grep -q '<__zram_bvec_write>:' report/zram-write.txt
           test -s out/techpack/display/msm/mi_disp/k9e_display.o
           test -s out/techpack/display/msm/mi_disp/k9e_aod.o
           if grep -E '(k9e_(display|aod)|k8_capacity)\.[ch]:.*warning:' report/candidates.log report/build.log; then exit 1; fi
