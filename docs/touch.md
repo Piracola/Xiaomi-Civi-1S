@@ -4,6 +4,8 @@
 
 [补丁](../patches/touch-fod.patch)让 Synaptics 辅助模块可以在探测前卸载、解绑后重绑。读面板信息或自测时保持模块和设备有效，等待硬件回复时释放报告分发锁。解绑先注销通知并排空工作，再释放 IRQ 和设备。触控字符设备和指纹设备都拒绝旧文件描述符操作重绑后的实例。面板自测将 GAP_DIFF 计入总结果，错误路径不再重复解锁。保留 K9E 禁止启动时自动更新固件的判断、供电参数和原有指纹认证流程。
 
+自检完成后，`/proc/tp_selftest` 读回 1 表示不合格，2 表示通过，sysfs 对应 `Failed` 和 `Passed`。若芯片识别、启用中断或面板测试回调返回负错误码，两种接口都把错误交给调用者，procfs 同时保存原错误码。通信失败时没有足够数据判断面板是否合格。中断申请失败后若驱动成功回退到轮询，仍以最终回调结果为准。
+
 ## 原厂触控接口与显示链路缺口
 
 按[清单](stock-manifest.csv)核对[公开的同机型原厂模块](https://github.com/mseoje05-cell/civi1s/tree/dec45d95f5ca563cc1614532ea6d150a5be75807/vendor_modules)的 SHA-256，再读取 ELF 的 `__versions` 和导出表。原厂 `xiaomi_touch`、`synaptics_tcm_core_module`、`goodix_core` 均从 `msm_drm` 导入 `mi_disp_set_fod_queue_work`，CRC 为 `0xb762dd7b`。原厂 `goodix_fod` 无此导入。原厂 Synaptics 还导入 `xiaomitouch_register_modedata`，CRC 为 `0x1d883975`。
@@ -34,7 +36,7 @@ K9E 单独修改上报率时也会下发请求，动态配置按固件实际回�
 
 | 命令 | 覆盖范围 |
 | --- | --- |
-| [`python3 tests/touch_lifecycle.py kernel`](../tests/touch_lifecycle.py) | 探测前卸载、初始化或读取失败、辅助模块重绑、旧文件隔离、GPIO 和 IRQ 回收 |
+| [`python3 tests/touch_lifecycle.py kernel`](../tests/touch_lifecycle.py) | 自检错误与真实不合格的区分、恢复重试、探测前卸载、辅助模块重绑、旧文件隔离、GPIO 和 IRQ 回收 |
 | [`python3 tests/touch_modes.py kernel`](../tests/touch_modes.py) | 并发读取与注销、模式请求和回读失败、长命令边界、旧映射隔离 |
 | [`python3 tests/touch_input.py kernel`](../tests/touch_input.py) | 普通多指、坐标翻转、无匹配或重叠触点、宽度范围、息屏禁用后下一帧释放、输入注册重试 |
 | [`python3 -B tests/gt9916.py kernel`](../tests/gt9916.py) | 初始化期间解绑、分配和供电失败回滚、唤醒引用、自检及通信错误、服务重绑和旧句柄失效 |
