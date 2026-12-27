@@ -188,19 +188,25 @@ static void check_unflushed_counters(void)
         unsigned long file = 26200 + drift;
         unsigned long anon = 51500 + drift;
 
-        state[NR_FILE_PAGES] = file + swapcache + memory.bufferram;
+        state[NR_FILE_PAGES] = file + swapcache + memory.bufferram - 1;
+        assert(!batch_size(false, 100) && !batch_size(true, 100));
+        state[NR_FILE_PAGES]++;
         assert(!batch_size(false, 100) && !batch_size(true, 100));
         state[NR_FILE_PAGES]++;
         assert(batch_size(false, 100) == 1);
         state[NR_FILE_PAGES] = 1000000;
         state[NR_ACTIVE_FILE] = file - 100;
-        state[NR_INACTIVE_FILE] = 100;
+        state[NR_INACTIVE_FILE] = 99;
+        assert(!batch_size(false, 100) && !batch_size(true, 100));
+        state[NR_INACTIVE_FILE]++;
         assert(!batch_size(false, 100) && !batch_size(true, 100));
         state[NR_INACTIVE_FILE] += 9;
         assert(batch_size(false, 100) == 9 && batch_size(true, 100) == 9);
         state[NR_ACTIVE_FILE] = state[NR_INACTIVE_FILE] = 400000;
         state[NR_ACTIVE_ANON] = anon - 100;
-        state[NR_INACTIVE_ANON] = 100;
+        state[NR_INACTIVE_ANON] = 99;
+        assert(!batch_size(true, 100) && batch_size(false, 100) == 100);
+        state[NR_INACTIVE_ANON]++;
         assert(!batch_size(true, 100) && batch_size(false, 100) == 100);
         state[NR_INACTIVE_ANON]++;
         assert(batch_size(true, 100) == 1);
