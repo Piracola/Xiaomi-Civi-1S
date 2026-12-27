@@ -6,7 +6,7 @@
 
 [回移清单与未决问题](docs/backports.md)跟踪原厂兼容性、可选优化、暂缓原因和逐项验收。可查[分批构建](docs/backport-builds.csv)和 [ARM64 测试](docs/backport-vm.csv)的输入、结果及反例。
 
-**暂不可刷。** [主线 6bd4be1](https://github.com/Piracola/Xiaomi-Civi-1S/commit/6bd4be13d264279f190e78c252fd2722c987bdc7474ffec9c483be71855e3414)接入了 [Millet 通知](docs/millet.md)、[动态 VIP 唤醒提示](docs/scheduling.md)和 [K9E 局部高亮校准](docs/display.md)，修正 ZRAM、PSI、[手掌上报](docs/touch.md)和 [K8 温控档位](docs/charger.md)。同批本地 WCN6750 模块版及内置版已完成编译和装载目录检查。尚未证实原厂服务实际获权、屏下指纹全链路、启动签名接受与实机恢复。
+**暂不可刷。** [主线 6bd4be1](https://github.com/Piracola/Xiaomi-Civi-1S/commit/6bd4be13d264279f190e78c252fd2722c987bdc7474ffec9c483be71855e3414)接入了 [Millet 通知](docs/millet.md)、[动态 VIP 唤醒提示](docs/scheduling.md)和 [K9E 局部高亮校准](docs/display.md)，修正 ZRAM、PSI、[手掌上报](docs/touch.md)和 [K8 温控档位](docs/charger.md)。[主线四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52134696932)及本地两种 WCN6750 配置通过，四组覆盖 392 个原厂位置。新 vendor 数据区回读失败，配套分区须重建复验。尚未证实原厂服务实际获权、屏下指纹全链路、启动签名接受与实机恢复。
 
 原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。本地已用 `aac5cf9557` 重建 boot、vendor_boot、vendor 和测试签名清单，保留原厂 DTBO，修正[温控通知](docs/charger.md#温控通知与设备树顺序)并在电脑上演练四个改动分区的恢复。原厂和候选均通过接口兼容性检查及各自公钥下的 AVB 验证，均未通过额外的 SELinux 严格编译。手机能否接受测试签名、正常启动和独立恢复仍未知。仓库不分发原厂二进制、手机备份或刷机镜像。
 
