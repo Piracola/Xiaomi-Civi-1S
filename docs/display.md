@@ -28,9 +28,13 @@
 
 [panel-alpha 补丁](../patches/panel-alpha.patch) 依据 MiCode 的 [K9E 表选择](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L2293-L2297)、[正常显示](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L2756-L2796) 和 [息屏逻辑](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L2838-L2871) 更新 0x87。通常采用最近一次成功设置的非零背光值，息屏时另取该值与设备树对应档位中的较小值。低亮、高亮息屏的上限分别为 20、245。面板身份、DSC 标识或补偿参数不符会阻止该面板的高亮开启。
 
-两份设备树的 60/120 Hz 命令序列一致，正常开启和息屏开启的目标索引分别为 5 和 10（从 0 起算），都是 0x39 型三字节 `87 0f ff`。后续三条依次为 `51 07 ff`、`6f 02`、`87 05`。仅修改指定命令的两个数据字节，保留相邻寄存器。未复用其他面板的额外写入逻辑。
+两档刷新率下，正常显示和息屏的 `87 0f ff` 分别在索引 5 和 10，D0 分别在索引 2 和 7（从 0 起算）。[panel-rgb 补丁](../patches/panel-rgb.patch)核对命令数量、F0 页、6F 偏移和原始包。只有既有的 1000 尼特白光请求会在发送副本中替换 D0 和 0x87 的数据，成功、失败或撤销都保留原模板及相邻的 `51 07 ff`。
 
-[局部高亮 RGB 校准](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L1307-L1325)和 0x87 补偿使用不同数据。小米公开实现在[正常与低功耗的 1000 尼特模板](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L1311-L1385)中，把共享内存第 499 项的前 6 字节按原序写入 7 字节 D0 包的第 1–6 号位置。110 尼特另用一组参数。60 和 120 Hz 下，正常开启的 D0 在索引 2，低功耗开启在索引 7。[小米读取代码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_disp_parser.c#L489-L502)按生产者给出的长度复制。[共享内存实现](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/soc/qcom/smem.c#L552-L706)对齐规则随版本而异，14 或 26 字节的数组容量不能证明有效数据长度。未确认本机长度、有效标志和异常值处理，当前只校验四份 D0 模板，另检查遍历 4096 级补偿时 D0 保持原样，不写入个体校准数据。
+[同版原厂 XBL](stock-sources.md#同版本线刷包复核)中的 `DisplayDxe`（SHA-256 `9e4de53f8a7adbff56a156a4ef9f5fdfa3cf4ecc818833918dc51adb7a03d58e`）先清零 20 字节，K9E 读取两组各 6 字节的 RGB 和另 2 字节，成功后才把整条记录写入共享内存（SMEM）第 499 项。可核对模块内偏移 `0xced4–0xcf20`、`0xf190–0xf4c4` 和 `0xd0d4–0xd114`。[原厂显示模块](stock-manifest.csv)的 `mi_dsi_panel_update_lhbm_param` 与[小米源码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L1311-L1385)都将前 6 字节按原序填入 1000 尼特白光 D0 包的第 1–6 号位置。110 尼特另用一组参数。
+
+按[共享内存对齐规则](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/soc/qcom/smem.c#L513-L706)，只接受 20 字节或含对齐填充的 24 字节，固定读取前 20 字节。要求 `mi,lhbm-update-flag` 存在、字节 14–19 全零，第一组 RGB 三个通道均为非零 12 位数。后两项是保守检查，未找到独立校验码，无法据此证明实际亮度。
+
+只有初读返回 `-EPROBE_DEFER` 或 `-ETIMEDOUT` 时，驱动才在绑定阶段、取得面板锁前重试一次。缺项、长度或内容异常不重试。写 `fod_hbm` 开启时，校准不可用返回 `-ENODATA`，开启用的 0x51 索引不为 -1 返回 `-EINVAL`。这两种错误都不会留下待处理请求，普通显示和撤销仍可用。
 
 构建时把 [固定版本的 MiCode 头文件](https://raw.githubusercontent.com/MiCode/Xiaomi_Kernel_OpenSource/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_disp_nvt_alpha_data.h) 下载至临时目录。补丁顺序以[对应版本的工作流](../.github/workflows/compat.yml)为准。将 `k9e_display.c`、`k9e_display.h`、`k9e_aod.c` 与校验过的 `k9e_uapi.h` 放入临时内核树的 `techpack/display/msm/mi_disp/`。编译前执行 `/usr/bin/python3 -B tests/panel_alpha.py --import kernel "$RUNNER_TEMP/mi_disp_nvt_alpha_data.h"`。导入时固定源文件 SHA-256 为 `e7e74f207871af35812a7b8dbcd6358da34a7675f7d46dc92ad89d5deeba0f8d`，仅提取 `aa_alpha_set_4b39` 的 4096 个 12 位值，保留许可与署名。按大端 16 位整数序列校验该表的 SHA-256 为 `c716fc3b59a4c1c8fc47ae6d7f5d43cd49caeb12910fd8fa75ead99d927aed44`。
 
@@ -53,6 +57,7 @@
 | 查询帧率 | 12 字节 | 从绑定显示实例读取。 |
 | VERSION、GET_BRIGHTNESS | 12、16 字节 | 返回小米接口版本、最后一次成功设置的正常背光和独立亮度副本。未初始化、背光缓存不一致、切换结果不确定或 ESD 恢复期间，亮度查询返回 `-EAGAIN`。读数不代表面板实测亮度。 |
 | 设置、查询息屏亮度 | 各 12 字节 | 写入要求主屏低功耗会话和可写句柄。正常显示也可读 0，不能仅凭 0 判断已退出息屏。状态未确认时返回 `-EAGAIN`。 |
+| 局部高亮 `0x400c440e` | 12 字节 | 仅允许可写句柄撤销主屏当前请求。目标 0 表示撤销，其他目标返回 `-EOPNOTSUPP`。 |
 | 通用 SET_FEATURE | 48 字节 | 当前返回 `-ENOTTY`。不同特性需要不同的面板状态、命令和校准数据。 |
 
 事件格式参照[小米事件代码](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_disp_file.c)，每条 16 字节，按编号 0 至 5 分别表示电源、背光、指纹界面、息屏、帧率和亮度副本。背光值是驱动接受的值。亮度副本的范围为 0 至 4095，[独立的温控状态](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_cooling_device.c#L39-L59)变化后通知用户态读取 `cur_state`。普通背光上限仍由 SDE 处理。离线无法确认温控服务是否读取或执行降亮度。
@@ -63,7 +68,9 @@
 
 ### 没有后续帧时的高亮退出
 
-[配对抬手](../patches/fod-contact.patch)会立即阻止旧帧报就绪。点亮命令传输期间抬手、最后一帧后抬手，或通过已有的 `fod_hbm` 撤销请求时，只要驱动确认高亮仍开启，[退出补丁](../patches/fod-cancel.patch)就会为这次撤销排队。参考小米的[抬手工作线程](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L3296-L3353)和[退出分支](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_sde_connector.c#L261-L279)，后台只能发当前正常、低亮息屏或高亮息屏对应的原有退出序列。触控中断不写屏，后台不请求点亮、不生成帧或就绪事件。
+[配对抬手](../patches/fod-contact.patch)会立即阻止旧帧报就绪。点亮命令传输期间抬手、最后一帧后抬手，或通过 `fod_hbm`、专用请求 `0x400c440e` 撤销时，只要驱动确认高亮仍开启，[退出补丁](../patches/fod-cancel.patch)就会为这次撤销排队。参考小米的[抬手工作线程](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L3296-L3353)和[退出分支](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_sde_connector.c#L261-L279)，后台只能发当前正常、低亮息屏或高亮息屏对应的原有退出序列。触控中断不写屏，后台不请求点亮、不生成帧或就绪事件。
+
+专用请求在复制用户参数前后核对会话，跨会话返回 `-ECANCELED`，旧句柄失效返回 `-ENODEV`。驱动记录撤销标记，由工作线程持面板锁复核，重复撤销不会延长原期限。调用成功只表示接受撤销，不改变实际接触状态，也不能证明面板已经退出高亮。
 
 [工作线程](../drivers/zijin/k9e_display.c)从驱动撤销请求时起最多等待 250 毫秒，每隔 16 毫秒重查锁和在途传输。[发送前](../drivers/zijin/k9e_aod.c)核对[提交状态](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/display/msm/msm_atomic.c#L703-L731)、编码器、硬件归属、显示电源和请求编号。新会话、已完成的退出或关屏使旧任务失效。关机和[销毁编码器](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/gpu/drm/drm_mode_config.c#L434-L457)前先停止后台退出，解绑时排空任务。
 
@@ -71,7 +78,9 @@
 
 控制器[清空命令长度](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/display/msm/dsi/dsi_ctrl.c#L1633-L1649)时，DMA 可能[仍在等待](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/display/msm/dsi/dsi_ctrl.c#L1451-L1457)。后台在退出前后都检查批次、等待队列和完成中断。一次[等待超时且无中断](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/display/msm/dsi/dsi_ctrl.c#L398-L417)就暂停后台退出，直到下一次完整上电，后续成功中断不能覆盖该错误。底层仍可能继续发送同组余下的数据包，无法逐包确认面板是否生效。退出结果不确定时保留未确认状态，后台不重发。
 
-[申请背光时钟](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/display/msm/dsi/dsi_display.c#L229-L248)前先清除旧亮度的有效标志，避免降亮失败后恢复旧高值。正常背光无法核实、息屏亮度已清零、电源状态冲突或面板恢复中，后台都不发送。被拦截或超时后，仍需后续正常提交或关屏才能恢复。250 毫秒仅约束发送前的判断，无法保证实际消除亮斑的时间。
+[申请背光时钟](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/techpack/display/msm/dsi/dsi_display.c#L229-L248)前先清除旧亮度的有效标志，避免降亮失败后恢复旧高值。正常背光无法核实、息屏亮度已清零、电源状态冲突或面板恢复中，后台都不发送。被拦截或超时后，仍需后续正常提交或关屏才能恢复。250 毫秒只约束撤销后的发送前检查。没有撤销时不会启动倒计时，无法保证超时自动关断或亮斑消退时间。
+
+同版 `msm_drm.ko` 的 `mi_disp_release`（.text + 0x122450）回收客户端和排队事件。注销事件也没有发送关闭命令。`mfp-daemon` 的两处 poll（0xd96c、0x11584）可无限等待，触控服务死亡分支只清引用。仅凭读者关闭或进程退出，无法证明高亮一定能在规定时间内关闭。主动点亮前还需确定时间上限和独立关断路径。
 
 ### 息屏亮度边界
 
@@ -85,9 +94,9 @@
 
 ## 尚缺少的原厂接口
 
-[原厂队列](touch.md#原厂触控接口与显示链路缺口)中的主动点亮还依赖会话、动画层、亮度选择和退出时序。通用 `SET_FEATURE`、`disp_param`、面板校准及实机指纹联动仍有缺口。
+同版 `mfp-daemon` 在 `0xd688–0xd6a8` 向 `disp_feature` 提交[12 字节请求](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/7d08fb515ffb638ec39b317ff85ff2646520718c/techpack/display/include/uapi/display/drm/mi_disp.h#L151-L154)，依次为标志、屏幕编号和目标值。抬手分支 `0xe7a8–0xe7c4` 传 0。原厂 37 份叠加项中有 18 份设置 `mi,lhbm-fod-touch-mode-ctl-by-sf`，含 K9E 的 11 份均未设置，包括板号 12/0 的索引 8。[自动检查](../tests/panel_alpha.py)也核对该属性缺失。此时 `mi_sde_connector_fod_lhbm` 只把 1 当作候选开启值，还要核对触控来源或待处理请求。不能直接沿用[其他机型的目标枚举](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/7d08fb515ffb638ec39b317ff85ff2646520718c/techpack/display/msm/mi_disp/mi_dsi_panel.h#L111-L117)点亮。
 
-同版 `mfp-daemon` 有一条专用请求 `0x400c440e`，使用 [12 字节结构](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/7d08fb515ffb638ec39b317ff85ff2646520718c/techpack/display/include/uapi/display/drm/mi_disp.h#L151-L154)，依次为非阻塞标志、主屏编号和目标值。直接和共用调用点可见目标值 0–4，实机选用哪些值尚未确认。其他机型的[目标枚举](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/7d08fb515ffb638ec39b317ff85ff2646520718c/techpack/display/msm/mi_disp/mi_dsi_panel.h#L111-L117)可帮助区分抬手、停止和亮度档，不能直接决定 K9E 的接线。原厂 37 份设备树叠加项中有 18 份出现 `mi,lhbm-fod-touch-mode-ctl-by-sf`，包含 K9E 的 11 份均未设置，板号 12/0 的第 8 项也未设置（从 0 起算）。[自动检查](../tests/panel_alpha.py)据此核对编译出的 K9E 叠加项没有该属性。没有把这条请求接到面板写入。
+[原厂触控队列](touch.md#原厂触控接口与显示链路缺口)还检查指纹会话和动画图层。`mi_fod_sync_info` 的位 3 表示动画，现有补丁只读位 1 的图标。原厂依据会话、低亮开关、环境光和亮度副本选择白光档位或绿色模板。尚未核实本机 `FP_STATUS` 的实际来源、低亮许可和超时退出时序。同版 `libgf_hal.so` 中写 `disp_param` 的 `9 1` 和 `9 4` 属于 `SZCustomizedProductTest` 产测流程，不能据此推断日常解锁行为。通用 `SET_FEATURE`、`disp_param` 和原厂主动点亮仍未接通。图标就绪不能证明面板已点亮或指纹认证成功。
 
 原厂 `msm_drm` 导入的 `mi_display_pm_suspend_callback_set` 对应 [电源键长按路径](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/drivers/input/misc/qpnp-power-on.c#L1151-L1170)，[K9E 注册回调](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L67-L69) 后调用 KMS 挂起。目标保留常规系统挂起。长按关机路径的执行上下文、时序和竞态尚待专门验证，本次未增加长按回调或兼容空符号。
 
@@ -97,6 +106,6 @@
 
 [退出测试](../tests/panel.py)在最后一次点亮传输中途及传输后分别撤销，停止提交新帧，检查后台只发送一次匹配的退出序列。覆盖冷启、关屏再启、两档息屏、刷新率切换、接管启动画面、硬件交接、锁竞争和旧任务遇到新请求。另注入背光时钟失败、DMA 等待超时、后续中断和退出失败。主机按指定顺序执行回调，关机与解绑的调用顺序另查源码，仍需实机验证并发与面板响应。
 
-再执行 `/usr/bin/python3 -B tests/panel_alpha.py kernel out`，在两档刷新率下分别用正常、低亮息屏、高亮息屏模板遍历 4096 级背光，检查索引、传输长度、寄存器、数据值与相邻槽。更改外部源文件、破坏生成表和错用息屏亮度上限的三个负例会被拒绝。
+再执行 `/usr/bin/python3 -B tests/panel_alpha.py kernel out`，用合成校准值在 60/120 Hz、正常显示和两档息屏下遍历 4096 级背光，核对模拟发送副本中的 D0、0x87 和原始模板。另测两种记录长度、错误数据、重试竞争、分配失败、ESD 和中途撤销。
 
 实机须另获批准。先只读比对当前选择的面板与 HyperOS 显示服务所需节点，再逐项观察冷启动、自动亮度与限温、60/120 Hz 切换、息屏显示与唤醒、指纹界面按下和取消后的背光恢复，检查 ESD、超时和挂起日志。发现黑屏、持续高亮、反复重置或显示服务异常即停止。离线结果无法证明实机点亮、局部高亮亮度或指纹联动成功。

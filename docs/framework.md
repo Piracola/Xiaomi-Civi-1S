@@ -1,5 +1,7 @@
 # HyperOS 系统服务、触控和显示
 
+本页记录历史提交 `94a8258`。后续的 [Millet](millet.md)、[动态 VIP](scheduling.md)、[触控](touch.md)、[K9E 校准](display.md)与[回移清单](backports.md)已另行更新。
+
 **还不能刷机。** 本轮从[上一轮主线](hyperos.md)的 `c778799` 继续，保留 HyperOS V816.0.12.0.ULPCNXM。普通 [5.4.302 qGKI](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa) 增加了五处实现。前三处跑过 ARM64 虚拟机，触控和显示通过主机回调测试和交叉编译。没有操作手机，未为这版重新装配或签名分区。
 
 | 原厂需求 | 本轮实现 | 尚未证明 |

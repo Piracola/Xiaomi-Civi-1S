@@ -75,6 +75,14 @@ K8 电量读取单独经过 `battery_chg_write_locked`，在同一把传输锁�
 
 这会影响 [PMIC 驱动初始化](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/thermal/qcom/qcom-spmi-temp-alarm.c#L336-L355)读取的第一个有效临界点。按 libfdt 的顺序，首个临界点为 trip2。按 libufdt 的顺序，驱动跳过被动温控点 trip0 后取 trip1。面板供电和显示时序的次序也有差异。保留原厂参数，仍需确认手机引导程序的实际合并结果及探测日志。不能据此推算真实关机温度。
 
+## K8 温控档位与失败回传
+
+同一块板上有三个不同的数。原厂设备树保留 20 个限流表项，K8 的电源属性报告 16 个档位，固件请求的合法编号为 0 至 15。PM7325B 被动热区的两个边界都用 `THERMAL_MAX_LIMIT`。原来的通用回调直接返回 16，导致 governor 可能请求一个驱动必然拒绝的档位。[本机补丁](../patches/k8-thermal-result.patch)仅在 K8 配置、`battery` 名称和 `qcom,battery-charger` 节点同时匹配时将正数档位数转换为末索引，拒绝非正数。保留电源属性、温度阈值和设备树。
+
+原来 QTI 的 `cur_state` 写入会在发送失败后仍返回字节数。现在对本机电池在同一把锁下取用户和热区请求中的最高档，成功才更新用户请求、统计与跟踪。失败返回实际错误，保留上次成功的用户请求和待处理热区。超时期间拒绝把迟到应答当作新请求成功。已有 governor 下次运行时可以再次处理热区，没有新增定时器。
+
+[主机反例](../tests/k8_thermal_result.py)包含 0、负数、1 和 16 个档位，双最大值绑定，用户请求 14 超时后仍有热区请求 12，隔离期间连续十次检查均未重发，迟到应答排空后一次正常更新才发 12。另测断链、固件拒绝、其他设备和显示回调。超时后固件有没有执行旧请求、真实限流和持续失败的重试负载仍需设备验证。
+
 ## 如何复验
 
 在按[工作流](../.github/workflows/compat.yml)完成补丁应用后，运行 `python3 -B tests/display_thermal.py kernel` 复验温控通知和背光回调。[模块核对](../tests/verify_inventory.py)检查最终 ELF 是否包含两端的注册、注销和节点操作。

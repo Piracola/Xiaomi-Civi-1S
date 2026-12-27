@@ -4,9 +4,9 @@
 
 主线默认验收普通内核，使用模块版与内置版分别搭配 WCN6750、QCA6490。历史提交和补丁文件保留，实际应用范围以[构建工作流](.github/workflows/compat.yml)为准。
 
-[回移清单与未决问题](docs/backports.md)跟踪原厂兼容性、可选优化、暂缓原因和逐项验收。原厂文件覆盖数、运行验证和设备可用性分别记录。
+[回移清单与未决问题](docs/backports.md)跟踪原厂兼容性、可选优化、暂缓原因和逐项验收。可查[分批构建](docs/backport-builds.csv)和 [ARM64 测试](docs/backport-vm.csv)的输入、结果及反例。
 
-**暂不可刷。** [主线四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52108872299)均通过，合计匹配 392 个原厂模块位置。[本轮移植与验证](docs/framework.md)覆盖 Binder 冻结、后台回收、ZRAM 写回、充电时触控和指纹高亮退出。主动点亮、个体校准、Millet、MIGT 和实机启动仍待确认。触控接口校验值已变，核心和辅助模块须同批构建。下述历史镜像早于这些修改。
+**暂不可刷。** [主线 6bd4be1](https://github.com/Piracola/Xiaomi-Civi-1S/commit/6bd4be13d264279f190e78c252fd2722c987bdc7474ffec9c483be71855e3414)接入了 [Millet 通知](docs/millet.md)、[动态 VIP 唤醒提示](docs/scheduling.md)和 [K9E 局部高亮校准](docs/display.md)，修正 ZRAM、PSI、[手掌上报](docs/touch.md)和 [K8 温控档位](docs/charger.md)。同批本地 WCN6750 模块版及内置版已完成编译和装载目录检查。尚未证实原厂服务实际获权、屏下指纹全链路、启动签名接受与实机恢复。
 
 原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。本地已用 `aac5cf9557` 重建 boot、vendor_boot、vendor 和测试签名清单，保留原厂 DTBO，修正[温控通知](docs/charger.md#温控通知与设备树顺序)并在电脑上演练四个改动分区的恢复。原厂和候选均通过接口兼容性检查及各自公钥下的 AVB 验证，均未通过额外的 SELinux 严格编译。手机能否接受测试签名、正常启动和独立恢复仍未知。仓库不分发原厂二进制、手机备份或刷机镜像。
 

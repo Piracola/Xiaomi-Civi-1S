@@ -4,19 +4,27 @@
 
 “已离线验证”只覆盖链接中的输入和环境。“待实机”仍是开放项。候选必须通过调用依据、源码许可和依赖检查。暂缓项记录重新评估的条件，不能算作已完成的移植。保留 [GPL-2.0](../LICENSE) 和各上游的版权声明，社区重建记录只作线索，先核实具体文件、完整性和适用平台。
 
+## 本轮证据
+
+普通内核代码已合入 [6bd4be1](https://github.com/Piracola/Xiaomi-Civi-1S/commit/6bd4be13d264279f190e78c252fd2722c987bdc7474ffec9c483be71855e3414)。第一批 [5273c3d 的四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52132878146)均通过。主线另有回执交错与 K8 温控修复。[分批记录](backport-builds.csv)按提交和配置分开。云端的 `report_sha256` 是下载报告压缩包的摘要，本地为 `build.sha256` 文件摘要。
+
+本地 WCN6750 模块版和内置版分别生成 110 和 105 个模块，正常目录放置 106 和 101 个，另有 6 个恢复模块。模块版的早期目录还需同一份显示模块。两种布局合计逐一读回 220 个安装位置的 12,761 条版本记录。相对 `94a8258`，14,467 个导出符号校验值未变，模块版显示驱动新增对 `qcom_smem_get` 的引用。不同批次的版本串及内容有差异，必须成套使用。
+
+[ARM64 证据索引](backport-vm.csv)收录 50 次 QEMU 启动和两项主机交错测试。45 次来宾运行符合测试预期，其余保留 ZRAM 后端占用复现、两次根组 PSI 崩溃及两次早期 Millet 用例失败。原始失败和修复后记录必须结合阅读。最终 Millet 测试内核另跑了三种 PSI 启动方式和一轮 ZRAM 并发读写，均通过。来宾不包含完整手机硬件。对照与修订版均有个别启动早期的定时器软中断警告，另做的 8 次同配置对照未复现。
+
 ## 原厂兼容与缺陷修复
 
 | 编号 | 当前证据和差异 | 处理与通过条件 |
 | --- | --- | --- |
-| F1 后台冻结 | [Binder 与进程组](framework.md#arm64-运行证据)在 ARM64 来宾通过 9 次冻解和 6 次拒绝。Greeze 与 Millet 尚未接通 | 保留超时回滚和授权。验证多连接、服务重启、同步与异步通信、媒体播放和后台切回 |
-| F2 Millet 通信 | 本机协议 29，初始版本 1。核实 [5.4 接口](https://github.com/drawmenn/android_kernel_xiaomi_sm8350_star/blob/4297757f1dc33fca6165cd4498f177048f51cf22/drivers/mihw/uapi/millet.h)与[原厂监控进程](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/system_ext/etc/init/init.milletmonitor.rc#L27-L50) | 分开验证控制者、三类接收者、端口归属和消息长度。覆盖错位宽、无权请求、退出重连及旧端口复用。未证实的身份不得放行 |
-| F3 Millet 事件 | [同代 Binder](https://github.com/drawmenn/android_kernel_xiaomi_sm8350_star/blob/4297757f1dc33fca6165cd4498f177048f51cf22/drivers/android/binder.c#L5780-L5866)有进程待办、线程待办、事务中三种明细和空闲、忙碌两种汇总。[回调](https://github.com/drawmenn/android_kernel_xiaomi_sm8350_star/blob/4297757f1dc33fca6165cd4498f177048f51cf22/drivers/mihw/millet_binder.c#L135-L239)有实际发送路径 | 核对明细与汇总顺序、任务退出、锁和引用寿命。按原厂订阅与冻结条件验证 TCP、信号和 Binder 通知，验证无关流量不触发，最后测通知延迟和耗电 |
-| M1 MI 回收与相机 | [原厂 30、50、100 MiB 请求、相机保护](framework.md#原厂调用与移植边界)已用合成内存组离线验证 | 验证受压时取消、交换余量、重复请求与前台延迟。RTMM 的逗号参数另核调用者和单位，不能直接接到按页回收的节点 |
-| M2 ZRAM | 十轮老化、限额和写回已在虚拟内存盘验证。重置提前解锁可能与容量、后端重配重叠 | 优先核对 [Linux 6f16377](https://github.com/torvalds/linux/commit/6f1637795f2827d36aec9e0246487f5852e8abf7)。重置、卸载、无容量已绑后端、失败重试和并发读写均需验证。真机另查写入量、时延与磨损 |
-| S1 MIGT 与 VIP 线程 | [调用约定与失配实现](framework.md#尚未移植的部分)。公开的本机调度文件为空 | 分别核对线程号、有效期、任务退出、WALT 选核和渲染事件。测过期、线程号复用、亲和性及热约束。未核实的命令不能返回虚假成功 |
-| D1 屏下指纹 | [K9E](display.md)有补偿表和取消后退出，缺主动请求链与 D0 个体校准 | 对照同版显示模块和数据生产者。校准缺失、长度错误、面板不匹配、DMA 失败时安全退出。验证 60/120 Hz、亮息屏、取消、复位及原厂认证 |
-| D2 触控与显示服务 | [供电、输入、备用触控](touch.md)已做离线验证。Active、Aim、通用显示特性与真实错误传递待核 | 对照本机服务与固件命令。验证不支持的请求、复位和切换中的并发上报、插拔充电、唤醒及解绑。不能猜测模式编号 |
-| P1 充电与温控 | [K8、电池认证、温控通知](charger.md)和[强制关机与临界温控回退](runtime.md)有离线记录 | 核对超时、错序、缓存失效及长按电源键时面板挂起回调的执行时序。另测低电、关机充电、温度保护、用户态模式与闪光灯联动，不人为制造过热 |
+| F1 后台冻结 | [Binder 与进程组](framework.md#arm64-运行证据)有 9 次冻解和 6 次拒绝记录。已接通 [Millet 事件](millet.md)和冻结状态 | 需确认真实 Greeze 登记与决策、超时回滚、音频播放、锁屏推送及前后台切换 |
+| F2 Millet 通信 | 已按[同代接口](https://github.com/drawmenn/android_kernel_xiaomi_sm8350_star/blob/4297757f1dc33fca6165cd4498f177048f51cf22/drivers/mihw/uapi/millet.h)与[原厂进程](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/system_ext/etc/init/init.milletmonitor.rc#L27-L50)接入协议 29。24 种启动顺序与回执重叠、连接替换和失败重试通过[主机测试](../tests/millet.py) | 需要实机进程域及控制端生命周期证据。未授权共享域应用，未接 32 位协议 |
+| F3 Millet 事件 | [同代 Binder](https://github.com/drawmenn/android_kernel_xiaomi_sm8350_star/blob/4297757f1dc33fca6165cd4498f177048f51cf22/drivers/android/binder.c#L5780-L5866)有进程待办、线程待办、事务中三种明细和空闲、忙碌两种汇总。[回调](https://github.com/drawmenn/android_kernel_xiaomi_sm8350_star/blob/4297757f1dc33fca6165cd4498f177048f51cf22/drivers/mihw/millet_binder.c#L135-L239)有实际发送路径 | [v4 七次启动](backport-vm.csv)通过 Binder 五态、信号、TCP 及重绑测试。保留启动警告，待测实际延迟、耗电与通知时机 |
+| M1 MI 回收与相机 | [原厂 30、50、100 MiB 请求、相机保护](framework.md#原厂调用与移植边界)已用合成内存组离线验证 | 验证真实压力、交换余量与前台延迟。[MIMD 启动回收和 RTMM](reclaim.md)的接口与单位已分清，前者最多出现六个 1 GiB 请求窗口，后者原厂关闭。暂缓新增策略 |
+| M2 ZRAM | 参考 [Linux 6f16377](https://github.com/torvalds/linux/commit/6f1637795f2827d36aec9e0246487f5852e8abf7)串行化重置，修复只绑后端时无法释放和晚到打开。[生命周期测试](../tests/zram_idle.py)覆盖错误及并发 | [ARM64 复现并修复](backport-vm.csv)后，在同一测试内核另核对 384 页。待测真机读写延迟、磨损和后台写回量 |
+| S1 MIGT 与 VIP 线程 | [动态 VIP](scheduling.md)已实现限时 WALT 唤醒提示，验证退出、过期、线程号复用与并发 | 待测真机服务身份、CPU 选择、帧时和温控。暂缓未知渲染命令与其他 boost 策略 |
+| D1 屏下指纹 | [K9E](display.md)已接 D0 个体校准、模板副本和同会话撤销，缺校准时拒绝对应点亮请求 | 仍缺主动点亮链和可靠超时关闭依据。待验证 60/120 Hz、亮息屏、失败复位和原厂认证 |
+| D2 触控与显示服务 | [触控](touch.md)已处理整帧手掌、休眠旧帧、服务重绑和模式错误回传 | 未找到 S3908P Active、Aim 的可靠固件命令。待验证误触、唤醒、充电插拔和实际服务命令 |
+| P1 充电与温控 | [K8](charger.md)补齐错误回传、热区限流重试与 16 档索引映射。长按硬复位与[临界温控回退](runtime.md)保留 | 待验证实际固件响应、关机充电、闪光灯联动。长按到复位间安全挂起屏幕的时序未证实，不人为制造过热 |
 | H1 存储与内存 | [UFS 与 DDR](ufs.md)有标准字段和错误处理。私有健康报告与序列号无完整依据 | 核对描述符长度、挂起与移除、掉电恢复和读写一致性。缺少协议依据时保留不支持，不能生成健康数据 |
 | H2 无线及外设 | [WCN6750、QCA6490](wlan.md)、[红外](infrared.md)和[其他模块](compatibility.md#按硬件复核) | 核对统计、SLA、蓝牙、NFC、手柄、DTP、启动原因和休眠恢复。区分本机实际器件与备选配置。fragmentize 只做构建核验 |
 | H3 媒体 | [摄像头、手电、声卡和日志](media.md)有离线检查 | 核对 DSP 和探测顺序、并发日志、录像与手电互斥、通话录音、耳机和双扬声器。验证冻结后恢复 |
@@ -28,7 +36,7 @@
 
 | 项目与选择 | 依据与重新评估条件 |
 | --- | --- |
-| 优先评估分组 PSI | [Linux e2ad8ab](https://github.com/torvalds/linux/commit/e2ad8ab04c5cdfc8dc2f382c45d248ab01dee991)可减少禁用分组统计后的分配。测全开、仅全局、全关、迁移和创建失败，保留全局压力通知和 LMKD 行为 |
+| 已回移分组 PSI | [按开关分配](https://github.com/torvalds/linux/commit/e2ad8ab04c5cdfc8dc2f382c45d248ab01dee991)并[修正根组判断](https://github.com/torvalds/linux/commit/190ecb190a9cd8c0599d8499b901e3c32e87966a)。[三种启动方式](backport-vm.csv)验证全局通知及迁移。4 核虚拟机创建 1024 个空组时仅全局模式的 Percpu 增量从 1056 降至 288 KiB。真机内存与 LMKD 收益未测 |
 | 保留 ZRAM 等值页对照 | [已试的首尾比较](https://github.com/Piracola/Xiaomi-Civi-1S/blob/5c69b9079399eba5fcc15f4b5a8f73a2031f5e519aa3294f58f30a6f51e1f87a/docs/performance.md)对不同页面可能提速也可能多读。按原定交叉试验测尾延迟、能耗和换页错误后再决定 |
 | 有条件试 ZRAM 慢路径 | [Linux 641608f](https://github.com/torvalds/linux/commit/641608f36244eb01028c2b30a961c7242144d96a)需先测实际命中。只有已决定原样存页才能跳过重复压缩，复查分配失败和压缩流归还 |
 | 有条件试动态预读 | [小米 15 社区实现](https://github.com/klarnet2009/dada-closed-modules/blob/3c6328d3485aa7a630fe39af99f5a7d3e6e4f58e/ported/dynamic_readahead/STATUS.md)面向 6.6。先量后台读放大和前台缺页，再评估 5.4 能表达的部分。对照冷启动、顺序读、内存压力与耗电 |
