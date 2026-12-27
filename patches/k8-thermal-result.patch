@@ -1,0 +1,189 @@
+diff --git a/drivers/power/supply/power_supply_core.c b/drivers/power/supply/power_supply_core.c
+--- a/drivers/power/supply/power_supply_core.c
++++ b/drivers/power/supply/power_supply_core.c
+@@ -21,6 +21,9 @@
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
+ #include <linux/thermal.h>
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++#include <linux/soc/qcom/battery_charger.h>
++#endif
+ #include "power_supply.h"
+ 
+ /* exported for the APM Power driver, APM emulation */
+@@ -986,6 +989,14 @@
+ 	if (ret)
+ 		return ret;
+ 
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	/* K8 exports a count, but thermal needs the last valid index. */
++	if (qti_is_k8_battery_cdev(tcd)) {
++		if (val.intval <= 0)
++			return -EINVAL;
++		val.intval--;
++	}
++#endif
+ 	*state = val.intval;
+ 
+ 	return ret;
+diff --git a/drivers/thermal/thermal_core.h b/drivers/thermal/thermal_core.h
+--- a/drivers/thermal/thermal_core.h
++++ b/drivers/thermal/thermal_core.h
+@@ -12,6 +12,9 @@
+ 
+ #include <linux/device.h>
+ #include <linux/thermal.h>
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++#include <linux/soc/qcom/battery_charger.h>
++#endif
+ 
+ /* Initial state of a cooling device during binding */
+ #define THERMAL_NO_TARGET -1UL
+@@ -73,6 +76,8 @@
+ int thermal_build_list_of_policies(char *buf);
+ 
+ /* sysfs I/F */
++int thermal_cdev_update_result(struct thermal_cooling_device *cdev,
++			       unsigned long user_state);
+ int thermal_zone_create_device_groups(struct thermal_zone_device *, int);
+ void thermal_zone_destroy_device_groups(struct thermal_zone_device *);
+ void thermal_cooling_device_setup_sysfs(struct thermal_cooling_device *);
+diff --git a/drivers/thermal/thermal_helpers.c b/drivers/thermal/thermal_helpers.c
+--- a/drivers/thermal/thermal_helpers.c
++++ b/drivers/thermal/thermal_helpers.c
+@@ -170,25 +170,35 @@
+ }
+ EXPORT_SYMBOL_GPL(thermal_zone_set_trips);
+ 
+-void thermal_cdev_update(struct thermal_cooling_device *cdev)
+-{
+-	struct thermal_instance *instance;
++/* THERMAL_NO_TARGET requests an ordinary governor update. */
++int thermal_cdev_update_result(struct thermal_cooling_device *cdev,
++			       unsigned long user_state)
++{
++	struct thermal_instance *instance, *user = NULL;
+ 	unsigned long target = 0;
++	int ret;
+ 
+ 	mutex_lock(&cdev->lock);
+-	/* cooling device is updated*/
+-	if (cdev->updated) {
++#if defined(CONFIG_QTI_THERMAL) && defined(CONFIG_ZIJIN_K8_CHARGER)
++	/* QTI reserves the first instance for the userspace vote. */
++	if (user_state != THERMAL_NO_TARGET)
++		user = list_first_entry(&cdev->thermal_instances,
++					struct thermal_instance, cdev_node);
++#endif
++	if (!user && cdev->updated) {
+ 		mutex_unlock(&cdev->lock);
+-		return;
++		return 0;
+ 	}
+ 
+ 	/* Make sure cdev enters the deepest cooling state */
+ 	list_for_each_entry(instance, &cdev->thermal_instances, cdev_node) {
++		unsigned long vote = instance == user ? user_state : instance->target;
++
+ #ifdef CONFIG_QTI_THERMAL
+ 		if (list_is_first(&instance->cdev_node,
+ 					&cdev->thermal_instances))
+ 			dev_dbg(&cdev->device, "userspace->target=%lu\n",
+-				instance->target);
++				vote);
+ 		else
+ 			dev_dbg(&cdev->device, "zone%d->target=%lu\n",
+ 				instance->tz->id, instance->target);
+@@ -196,19 +206,38 @@
+ 		dev_dbg(&cdev->device, "zone%d->target=%lu\n",
+ 			instance->tz->id, instance->target);
+ #endif
+-		if (instance->target == THERMAL_NO_TARGET)
++		if (vote == THERMAL_NO_TARGET)
+ 			continue;
+-		if (instance->target > target)
+-			target = instance->target;
+-	}
+-
+-	if (!cdev->ops->set_cur_state(cdev, target))
++		if (vote > target)
++			target = vote;
++	}
++
++	ret = cdev->ops->set_cur_state(cdev, target);
++#if defined(CONFIG_QTI_THERMAL) && defined(CONFIG_ZIJIN_K8_CHARGER)
++	/*
++	 * Do not publish a failed user vote. Preserve a pending governor
++	 * update across GLINK quarantine until its next ordinary pass.
++	 */
++	if (ret && (user || qti_is_k8_battery_cdev(cdev))) {
++		mutex_unlock(&cdev->lock);
++		return ret;
++	}
++#endif
++	if (user)
++		user->target = user_state;
++	if (!ret)
+ 		thermal_cooling_device_stats_update(cdev, target);
+ 
+ 	cdev->updated = true;
+ 	mutex_unlock(&cdev->lock);
+ 	trace_cdev_update(cdev, target);
+ 	dev_dbg(&cdev->device, "set to state %lu\n", target);
++	return ret;
++}
++
++void thermal_cdev_update(struct thermal_cooling_device *cdev)
++{
++	thermal_cdev_update_result(cdev, THERMAL_NO_TARGET);
+ }
+ EXPORT_SYMBOL(thermal_cdev_update);
+ 
+diff --git a/drivers/thermal/thermal_sysfs.c b/drivers/thermal/thermal_sysfs.c
+--- a/drivers/thermal/thermal_sysfs.c
++++ b/drivers/thermal/thermal_sysfs.c
+@@ -899,6 +899,23 @@
+ 	long state;
+ 	struct thermal_instance *instance = NULL;
+ 
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++	/* The K8 charge-control property takes a signed int. */
++	if (qti_is_k8_battery_cdev(cdev)) {
++		int level, ret;
++
++		ret = kstrtoint(buf, 10, &level);
++		if (ret)
++			return ret;
++		if (level < 0)
++			return -EINVAL;
++
++		ret = thermal_cdev_update_result(cdev, level);
++		if (ret)
++			return ret;
++		return count;
++	}
++#endif
+ 	/* Reject malformed clone limits before persisting the QTI target. */
+ 	if (!strcmp(cdev->type, "brightness0-clone")) {
+ 		unsigned long limit;
+diff --git a/include/linux/soc/qcom/battery_charger.h b/include/linux/soc/qcom/battery_charger.h
+--- a/include/linux/soc/qcom/battery_charger.h
++++ b/include/linux/soc/qcom/battery_charger.h
+@@ -5,6 +5,17 @@
+ 
+ #ifndef _BATTERY_CHARGER_H
+ #define _BATTERY_CHARGER_H
++
++#ifdef CONFIG_ZIJIN_K8_CHARGER
++#include <linux/string.h>
++#include <linux/thermal.h>
++
++static inline bool qti_is_k8_battery_cdev(const struct thermal_cooling_device *cdev)
++{
++	return cdev->np && !strcmp(cdev->type, "battery") &&
++		of_device_is_compatible(cdev->np, "qcom,battery-charger");
++}
++#endif
+ 
+ enum battery_charger_prop {
+ 	BATTERY_RESISTANCE,
