@@ -54,7 +54,107 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  
  	mutex_unlock(&tcm_hcd->extif_mutex);
  
-@@ -4163,13 +4162,13 @@
+@@ -3744,6 +3743,11 @@
+ 	return;
+ }
+ 
++/* The singleton panel also receives synchronous Nonui requests outside
++ * event_wq. Keep sleep and IRQ transitions together, never across a flush.
++ */
++static DEFINE_MUTEX(syna_tcm_pm_mutex);
++
+ #if defined(CONFIG_PM) || defined(CONFIG_FB)
+ static int syna_tcm_pm_resume(struct device *dev)
+ {
+@@ -3753,12 +3757,11 @@
+ 
+ 	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
+ 
+-	if (!tcm_hcd->in_suspend){
++	/* A cancelled blank may resume directly after early suspend. */
++	if (!tcm_hcd->in_suspend && !tcm_hcd->in_suspending) {
+ 		LOGN(tcm_hcd->pdev->dev.parent, "tp is in resume state,-----exit-----%s\n", __func__);
+ 		return 0;
+ 	}
+-
+-	tcm_hcd->in_suspending = false;
+ 
+ 	if (tcm_hcd->in_hdl_mode) {
+ 		if (!tcm_hcd->wakeup_gesture_enabled) {
+@@ -3772,8 +3775,11 @@
+ 			goto mod_resume;
+ 		}
+ 	} else {
+-		if (!tcm_hcd->wakeup_gesture_enabled || tcm_hcd->in_sleep)
+-			tcm_hcd->enable_irq(tcm_hcd, true, NULL);
++		if (!tcm_hcd->wakeup_gesture_enabled || tcm_hcd->in_sleep) {
++			retval = tcm_hcd->enable_irq(tcm_hcd, true, false);
++			if (retval < 0)
++				return retval;
++		}
+ 
+ #ifdef RESET_ON_RESUME
+ 		msleep(RESET_ON_RESUME_DELAY_MS);
+@@ -3793,7 +3799,8 @@
+ 	if (retval < 0) {
+ 		LOGE(tcm_hcd->pdev->dev.parent,
+ 				"Failed to exit deep sleep\n");
+-		goto exit;
++		/* Preserve the suspend phase for another wake attempt. */
++		return retval;
+ 	}
+ 
+ 	if ((tcm_hcd->fod_enabled) && (tcm_hcd->fod_finger))
+@@ -3847,6 +3854,7 @@
+ 	retval = 0;
+ 
+ exit:
++	tcm_hcd->in_suspending = false;
+ 	tcm_hcd->in_sleep = false;
+ 	tcm_hcd->in_suspend = false;
+ 
+@@ -3973,7 +3981,11 @@
+ 
+ 	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
+ 
++	mutex_lock(&syna_tcm_pm_mutex);
+ 	retval = syna_tcm_pm_resume(&tcm_hcd->pdev->dev);
++	mutex_unlock(&syna_tcm_pm_mutex);
++	if (retval < 0)
++		return;
+ 	tcm_hcd->fb_ready++;
+ 
+ 	/* resend the charger bit after resume */
+@@ -3993,7 +4005,9 @@
+ 	syna_tcm_palm_area_change_setting(1);
+ 	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
+ 
++	mutex_lock(&syna_tcm_pm_mutex);
+ 	retval = syna_tcm_early_suspend(&tcm_hcd->pdev->dev);
++	mutex_unlock(&syna_tcm_pm_mutex);
+ 
+ 	LOGN(tcm_hcd->pdev->dev.parent, "-----exit-----%s\n", __func__);
+ 
+@@ -4008,7 +4022,9 @@
+ 
+ 	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
+ 
++	mutex_lock(&syna_tcm_pm_mutex);
+ 	retval = syna_tcm_pm_suspend(&tcm_hcd->pdev->dev);
++	mutex_unlock(&syna_tcm_pm_mutex);
+ 	tcm_hcd->fb_ready = 0;
+ 
+ 	LOGN(tcm_hcd->pdev->dev.parent, "-----exit-----%s\n", __func__);
+@@ -4074,6 +4090,8 @@
+ 
+ #ifdef SYNA_TCM_XIAOMI_TOUCHFEATURE
+ static struct xiaomi_touch_interface *p_xiaomi_touch_interfaces = NULL;
++/* The singleton mode provider serializes these bits with cmd_update_mutex. */
++static unsigned int syna_tcm_unconfirmed_modes;
+ static int syna_tcm_xiaomi_touchfeature_exit(struct syna_tcm_hcd *tcm_hcd)
+ {
+ 	cancel_work_sync(&tcm_hcd->cmd_update_work);
+@@ -4163,13 +4181,13 @@
  
  	switch(type) {
  		case DEAD_ZONE:
@@ -71,20 +171,50 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  			break;
  		default:
  			out_buf = NULL;
-@@ -4364,9 +4363,9 @@
+@@ -4364,10 +4382,39 @@
  	return;
  }
  
 -static void syna_tcm_update_grip_mode(void)
 -{
 -	bool gamemode_on = p_xiaomi_touch_interfaces->touch_mode[Touch_Game_Mode][GET_CUR_VALUE];
-+static int syna_tcm_update_grip_mode(void)
++/* Return zero when userspace has not supplied normal-mode rectangles. */
++static int syna_tcm_pack_grip_zone(struct syna_grip_zone *grip_zone)
 +{
 +	bool gamemode_on = p_xiaomi_touch_interfaces->touch_mode[Touch_Game_Mode][SET_CUR_VALUE];
  	int direction = p_xiaomi_touch_interfaces->touch_mode[Touch_Panel_Orientation][SET_CUR_VALUE];
++	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
++	int i;
++
++	grip_zone->type = (gamemode_on ? (1 << 4) : 0) | (direction & 0x0F);
++
++	if (!gamemode_on) {
++		mutex_lock(&tcm_hcd->long_mode_value_mutex);
++		if (p_xiaomi_touch_interfaces->long_mode_len !=
++		    GRIP_RECT_NUM * GRIP_PARAMETER_NUM) {
++			mutex_unlock(&tcm_hcd->long_mode_value_mutex);
++			return 0;
++		}
++		for (i = 0; i < GRIP_RECT_NUM * GRIP_PARAMETER_NUM; i += GRIP_PARAMETER_NUM) {
++			syna_tcm_set_grip_rect(&(p_xiaomi_touch_interfaces->long_mode_value[i]), grip_zone);
++		}
++		mutex_unlock(&tcm_hcd->long_mode_value_mutex);
++		return 1;
++	}
++
++	syna_tcm_deadzone_rejection(gamemode_on, direction, grip_zone);
++	syna_tcm_edge_rejection(gamemode_on, direction, grip_zone);
++	syna_tcm_corner_rejection(gamemode_on, direction, grip_zone);
++
++	return 1;
++}
++
++static int syna_tcm_update_grip_mode(void)
++{
  	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
  	int retval, i;
-@@ -4389,6 +4388,7 @@
+ 	unsigned int length_out;
+@@ -4389,27 +4436,14 @@
  	if (!out_buf) {
  		LOGE(tcm_hcd->pdev->dev.parent,
  				"Failed to allocate memory for out_buf\n");
@@ -92,7 +222,30 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  		goto exit1;
  	}
  
-@@ -4447,10 +4447,10 @@
+ 	out_buf[0] = C7_SUB_CMD_SET_GRIP_ZONE;
+ 	grip_zone = (struct syna_grip_zone*)&out_buf[1];
+-	grip_zone->type = (gamemode_on ? (1 << 4) : 0) | (direction & 0x0F);
+-
+-	if (!gamemode_on) {
+-		mutex_lock(&tcm_hcd->long_mode_value_mutex);
+-		for (i = 0; i < GRIP_RECT_NUM * GRIP_PARAMETER_NUM; i += GRIP_PARAMETER_NUM) {
+-			syna_tcm_set_grip_rect(&(p_xiaomi_touch_interfaces->long_mode_value[i]), grip_zone);
+-		}
+-		mutex_unlock(&tcm_hcd->long_mode_value_mutex);
+-		goto send_cmd;
+-	}
+-
+-	syna_tcm_deadzone_rejection(gamemode_on, direction, grip_zone);
+-	syna_tcm_edge_rejection(gamemode_on, direction, grip_zone);
+-	syna_tcm_corner_rejection(gamemode_on, direction, grip_zone);
+-
+-send_cmd:
++	syna_tcm_pack_grip_zone(grip_zone);
++
+ 	for (i = 1; i < (length_out - 1); i++) {
+ 		checksum += out_buf[i];
+ 	}
+@@ -4447,10 +4481,37 @@
  exit1:
  	kfree(out_buf);
  	kfree(resp_buf);
@@ -103,11 +256,38 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
 +	return retval;
 +}
 +
-+static int syna_tcm_get_grip_mode(unsigned int *gamemode, unsigned int *panel_orientation)
++/* The first byte alone cannot distinguish firmware defaults from a
++ * restored rectangle table. Ignore the reserved byte and upper type bits.
++ */
++static void syna_tcm_confirm_grip_mode(const unsigned char *reply)
++{
++	struct syna_grip_zone expected = { 0 };
++	const size_t offset = offsetof(struct syna_grip_zone, edge_zone);
++	int (*mode)[VALUE_TYPE_SIZE] = p_xiaomi_touch_interfaces->touch_mode;
++	int game = !!(reply[0] & (1U << 4));
++	int orientation = reply[0] & 0x0f;
++
++	mode[Touch_Game_Mode][GET_CUR_VALUE] = game;
++	mode[Touch_Panel_Orientation][GET_CUR_VALUE] = orientation;
++	if (game != mode[Touch_Game_Mode][SET_CUR_VALUE])
++		return;
++	if (syna_tcm_pack_grip_zone(&expected) &&
++	    (orientation != (expected.type & 0x0f) ||
++	     memcmp(reply + offset, (unsigned char *)&expected + offset,
++		    sizeof(expected) - offset)))
++		return;
++
++	syna_tcm_unconfirmed_modes &= ~(1U << Touch_Game_Mode);
++	if (game)
++		mode[Touch_Edge_Filter][GET_CUR_VALUE] =
++			mode[Touch_Edge_Filter][SET_CUR_VALUE];
++}
++
++static int syna_tcm_get_grip_mode(void)
  {
  	int retval;
  	int i;
-@@ -4481,7 +4481,7 @@
+@@ -4481,7 +4542,7 @@
  	}
  
  	len = sizeof(struct syna_grip_zone) + 1;
@@ -116,7 +296,22 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  		LOGE(tcm_hcd->pdev->dev.parent,
  				"Invalid data length: resp_length = %d, len = %d\n", resp_length, len);
  		retval = -EINVAL;
-@@ -4523,7 +4523,14 @@
+@@ -4504,8 +4565,12 @@
+ 		goto exit;
+ 	}
+ 
+-	*gamemode = (resp_buf[0]&(1<<4)) ? 1 : 0;
+-	*panel_orientation = resp_buf[0] & 0x0F;
++	if ((resp_buf[0] & 0x0f) >
++	    p_xiaomi_touch_interfaces->touch_mode[Touch_Panel_Orientation][GET_MAX_VALUE]) {
++		retval = -ERANGE;
++		goto exit;
++	}
++	syna_tcm_confirm_grip_mode(resp_buf);
+ 
+ 	offset = 0;
+ 	LOGN(tcm_hcd->pdev->dev.parent, "length:%d, gamemode|panel_orientation: %d %d, checksum: %d\n",
+@@ -4523,7 +4588,40 @@
  
  exit:
  	kfree(resp_buf);
@@ -129,10 +324,41 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
 +{
 +	return mode == Touch_Game_Mode || mode == Touch_Panel_Orientation ||
 +	       mode == Touch_Edge_Filter || syna_tcm_get_dc_id(mode) != DC_UNKNOWN;
++}
++
++/* Both workers hold cmd_update_mutex through the command and readback. */
++static void syna_tcm_apply_grip_mode(void)
++{
++	int (*mode)[VALUE_TYPE_SIZE] = p_xiaomi_touch_interfaces->touch_mode;
++	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
++	bool have_rects;
++
++	/* Game, orientation and edge settings share one grip command. */
++	syna_tcm_unconfirmed_modes |= 1U << Touch_Game_Mode;
++	if (!mode[Touch_Game_Mode][SET_CUR_VALUE] &&
++	    !mode[Touch_Game_Mode][GET_CUR_VALUE]) {
++		mutex_lock(&tcm_hcd->long_mode_value_mutex);
++		have_rects = p_xiaomi_touch_interfaces->long_mode_len ==
++			GRIP_RECT_NUM * GRIP_PARAMETER_NUM;
++		mutex_unlock(&tcm_hcd->long_mode_value_mutex);
++		/* A lost reset reply alone must not overwrite normal firmware
++		 * defaults with zero rectangles. Keep explicit game exits.
++		 */
++		if (!have_rects && (syna_tcm_get_grip_mode() ||
++				    !mode[Touch_Game_Mode][GET_CUR_VALUE]))
++			return;
++	}
++	if (!syna_tcm_update_grip_mode())
++		syna_tcm_get_grip_mode();
  }
  
  static void syna_tcm_update_touchmode_data(void)
-@@ -4539,39 +4546,48 @@
+@@ -4534,44 +4632,48 @@
+ 	unsigned int dc_id = 0;
+ 	unsigned short temp_value = 0;
+ 	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+-	unsigned int gamemode, panel_orientation;
+ 
  	mutex_lock(&tcm_hcd->cmd_update_mutex);
  
  	for (i = 0; i < Touch_Mode_NUM; i++) {
@@ -171,8 +397,12 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
 -		syna_tcm_get_grip_mode(&gamemode, &panel_orientation);
 +		int *mode = p_xiaomi_touch_interfaces->touch_mode[i];
 +
++		/* A lost reply can leave the IC at the new setting even if the
++		 * next request restores the last confirmed value.
++		 */
 +		if (!syna_tcm_has_mode_config(i) ||
-+		    mode[GET_CUR_VALUE] == mode[SET_CUR_VALUE])
++		    (mode[GET_CUR_VALUE] == mode[SET_CUR_VALUE] &&
++		     !(syna_tcm_unconfirmed_modes & (1U << i))))
 +			continue;
 +
 +		mode_update_flag |= 1U << i;
@@ -180,6 +410,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
 +		if (dc_id == DC_UNKNOWN)
 +			continue;
 +
++		syna_tcm_unconfirmed_modes |= 1U << i;
 +		retval = tcm_hcd->set_dynamic_config(tcm_hcd, dc_id,
 +						     mode[SET_CUR_VALUE]);
 +		if (retval < 0) {
@@ -194,27 +425,67 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
 +			continue;
 +		}
 +		mode[GET_CUR_VALUE] = temp_value;
++		syna_tcm_unconfirmed_modes &= ~(1U << i);
 +	}
 +
 +	if ((mode_update_flag & (1U << Touch_Game_Mode)) ||
 +	    (tcm_hcd->gamemode_enable &&
 +	     (mode_update_flag & ((1U << Touch_Panel_Orientation) |
 +				  (1U << Touch_Edge_Filter))))) {
-+		if (!syna_tcm_update_grip_mode() &&
-+		    !syna_tcm_get_grip_mode(&gamemode, &panel_orientation)) {
-+			int (*mode)[VALUE_TYPE_SIZE] = p_xiaomi_touch_interfaces->touch_mode;
-+
-+			mode[Touch_Game_Mode][GET_CUR_VALUE] = gamemode;
-+			mode[Touch_Panel_Orientation][GET_CUR_VALUE] = panel_orientation;
-+			if (gamemode && gamemode == mode[Touch_Game_Mode][SET_CUR_VALUE] &&
-+			    panel_orientation == mode[Touch_Panel_Orientation][SET_CUR_VALUE])
-+				mode[Touch_Edge_Filter][GET_CUR_VALUE] =
-+					mode[Touch_Edge_Filter][SET_CUR_VALUE];
-+		}
++		syna_tcm_apply_grip_mode();
  	}
  
  	mutex_unlock(&tcm_hcd->cmd_update_mutex);
-@@ -4715,13 +4731,13 @@
+@@ -4590,17 +4692,6 @@
+ {
+ 	struct syna_tcm_hcd *tcm_hcd =
+ 			container_of(work, struct syna_tcm_hcd, grip_mode_work);
+-	int long_mode_len;
+-
+-	mutex_lock(&tcm_hcd->long_mode_value_mutex);
+-	long_mode_len = p_xiaomi_touch_interfaces->long_mode_len;
+-	mutex_unlock(&tcm_hcd->long_mode_value_mutex);
+-
+-	if (long_mode_len != GRIP_RECT_NUM * GRIP_PARAMETER_NUM) {
+-		LOGE(tcm_hcd->pdev->dev.parent,
+-			"%s len is invalid\n", __func__);
+-		return;
+-	}
+ 
+ 	mutex_lock(&tcm_hcd->cmd_update_mutex);
+ 	if (tcm_hcd->gamemode_enable) {
+@@ -4610,7 +4701,7 @@
+ 		return;
+ 	}
+ 
+-	syna_tcm_update_grip_mode();
++	syna_tcm_apply_grip_mode();
+ 	mutex_unlock(&tcm_hcd->cmd_update_mutex);
+ }
+ 
+@@ -4641,6 +4732,13 @@
+ 	int i;
+ 	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+ 
++	/* A reset invalidates even matching cache entries. Mark all mapped
++	 * controls first, since an early read failure skips later registers.
++	 */
++	for (i = 0; i < Touch_Mode_NUM; i++)
++		if (syna_tcm_get_dc_id(i) != DC_UNKNOWN)
++			syna_tcm_unconfirmed_modes |= 1U << i;
++
+ 	for (i = 0; i < Touch_Mode_NUM; i++) {
+ 		dc_id = syna_tcm_get_dc_id(i);
+ 		if (dc_id == DC_UNKNOWN) {
+@@ -4653,6 +4751,7 @@
+ 			goto exit;
+ 		}
+ 		p_xiaomi_touch_interfaces->touch_mode[i][GET_CUR_VALUE] = get_value[i];
++		syna_tcm_unconfirmed_modes &= ~(1U << i);
+ 	}
+ 
+ 	LOGI(tcm_hcd->pdev->dev.parent,
+@@ -4715,13 +4814,13 @@
  		goto exit;
  	}
  
@@ -230,7 +501,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  		LOGE(tcm_hcd->pdev->dev.parent, "error value [%d]\n", val);
  		retval = -EINVAL;
  		goto exit;
-@@ -4731,40 +4747,42 @@
+@@ -4731,128 +4830,132 @@
  	case Touch_Doubletap_Mode:
  		LOGI(tcm_hcd->pdev->dev.parent, "Touch_Doubletap_Mode value [%d]\n", val);
  		/* Bit0: Double Tap; Bit13: Single Tap */
@@ -285,20 +556,99 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  		LOGI(tcm_hcd->pdev->dev.parent, "Touch_Nonui_Mode value [%d]\n", val);
 -		tcm_hcd->nonui_status = val;
 -		switch (tcm_hcd->nonui_status) {
++		if (val > 2)
++			return -EINVAL;
++		/* ioctl and cb_debug already hold their own dispatch locks.
++		 * Do not wait on a PM callback under either of them.
++		 */
++		if (!mutex_trylock(&syna_tcm_pm_mutex))
++			return -EBUSY;
++		/* Early suspend already selected the gesture and sleep policy. */
++		if (tcm_hcd->in_suspending) {
++			retval = -EBUSY;
++			goto nonui_exit;
++		}
 +		switch (val) {
  		case 0:
  			if (tcm_hcd->in_sleep && tcm_hcd->in_suspend) {
  				LOGI(tcm_hcd->pdev->dev.parent, "Exit sleep mode!\n");
-@@ -4820,39 +4838,28 @@
- 				tcm_hcd->in_sleep = true;
+ 				/* enable irq */
+-				tcm_hcd->enable_irq(tcm_hcd, true, NULL);
++				retval = tcm_hcd->enable_irq(tcm_hcd, true, false);
++				if (retval < 0)
++					goto nonui_exit;
+ 				retval = tcm_hcd->sleep(tcm_hcd, false);
+ 				if (retval < 0) {
+ 					tcm_hcd->in_sleep = true;
+ 					LOGE(tcm_hcd->pdev->dev.parent,
+ 						"Failed to exit deep sleep\n");
+-					goto exit;
++					goto nonui_exit;
+ 				}
+ 				tcm_hcd->in_sleep = false;
+ 			}
+ 
+ 			if (tcm_hcd->fod_icon_status || tcm_hcd->aod_enable) {
+ 				LOGI(tcm_hcd->pdev->dev.parent, "Enable single tap!\n");
+-				tcm_hcd->gesture_type |= (0x0001 << 13);
+ 				retval = tcm_hcd->set_dynamic_config(tcm_hcd,
+-					DC_GESTURE_TYPE_ENABLE, tcm_hcd->gesture_type);
++					DC_GESTURE_TYPE_ENABLE, tcm_hcd->gesture_type | (1U << 13));
+ 				if (retval < 0) {
+ 					LOGE(tcm_hcd->pdev->dev.parent,
+ 						"Failed to enable gesture type\n");
+-					goto exit;
++					goto nonui_exit;
+ 				}
++				tcm_hcd->gesture_type |= (1U << 13);
  			}
  			break;
--		}
-+		default:
-+			return -EINVAL;
-+		}
-+		tcm_hcd->nonui_status = val;
-+		return 0;
+ 		case 1:
+ 			if (tcm_hcd->fod_icon_status && !tcm_hcd->aod_enable && tcm_hcd->in_suspend) {
+ 				LOGI(tcm_hcd->pdev->dev.parent, "Disable single tap!\n");
+-				tcm_hcd->gesture_type &= ~(0x0001<<13);
+ 				retval = tcm_hcd->set_dynamic_config(tcm_hcd,
+-					DC_GESTURE_TYPE_ENABLE, tcm_hcd->gesture_type);
++					DC_GESTURE_TYPE_ENABLE, tcm_hcd->gesture_type & ~(1U << 13));
+ 				if (retval < 0) {
+ 					LOGE(tcm_hcd->pdev->dev.parent,
+ 						"Failed to disable single tap\n");
+-					goto exit;
++					goto nonui_exit;
+ 				}
++				tcm_hcd->gesture_type &= ~(1U << 13);
+ 			}
+ 			break;
+ 		case 2:
+-			if (!tcm_hcd->in_sleep && tcm_hcd->wakeup_gesture_enabled && tcm_hcd->in_suspend) {
+-				LOGI(tcm_hcd->pdev->dev.parent, "Enter sleep mode!\n");
+-				retval = tcm_hcd->sleep(tcm_hcd, true);
+-				if (retval < 0) {
+-					tcm_hcd->in_sleep = false;
+-					LOGE(tcm_hcd->pdev->dev.parent,
+-						"Failed to enter deep sleep\n");
+-					goto exit;
++			if (tcm_hcd->wakeup_gesture_enabled && tcm_hcd->in_suspend) {
++				if (!tcm_hcd->in_sleep) {
++					retval = tcm_hcd->sleep(tcm_hcd, true);
++					if (retval < 0)
++						goto nonui_exit;
++					tcm_hcd->in_sleep = true;
+ 				}
+-				/* disable irq */
+-				tcm_hcd->enable_irq(tcm_hcd, false, true);
+-				tcm_hcd->in_sleep = true;
++				/* After a completed sleep, only retry IRQ shutdown. */
++				retval = tcm_hcd->enable_irq(tcm_hcd, false, true);
++				if (retval < 0)
++					goto nonui_exit;
+ 			}
+ 			break;
+ 		}
++		WRITE_ONCE(tcm_hcd->nonui_status, val);
++nonui_exit:
++		mutex_unlock(&syna_tcm_pm_mutex);
++		return retval;
 +	default:
 +		if (!syna_tcm_has_mode_config(mode))
 +			return -EOPNOTSUPP;
@@ -346,7 +696,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  
  exit:
  	return retval;
-@@ -4864,8 +4871,25 @@
+@@ -4864,8 +4967,25 @@
  	int i = 0;
  	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
  
@@ -374,7 +724,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  
  	LOGE(tcm_hcd->pdev->dev.parent, "%s, mode: %d, len: %d\n",
  		__func__, mode, len);
-@@ -4911,12 +4935,34 @@
+@@ -4911,12 +5031,44 @@
  		return val;
  	}
  
@@ -387,6 +737,16 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
 +	if (mode < 0 || mode >= Touch_Mode_NUM ||
 +	    val_type < GET_CUR_VALUE || val_type > GET_MAX_VALUE)
 +		return -EINVAL;
++	if (mode == Touch_Active_MODE && val_type != GET_CUR_VALUE) {
++		/* K9E supplies static limits but maps no firmware command. */
++		int *range = p_xiaomi_touch_interfaces->touch_mode[mode];
++
++		if (range[GET_MIN_VALUE] >= range[GET_MAX_VALUE] ||
++		    range[GET_DEF_VALUE] < range[GET_MIN_VALUE] ||
++		    range[GET_DEF_VALUE] > range[GET_MAX_VALUE])
++			return -ENODATA;
++		return range[val_type];
++	}
 +	if (!syna_tcm_has_mode_config(mode)) {
 +		/* Runtime commands have no DTS min/max or firmware mode table. */
 +		if (val_type != GET_CUR_VALUE)
@@ -415,7 +775,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  	return val;
  }
  
-@@ -4930,13 +4976,18 @@
+@@ -4930,13 +5082,18 @@
  	}
  
  	if ((mode < Touch_Mode_NUM) && (mode >= 0)) {
@@ -434,7 +794,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  	}
  
  	return 0;
-@@ -4952,30 +5003,34 @@
+@@ -4952,30 +5109,34 @@
  		return -ENOMEM;
  	}
  
@@ -474,50 +834,67 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  	queue_work(tcm_hcd->game_wq, &tcm_hcd->cmd_update_work);
  
  	return 0;
-@@ -4986,10 +5041,15 @@
- 	unsigned int gamemode, panel_orientation;
+@@ -4983,13 +5144,13 @@
+ 
+ static void syna_tcm_reinit_mode(void)
+ {
+-	unsigned int gamemode, panel_orientation;
  	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
  
 -	syna_tcm_get_grip_mode(&gamemode, &panel_orientation);
 -	p_xiaomi_touch_interfaces->touch_mode[Touch_Game_Mode][GET_CUR_VALUE] = gamemode;
 -	p_xiaomi_touch_interfaces->touch_mode[Touch_Panel_Orientation][GET_CUR_VALUE] = panel_orientation;
 +	mutex_lock(&tcm_hcd->cmd_update_mutex);
-+	if (!syna_tcm_get_grip_mode(&gamemode, &panel_orientation)) {
-+		p_xiaomi_touch_interfaces->touch_mode[Touch_Game_Mode][GET_CUR_VALUE] =
-+			gamemode;
-+		p_xiaomi_touch_interfaces->touch_mode[Touch_Panel_Orientation][GET_CUR_VALUE] =
-+			panel_orientation;
-+	}
++	syna_tcm_unconfirmed_modes |= 1U << Touch_Game_Mode;
  	syna_tcm_read_touchmode_data();
++	syna_tcm_get_grip_mode();
 +	mutex_unlock(&tcm_hcd->cmd_update_mutex);
  
  	queue_work(tcm_hcd->game_wq, &tcm_hcd->cmd_update_work);
  
-@@ -5178,6 +5238,9 @@
- 	/* parse the TOUCH_MODE value in dts */
- 	syna_tcm_parse_gamemode_param_dt(bdata);
+@@ -5175,8 +5336,12 @@
+ 		return;
+ 	}
  
+-	/* parse the TOUCH_MODE value in dts */
++	/* A newly probed provider must not retry commands from its predecessor. */
++	syna_tcm_unconfirmed_modes = 0;
+ 	syna_tcm_parse_gamemode_param_dt(bdata);
++
 +	p_xiaomi_touch_interfaces->touch_mode[Touch_Fod_Enable][GET_CUR_VALUE] =
 +		FOD_STATUS_INVALID;
-+
+ 
  	/* Touch Game Mode Switch */
  	p_xiaomi_touch_interfaces->touch_mode[Touch_Game_Mode][GET_MAX_VALUE] =
- 		bdata->game_mode[SYNA_DTS_GET_MAX_INDEX];
-@@ -6186,12 +6249,11 @@
+@@ -6158,6 +6323,12 @@
+ 	if (tcm_hcd->in_hdl_mode)
+ 		goto prepare_modules;
+ 
++#ifdef SYNA_TCM_XIAOMI_TOUCHFEATURE
++	/* An identify report can queue HELP_TOUCH_REINIT as soon as IRQs run. */
++	mutex_lock(&tcm_hcd->cmd_update_mutex);
++	syna_tcm_init_touchmode_data();
++	mutex_unlock(&tcm_hcd->cmd_update_mutex);
++#endif
+ 
+ 	/* register and enable the interrupt in probe */
+ 	/* if this is not the hdl device */
+@@ -6186,12 +6357,12 @@
  	}
  
  #ifdef SYNA_TCM_XIAOMI_TOUCHFEATURE
-+	syna_tcm_init_touchmode_data();
++	mutex_lock(&tcm_hcd->cmd_update_mutex);
  	if (syna_tcm_read_touchmode_data()) {
  		LOGE(tcm_hcd->pdev->dev.parent,
  			"read touchmode data from IC failed!\n");
  	}
 -	syna_tcm_init_touchmode_data();
 -	// xiaomitouch_register_modedata(0, p_xiaomi_touch_interfaces);
++	mutex_unlock(&tcm_hcd->cmd_update_mutex);
  #endif
  
  prepare_modules:
-@@ -6243,6 +6305,20 @@
+@@ -6243,6 +6414,20 @@
  	    proc_create("tp_selftest", 0644, NULL, &syna_tcm_selftest_ops);
  	tcm_hcd->tp_irq_debug = proc_create_data("tp_irq_debug", 0664, NULL,
  						&tp_irq_debug_ops, tcm_hcd);
@@ -538,7 +915,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  	return 0;
  
  err_display_client:
-@@ -6340,6 +6416,10 @@
+@@ -6340,6 +6525,10 @@
  		return 0;
  	bdata = tcm_hcd->hw_if->bdata;
  
@@ -549,7 +926,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  	/* Stop producers first. In particular, the display notifier queues
  	 * resume/suspend work, and the charger notifier uses system_wq.
  	 */
-@@ -6363,6 +6443,11 @@
+@@ -6363,6 +6552,11 @@
  	cancel_work_sync(&tcm_hcd->fod_work);
  	cancel_work_sync(&tcm_hcd->set_report_rate_work);
  	flush_workqueue(tcm_hcd->event_wq);
@@ -561,7 +938,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/d
  
  	/* Drain module readers while their IRQ and command paths still work. */
  	syna_tcm_disconnect_modules(tcm_hcd);
-@@ -6386,13 +6471,13 @@
+@@ -6386,13 +6580,13 @@
  #endif
  	cancel_work_sync(&tcm_hcd->helper.work);
  	destroy_workqueue(tcm_hcd->helper.workqueue);

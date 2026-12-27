@@ -18,9 +18,13 @@ def build_test(kernel):
     xhdr = (base / "xiaomi/xiaomi_touch.h").read_text(encoding="utf-8")
     syna = (base / "synaptics_s3908p/synaptics_tcm_core.c").read_text(encoding="utf-8")
     shdr = (base / "synaptics_s3908p/synaptics_tcm_core.h").read_text(encoding="utf-8")
+    board = (base / "synaptics_s3908p/synaptics_tcm_xiaomi_board_data.h").read_text(encoding="utf-8")
     goodix = (base / "gt9916/goodix_ts_core.c").read_text(encoding="utf-8")
     ordered(function(syna, "syna_tcm_probe"),
-            "touch_init(tcm_hcd)", "syna_tcm_init_touchmode_data()",
+            "mutex_lock(&tcm_hcd->cmd_update_mutex)", "syna_tcm_init_touchmode_data()",
+            "mutex_unlock(&tcm_hcd->cmd_update_mutex)", "tcm_hcd->enable_irq(",
+            "touch_init(tcm_hcd)", "mutex_lock(&tcm_hcd->cmd_update_mutex)",
+            "syna_tcm_read_touchmode_data()", "mutex_unlock(&tcm_hcd->cmd_update_mutex)",
             "mi_disp_register_client(", "mod_pool.tcm_hcd = tcm_hcd",
             "!tcm_hcd->in_hdl_mode", '"xiaomi,k9e-spi"',
             "xiaomitouch_register_modedata(0, p_xiaomi_touch_interfaces)",
@@ -47,12 +51,14 @@ def build_test(kernel):
     limits = "\n".join(re.findall(r"(?m)^#define GRIP_(?:RECT|PARAMETER)_NUM .*", shdr))
     show = xiaomi[xiaomi.index("#define TOUCH_MODE_SHOW"):xiaomi.index("int copy_touch_rawdata(")]
     return "\n".join([
-        HOST, types, limits,
+        HOST, types, limits, board,
         shdr[shdr.index("enum dynamic_config_id {"):shdr.index("enum status_code {")],
         shdr[shdr.index("enum fod_status {"):shdr.index("struct syna_tcm_helper {")],
         shdr[shdr.index("struct syna_zone {"):shdr.index("struct syna_tcm_hcd {")],
         syna[syna.index("static const unsigned int touch_mode_dc_id_table"):
              syna.index("#if (USE_KOBJ_SYSFS)", syna.index("touch_mode_dc_id_table"))],
+        "\n".join(re.findall(r"(?m)^static unsigned int syna_tcm_unconfirmed_modes;", syna)),
+        "\n".join(re.findall(r"(?m)^static DEFINE_MUTEX\(syna_tcm_pm_mutex\);", syna)),
         "\n".join(re.findall(r"(?m)^#define FLAG_FOD_(?:ENABLE|DISABLE) .*", syna)),
         MOCKS,
         *(function(xiaomi, name) for name in (
@@ -63,8 +69,11 @@ def build_test(kernel):
         show,
         *(function(syna, f"syna_tcm_{name}") for name in (
             "has_mode_config", "get_mode_value", "get_mode_all", "reset_mode", "set_mode_long_value",
-            "set_grip_rect", "update_grip_mode", "get_grip_mode", "read_touchmode_data",
-            "reinit_mode", "update_touchmode_data", "set_cur_value")),
+            "set_grip_rect", "deadzone_rejection", "edge_rejection", "corner_rejection",
+            "pack_grip_zone", "update_grip_mode", "confirm_grip_mode", "get_grip_mode", "read_touchmode_data",
+            "reinit_mode", "apply_grip_mode", "update_touchmode_data", "cmd_update_work",
+            "grip_mode_work", "set_cur_value", "pm_resume", "pm_suspend", "early_suspend",
+            "resume_work", "suspend_work", "early_suspend_work")),
         TESTS,
     ])
 
@@ -101,7 +110,9 @@ typedef unsigned char u8;
 #define LOGN(...) ((void)tcm_hcd)
 #define le2_to_uint(p) ((unsigned int)(p)[0] | ((unsigned int)(p)[1] << 8))
 #define kzalloc(n, flags) calloc(1, n)
-#define mutex_lock(p) assert(pthread_mutex_lock(p) == 0)
+#define DEFINE_MUTEX(name) pthread_mutex_t name = PTHREAD_MUTEX_INITIALIZER
+#define mutex_lock(p) observed_lock(p)
+#define mutex_trylock(p) (pthread_mutex_trylock(p) == 0)
 #define mutex_unlock(p) assert(pthread_mutex_unlock(p) == 0)
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define kfree free
@@ -113,6 +124,9 @@ struct file { void *private_data; };
 struct inode { int i_rdev; };
 struct device_attribute { int dummy; };
 struct device { int kobj; };
+struct work_struct { int dummy; };
+struct platform_device { struct device dev; };
+static struct platform_device pdev;
 struct vm_area_struct {
     unsigned long vm_start, vm_end, vm_pgoff, vm_flags, vm_page_prot;
 };
@@ -134,33 +148,119 @@ static struct xiaomi_touch_interface *p_xiaomi_touch_interfaces = &provider;
 static struct syna_tcm_hcd {
     bool gamemode_enable, doubletap_enable, aod_enable, fod_enabled;
     bool fod_display_enabled, fod_icon_status, in_sleep, in_suspend, wakeup_gesture_enabled;
+    bool in_hdl_mode, in_suspending, fod_finger, palm_sensor_enable;
+    int fb_ready, palm_enable_status, app_status;
+    struct platform_device *pdev;
+    struct work_struct resume_work, early_suspend_work, suspend_work, cmd_update_work, grip_mode_work;
+    int (*reset_n_reinit)(struct syna_tcm_hcd *, bool, bool);
     int finger_unlock_status, power_status, nonui_status, gesture_type;
     struct { unsigned char max_x[2], max_y[2]; } app_info;
+    struct syna_tcm_xiaomi_board_data xiaomi_board_data;
     pthread_mutex_t long_mode_value_mutex, cmd_update_mutex;
     int (*sleep)(struct syna_tcm_hcd *, bool);
-    void (*enable_irq)(struct syna_tcm_hcd *, bool, bool);
+    int (*enable_irq)(struct syna_tcm_hcd *, bool, bool);
     int (*set_dynamic_config)(struct syna_tcm_hcd *, int, unsigned short);
     int (*get_dynamic_config)(struct syna_tcm_hcd *, int, unsigned short *);
     int (*write_message)(struct syna_tcm_hcd *, int, unsigned char *, unsigned int,
                          unsigned char **, unsigned int *, unsigned int *, void *, int);
 } panel = {
+    .pdev = &pdev,
     .long_mode_value_mutex = PTHREAD_MUTEX_INITIALIZER,
     .cmd_update_mutex = PTHREAD_MUTEX_INITIALIZER,
     .app_info = { {55, 4}, {95, 9} }, /* 1079 x 2399 maximum coordinates */
+    .xiaomi_board_data = {
+        .x_max = 1080, .y_max = 2400,
+        .deadzone_filter_hor = { DEAD_ZONE, 3, 12, 100, 17, 200 },
+        .edgezone_filter_hor = { EDGE_ZONE, 2, 30, 120, 40, 240 },
+    },
 }, *gloab_tcm_hcd = &panel;
+struct syna_tcm_module_handler {
+    bool insert;
+    struct {
+        void (*resume)(struct syna_tcm_hcd *);
+        void (*suspend)(struct syna_tcm_hcd *);
+        void (*early_suspend)(struct syna_tcm_hcd *);
+    } *mod_cb;
+};
+static struct { pthread_mutex_t mutex; } mod_pool = { PTHREAD_MUTEX_INITIALIZER };
+#define list_empty(head) true
+#define list_for_each_entry(m, head, link) for ((m) = NULL; (m); )
+#define IS_NOT_FW_MODE(mode) false
+#define APP_STATUS_OK 0
+#define WAKEUP_GESTURE 1
+#define dev_get_drvdata(d) ((d) == &pdev.dev ? &panel : NULL)
+#define syna_tcm_wait_hdl(h) (abort(), -EINVAL)
+#define update_palm_sensor_value(v) abort()
+static int resumes, suspends, early_suspends, releases, charger_resends;
+#define touch_resume(h) (++resumes)
+#define touch_suspend(h) (++suspends)
+#define touch_early_suspend(h) (++early_suspends)
+#define touch_free_objects(h) (++releases)
+#define syna_tcm_palm_area_change_setting(v) assert((v) == 1)
+#define syna_tcm_set_charge_status() (++charger_resends)
+static int syna_tcm_rezero(struct syna_tcm_hcd *h) { return 0; }
+static pthread_mutex_t pm_gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pm_changed = PTHREAD_COND_INITIALIZER;
+static bool pause_stop, stop_pending, resume_waiting, irq_on = true;
+static void observed_lock(pthread_mutex_t *m)
+{
+    if (m == &syna_tcm_pm_mutex) {
+        assert(!pthread_mutex_lock(&pm_gate));
+        if (stop_pending) {
+            /* The actual resume worker reached the mutex while Nonui was
+             * between its successful sleep and its IRQ disable. */
+            assert(pthread_mutex_trylock(m) == EBUSY);
+            resume_waiting = true;
+            pthread_cond_broadcast(&pm_changed);
+        }
+        assert(!pthread_mutex_unlock(&pm_gate));
+    }
+    assert(!pthread_mutex_lock(m));
+}
 static void syna_tcm_power_status_handle(struct syna_tcm_hcd *h) { abort(); }
-static int grip_calls, grip_status, report_writes, set_error, read_error;
+static int grip_status, grip_writes, report_writes, set_error, read_error;
+static int config_writes[256];
+static int sleep_error, irq_error, sleeps, wakes, irq_stops, irq_starts;
+static int sleep_command(struct syna_tcm_hcd *h, bool enter)
+{
+    if (enter) ++sleeps;
+    else ++wakes;
+    return sleep_error;
+}
+static int irq_switch(struct syna_tcm_hcd *h, bool enable, bool nosync)
+{
+    assert(enable != nosync);
+    if (pause_stop && enable) assert(resume_waiting);
+    if (pause_stop && !enable) {
+        mutex_lock(&pm_gate);
+        stop_pending = true;
+        pthread_cond_broadcast(&pm_changed);
+        while (!resume_waiting)
+            pthread_cond_wait(&pm_changed, &pm_gate);
+        stop_pending = false;
+        mutex_unlock(&pm_gate);
+    }
+    if (!irq_error) irq_on = enable;
+    if (enable) ++irq_starts;
+    else ++irq_stops;
+    return irq_error;
+}
 static unsigned short registers[256];
-static unsigned char grip_type;
-#define syna_tcm_deadzone_rejection(...) (grip_calls |= 1)
-#define syna_tcm_edge_rejection(...) (grip_calls |= 2)
-#define syna_tcm_corner_rejection(...) (grip_calls |= 4)
+static struct syna_grip_zone ic_grip;
+#define grip_type ic_grip.type
+static unsigned char grip_checksum(const unsigned char *packet)
+{
+    unsigned int sum = 0;
+    for (size_t i = 0; i < sizeof(ic_grip); i++) sum += packet[i];
+    return (sum & 255) + (sum >> 8);
+}
 static int write_register(struct syna_tcm_hcd *h, int id, unsigned short value)
 {
+    ++config_writes[id];
     if (id == DC_SET_REPORT_RATE) ++report_writes;
-    if (set_error) return set_error;
+    if (set_error && set_error != -ETIMEDOUT) return set_error;
     registers[id] = value;
-    return 0;
+    return set_error; /* A write can take effect before its reply times out. */
 }
 static int read_register(struct syna_tcm_hcd *h, int id, unsigned short *value)
 {
@@ -176,12 +276,14 @@ static int transport(struct syna_tcm_hcd *h, int cmd, unsigned char *tx, unsigne
     if (grip_status < 0) return grip_status;
     if (tx[0] == C7_SUB_CMD_SET_GRIP_ZONE) {
         assert(len == size + 1);
-        grip_type = tx[1];
+        ++grip_writes;
+        assert(tx[size] == grip_checksum(tx + 1));
+        memcpy(&ic_grip, tx + 1, sizeof(ic_grip));
     } else {
         assert(tx[0] == C7_SUB_CMD_GET_GRIP_ZONE && len == 1);
         *rx = calloc(1, size);
-        (*rx)[0] = grip_type;
-        (*rx)[size - 1] = grip_type ^ (grip_status == 2); /* corrupt checksum */
+        memcpy(*rx, &ic_grip, sizeof(ic_grip));
+        (*rx)[size - 1] = grip_checksum(*rx) ^ (grip_status == 2);
         *cap = size;
         *n = size - (grip_status == 1); /* short reply */
     }
@@ -243,6 +345,32 @@ static void check_modes(void)
     syna_tcm_update_touchmode_data();
     assert(report_writes == 3);
 
+    /* A failed read or lost SET reply must not suppress restoration of the
+     * previous setting. Confirmed, unchanged settings still skip writes. */
+    int controls[] = { Touch_Report_Rate, Touch_UP_THRESHOLD, Touch_Tolerance };
+    for (unsigned int j = 0; j < ARRAY_SIZE(controls); j++) {
+        int mode = controls[j], id = syna_tcm_get_dc_id(mode);
+        int before = config_writes[id], original = m[mode][GET_CUR_VALUE];
+        m[mode][GET_MAX_VALUE] = 3;
+        assert(!syna_tcm_set_cur_value(mode, 3));
+        read_error = -EIO;
+        syna_tcm_update_touchmode_data();
+        assert(registers[id] == 3 && m[mode][GET_CUR_VALUE] == original);
+        read_error = 0;
+        assert(!syna_tcm_set_cur_value(mode, original));
+        syna_tcm_update_touchmode_data();
+        assert(registers[id] == original && config_writes[id] == before + 2);
+        assert(!syna_tcm_set_cur_value(mode, 1));
+        set_error = -ETIMEDOUT;
+        syna_tcm_update_touchmode_data();
+        assert(registers[id] == 1 && m[mode][GET_CUR_VALUE] == original);
+        set_error = 0;
+        assert(!syna_tcm_set_cur_value(mode, original));
+        syna_tcm_update_touchmode_data();
+        syna_tcm_update_touchmode_data();
+        assert(registers[id] == original && config_writes[id] == before + 4);
+    }
+
     assert(!syna_tcm_set_cur_value(Touch_Fod_Enable, FOD_STATUS_UNLOCKING));
     assert(syna_tcm_set_cur_value(Touch_Fod_Enable, 99) == -EINVAL);
     assert(panel.fod_enabled && panel.finger_unlock_status == FOD_STATUS_UNLOCKING);
@@ -258,11 +386,55 @@ static void check_modes(void)
     assert(syna_tcm_get_mode_value(Touch_Aod_Enable, GET_CUR_VALUE) == 1);
     assert(syna_tcm_get_mode_value(Touch_Aod_Enable, GET_MAX_VALUE) == -EOPNOTSUPP);
     assert(syna_tcm_set_cur_value(Touch_Aim_Sensitivity, 1) == -EOPNOTSUPP);
+    assert(syna_tcm_get_mode_value(Touch_Aim_Sensitivity, GET_MAX_VALUE) == -EOPNOTSUPP);
+    assert(syna_tcm_get_mode_value(Touch_Active_MODE, GET_MAX_VALUE) == -ENODATA);
+    m[Touch_Active_MODE][GET_MAX_VALUE] = 1;
+    assert(syna_tcm_get_mode_value(Touch_Active_MODE, GET_MIN_VALUE) == 0);
+    assert(syna_tcm_get_mode_value(Touch_Active_MODE, GET_DEF_VALUE) == 0);
+    assert(syna_tcm_get_mode_value(Touch_Active_MODE, GET_MAX_VALUE) == 1);
+    assert(syna_tcm_get_mode_value(Touch_Active_MODE, GET_CUR_VALUE) == -EOPNOTSUPP);
+    int all[4];
+    assert(syna_tcm_get_mode_all(Touch_Active_MODE, all) == -EOPNOTSUPP);
     assert(syna_tcm_set_cur_value(Touch_Active_MODE, 1) == -EOPNOTSUPP);
     assert(syna_tcm_reset_mode(Touch_Active_MODE) == -EOPNOTSUPP);
+    assert(!config_writes[DC_NO_DOZE]);
     assert(syna_tcm_set_cur_value(Touch_Nonui_Mode, 3) == -EINVAL);
     assert(!syna_tcm_set_cur_value(Touch_Nonui_Mode, 1));
     assert(syna_tcm_get_mode_value(Touch_Nonui_Mode, GET_CUR_VALUE) == 1);
+
+    panel.sleep = sleep_command;
+    panel.enable_irq = irq_switch;
+    panel.in_suspend = panel.wakeup_gesture_enabled = true;
+    sleep_error = -EIO;
+    assert(syna_tcm_set_cur_value(Touch_Nonui_Mode, 2) == -EIO);
+    assert(!panel.in_sleep && panel.nonui_status == 1 && !irq_stops);
+    sleep_error = 0;
+    irq_error = -ENODEV;
+    assert(syna_tcm_set_cur_value(Touch_Nonui_Mode, 2) == -ENODEV);
+    assert(panel.in_sleep && panel.nonui_status == 1 && sleeps == 2 && irq_stops == 1);
+    irq_error = 0;
+    assert(!syna_tcm_set_cur_value(Touch_Nonui_Mode, 2));
+    assert(panel.nonui_status == 2 && sleeps == 2 && irq_stops == 2);
+    irq_error = -ENODEV;
+    assert(syna_tcm_set_cur_value(Touch_Nonui_Mode, 0) == -ENODEV);
+    assert(panel.in_sleep && panel.nonui_status == 2 && irq_starts == 1 && !wakes);
+    irq_error = 0;
+    panel.gesture_type = 1;
+    set_error = -EIO;
+    assert(syna_tcm_set_cur_value(Touch_Nonui_Mode, 0) == -EIO);
+    assert(!panel.in_sleep && wakes == 1 && panel.gesture_type == 1 && panel.nonui_status == 2);
+    set_error = 0;
+    assert(!syna_tcm_set_cur_value(Touch_Nonui_Mode, 0));
+    assert(wakes == 1 && panel.gesture_type == 0x2001 && registers[DC_GESTURE_TYPE_ENABLE] == 0x2001);
+    panel.aod_enable = false;
+    panel.fod_icon_status = true;
+    set_error = -EIO;
+    assert(syna_tcm_set_cur_value(Touch_Nonui_Mode, 1) == -EIO);
+    assert(panel.gesture_type == 0x2001 && panel.nonui_status == 0);
+    set_error = 0;
+    assert(!syna_tcm_set_cur_value(Touch_Nonui_Mode, 1));
+    assert(panel.gesture_type == 1 && registers[DC_GESTURE_TYPE_ENABLE] == 1);
+    panel.in_suspend = panel.wakeup_gesture_enabled = panel.fod_icon_status = false;
 
     m[Touch_Game_Mode][GET_MAX_VALUE] = 1;
     m[Touch_Panel_Orientation][GET_MAX_VALUE] = 3;
@@ -276,7 +448,106 @@ static void check_modes(void)
     assert(!m[Touch_Game_Mode][GET_CUR_VALUE]);
     grip_status = 0;
     syna_tcm_update_touchmode_data();
-    assert(grip_calls == 7 && m[Touch_Game_Mode][GET_CUR_VALUE] == 1);
+    assert(m[Touch_Game_Mode][GET_CUR_VALUE] == 1);
+    assert(le2_to_uint(ic_grip.edge_zone.x4) == 30 && le2_to_uint(ic_grip.dead_zone.x6) == 12);
+    assert(m[Touch_Panel_Orientation][GET_CUR_VALUE] == 2);
+    int before = grip_writes;
+    assert(!syna_tcm_set_cur_value(Touch_Game_Mode, 0));
+    grip_status = 1;
+    syna_tcm_update_touchmode_data();
+    assert(grip_type == 2 && m[Touch_Game_Mode][GET_CUR_VALUE] == 1);
+    grip_status = 0;
+    assert(!syna_tcm_set_cur_value(Touch_Game_Mode, 1));
+    syna_tcm_update_touchmode_data();
+    syna_tcm_update_touchmode_data();
+    assert(grip_type == 0x12 && grip_writes == before + 2);
+
+    /* Simulate a controller reset with all cached values equal to the
+     * outstanding requests. The first DC read fails, skipping the remaining
+     * two registers. The grip report also fails its checksum. */
+    assert(!syna_tcm_set_cur_value(Touch_UP_THRESHOLD, 1));
+    assert(!syna_tcm_set_cur_value(Touch_Tolerance, 3));
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    int writes[ARRAY_SIZE(controls)];
+    for (unsigned int j = 0; j < ARRAY_SIZE(controls); j++) {
+        int mode = controls[j], id = syna_tcm_get_dc_id(mode);
+        assert(m[mode][SET_CUR_VALUE] && registers[id] == m[mode][GET_CUR_VALUE]);
+        assert(m[mode][SET_CUR_VALUE] == m[mode][GET_CUR_VALUE]);
+        registers[id] = 0;
+        writes[j] = config_writes[id];
+    }
+    before = grip_writes;
+    grip_type = 0;
+    read_error = -EIO;
+    grip_status = 2;
+    queued = game_requests;
+    syna_tcm_reinit_mode();
+    assert(game_requests == queued + 1 && grip_writes == before);
+    assert(m[Touch_Game_Mode][GET_CUR_VALUE] == 1);
+    assert(m[Touch_Report_Rate][GET_CUR_VALUE] == 2);
+    read_error = grip_status = 0;
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_type == 0x12 && grip_writes == before + 1);
+    for (unsigned int j = 0; j < ARRAY_SIZE(controls); j++)
+        assert(registers[syna_tcm_get_dc_id(controls[j])] == m[controls[j]][SET_CUR_VALUE]);
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    syna_tcm_reinit_mode(); /* all replies valid, no extra writes */
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_writes == before + 1);
+    for (unsigned int j = 0; j < ARRAY_SIZE(controls); j++)
+        assert(config_writes[syna_tcm_get_dc_id(controls[j])] == writes[j] + 1);
+
+    /* A normal-mode reset with no supplied rectangles must not send an
+     * empty grip table. Explicit game exits still reach the firmware. */
+    provider.long_mode_len = 0;
+    assert(!syna_tcm_set_cur_value(Touch_Game_Mode, 0));
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_type == 2 && grip_writes == before + 2);
+    grip_status = -EIO;
+    syna_tcm_reinit_mode();
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    grip_status = 0;
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_writes == before + 2 && !m[Touch_Game_Mode][GET_CUR_VALUE]);
+    /* A lost reply to a game enable must still allow an explicit return
+     * to the previously confirmed normal mode, even without rectangles. */
+    grip_status = 1;
+    assert(!syna_tcm_set_cur_value(Touch_Game_Mode, 1));
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_type == 0x12 && !m[Touch_Game_Mode][GET_CUR_VALUE]);
+    grip_status = 0;
+    assert(!syna_tcm_set_cur_value(Touch_Game_Mode, 0));
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_type == 2 && grip_writes == before + 4);
+    provider.long_mode_len = GRIP_RECT_NUM * GRIP_PARAMETER_NUM;
+    syna_tcm_grip_mode_work(&panel.grip_mode_work);
+    assert(grip_writes == before + 5);
+    assert(le2_to_uint(ic_grip.edge_zone.x1) == 1079);
+    /* Same mode and orientation, checksum valid, but the IC lost the
+     * actual rectangles. A changed reserved byte alone is harmless. */
+    memset(&ic_grip.edge_zone, 0, sizeof(ic_grip.edge_zone));
+    syna_tcm_reinit_mode();
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_writes == before + 6 && le2_to_uint(ic_grip.edge_zone.x1) == 1079);
+    ic_grip.reserved = 0xa5;
+    syna_tcm_reinit_mode();
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_writes == before + 6);
+    grip_type = 0;
+    syna_tcm_reinit_mode();
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_writes == before + 7 && grip_type == 2);
+    assert(!syna_tcm_set_cur_value(Touch_Game_Mode, 1));
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_type == 0x12 && grip_writes == before + 8);
+    ic_grip.corner_zone.y7[1] ^= 1;
+    syna_tcm_reinit_mode();
+    syna_tcm_cmd_update_work(&panel.cmd_update_work);
+    assert(grip_writes == before + 9 && !ic_grip.corner_zone.y7[1]);
+
+    grip_type = 4; /* valid checksum, orientation outside the board range */
+    syna_tcm_reinit_mode();
+    assert(m[Touch_Game_Mode][GET_CUR_VALUE] == 1);
     assert(m[Touch_Panel_Orientation][GET_CUR_VALUE] == 2);
     grip_type = 0;
     for (int i = -1; i <= 2; i++) {
@@ -289,6 +560,66 @@ static void check_modes(void)
     grip_status = 0;
     syna_tcm_reinit_mode();
     assert(!m[Touch_Game_Mode][GET_CUR_VALUE] && !m[Touch_Panel_Orientation][GET_CUR_VALUE]);
+}
+
+static void *nonui_deep_sleep(void *unused)
+{
+    assert(!syna_tcm_set_cur_value(Touch_Nonui_Mode, 2));
+    return NULL;
+}
+
+static void check_pm_transitions(struct file *f)
+{
+    int scalar[3] = { 0, Touch_Nonui_Mode, 0 };
+    int before = notifications, entries = sleeps, exits = wakes;
+    pthread_t setter;
+
+    panel.doubletap_enable = true;
+    assert(!syna_tcm_set_cur_value(Touch_Nonui_Mode, 0));
+    syna_tcm_early_suspend_work(&panel.early_suspend_work);
+    assert(panel.in_suspending && panel.wakeup_gesture_enabled && !panel.in_sleep);
+    syna_tcm_suspend_work(&panel.suspend_work);
+    assert(panel.in_suspend && !panel.in_suspending && irq_on);
+    assert(early_suspends == 1 && suspends == 1 && releases == 1);
+    pause_stop = true;
+    assert(!pthread_create(&setter, NULL, nonui_deep_sleep, NULL));
+    mutex_lock(&pm_gate);
+    while (!stop_pending)
+        pthread_cond_wait(&pm_changed, &pm_gate);
+    assert(panel.in_sleep && irq_on);
+    mutex_unlock(&pm_gate);
+    /* The other dispatch path cannot block behind PM or publish success. */
+    assert(!xiaomi_touch_dev_ioctl(f, SET_CUR_VALUE, (uintptr_t)scalar));
+    assert(scalar[0] == -EBUSY && notifications == before);
+    syna_tcm_resume_work(&panel.resume_work);
+    assert(!pthread_join(setter, NULL));
+    pause_stop = false;
+    assert(resume_waiting && irq_on && !panel.in_sleep && !panel.in_suspend);
+    assert(resumes == 1 && charger_resends == 1 && panel.nonui_status == 2);
+    assert(sleeps == entries + 1 && wakes == exits + 1);
+    assert(!syna_tcm_set_cur_value(Touch_Nonui_Mode, 0));
+    assert(irq_on && wakes == exits + 1);
+
+    /* Early suspend may put the IC to sleep before the full blank. A
+     * cancelled blank must also release the transition and wake the IC. */
+    assert(!syna_tcm_set_cur_value(Touch_Nonui_Mode, 2));
+    syna_tcm_early_suspend_work(&panel.early_suspend_work);
+    assert(panel.in_suspending && !panel.in_suspend && panel.in_sleep);
+    assert(syna_tcm_set_cur_value(Touch_Nonui_Mode, 0) == -EBUSY);
+    assert(panel.nonui_status == 2 && panel.in_sleep);
+    irq_error = -ENODEV;
+    syna_tcm_resume_work(&panel.resume_work);
+    assert(panel.in_suspending && panel.in_sleep && wakes == exits + 1);
+    irq_error = 0;
+    sleep_error = -EIO;
+    syna_tcm_resume_work(&panel.resume_work);
+    assert(panel.in_suspending && panel.in_sleep && wakes == exits + 2);
+    assert(resumes == 1 && panel.fb_ready == 1 && charger_resends == 1);
+    sleep_error = 0;
+    syna_tcm_resume_work(&panel.resume_work);
+    assert(!panel.in_suspending && !panel.in_sleep && irq_on && resumes == 2 && wakes == exits + 3);
+    syna_tcm_resume_work(&panel.resume_work); /* early return releases the mutex */
+    assert(resumes == 2 && !syna_tcm_set_cur_value(Touch_Nonui_Mode, 0));
 }
 
 static u8 read_vendor(void)
@@ -421,6 +752,7 @@ int main(void)
     assert(!xiaomi_touch_dev_ioctl(&f, SET_LONG_VALUE, arg) && grip_requests == 1);
     assert(provider.long_mode_value[0] == EDGE_ZONE);
     check_modes();
+    check_pm_transitions(&f);
     buf[1] = THP_LOCK_SCAN_MODE;
     buf[2] = MAX_BUF_SIZE - 4;
     grip[buf[2] - 1] = 77;
