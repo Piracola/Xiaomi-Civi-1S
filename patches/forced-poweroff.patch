@@ -1,0 +1,17 @@
+--- a/kernel/reboot.c
++++ b/kernel/reboot.c
+@@ -462,6 +462,14 @@
+ 	int ret;
+ 
+ 	ret = run_cmd(poweroff_cmd);
++#ifdef CONFIG_STATIC_USERMODEHELPER
++	/*
++	 * An empty static helper returns success without running a command.
++	 * Keep the existing forced shutdown fallback available in that case.
++	 */
++	if (force && !ret && !CONFIG_STATIC_USERMODEHELPER_PATH[0])
++		ret = -ENOENT;
++#endif
+ 
+ 	if (ret && force) {
+ 		pr_warn("Failed to start orderly shutdown: forcing the issue\n");

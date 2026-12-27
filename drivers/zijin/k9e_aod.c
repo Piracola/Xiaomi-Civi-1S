@@ -106,12 +106,19 @@ int k9e_aod_apply(struct dsi_display *display, u32 value, u32 session, u64 expir
 	    sde_kms_is_secure_session_inprogress(kms))
 		goto unlock_drm;
 
-	sde_vm_lock(kms);
+	if (expires) {
+		if (sde_vm_is_enabled(kms) && !mutex_trylock(&kms->vm->vm_res_lock))
+			goto unlock_drm;
+	} else {
+		sde_vm_lock(kms);
+	}
 	ops = sde_vm_get_ops(kms);
 	if (ops && ops->vm_owns_hw && !ops->vm_owns_hw(kms))
 		goto unlock_vm;
-	mutex_lock(&display->display_lock);
-	mutex_lock(&panel->panel_lock);
+	if (!k9e_aod_lock(&display->display_lock, expires != 0))
+		goto unlock_vm;
+	if (!k9e_aod_lock(&panel->panel_lock, expires != 0))
+		goto unlock_display;
 	if (!display->hw_ownership || display->is_cont_splash_enabled ||
 	    display->ctrl_count != 1 || !display->ctrl[0].ctrl ||
 	    panel->mipi_device.host != &display->host || !display->host.ops ||
@@ -123,6 +130,7 @@ int k9e_aod_apply(struct dsi_display *display, u32 value, u32 session, u64 expir
 
 unlock_panel:
 	mutex_unlock(&panel->panel_lock);
+unlock_display:
 	mutex_unlock(&display->display_lock);
 unlock_vm:
 	sde_vm_unlock(kms);

@@ -2,8 +2,18 @@
 #ifndef ZIJIN_K9E_DISPLAY_H
 #define ZIJIN_K9E_DISPLAY_H
 
+#include <linux/mutex.h>
+
 struct dsi_display;
 struct dsi_panel;
+
+static inline bool k9e_aod_lock(struct mutex *lock, bool nonblock)
+{
+	if (nonblock)
+		return mutex_trylock(lock);
+	mutex_lock(lock);
+	return true;
+}
 
 int k9e_aod_apply(struct dsi_display *display, u32 value, u32 session, u64 expires);
 void k9e_display_bind(struct dsi_display *display);
