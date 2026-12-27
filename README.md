@@ -2,7 +2,9 @@
 
 本项目将 Xiaomi Civi 1S（K9E，SM7325）的硬件驱动移植到 5.4.302 qGKI，保留原厂 HyperOS V816.0.12.0.ULPCNXM 的用户空间和固件。
 
-**仅完成离线验收，暂不可刷。** 原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。[最新四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51972729431)合计覆盖原厂清单中的 392 个模块位置。本地已用 `aac5cf9557` 重建 boot、vendor_boot、vendor 和测试签名清单，保留原厂 DTBO，修正[温控通知](docs/charger.md#温控通知与设备树顺序)并在电脑上演练四个改动分区的恢复。原厂和候选均通过接口兼容性检查及各自公钥下的 AVB 验证，均未通过额外的 SELinux 严格编译。手机能否接受测试签名、正常启动和独立恢复仍未知。仓库不分发原厂二进制、手机备份或刷机镜像。
+**仅完成离线验收，暂不可刷。** [本轮四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52069014729)已通过。[稳定性复核](docs/stability.md)记录了 CPU 定时器和触控自检修复、ARM64 虚拟机测试及实机风险。下述历史镜像未包含这两项修复。
+
+原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。[此前四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51972729431)合计覆盖原厂清单中的 392 个模块位置。本地已用 `aac5cf9557` 重建 boot、vendor_boot、vendor 和测试签名清单，保留原厂 DTBO，修正[温控通知](docs/charger.md#温控通知与设备树顺序)并在电脑上演练四个改动分区的恢复。原厂和候选均通过接口兼容性检查及各自公钥下的 AVB 验证，均未通过额外的 SELinux 严格编译。手机能否接受测试签名、正常启动和独立恢复仍未知。仓库不分发原厂二进制、手机备份或刷机镜像。
 
 ## 验收记录
 
@@ -18,8 +20,6 @@
 ## 编译与复核
 
 [5.4.302 基线 3ef794938be9](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa)已包含[首轮硬件补丁](patches/zijin-hardware.patch)。只有从 [0d964cde0625](https://github.com/Piracola/android_kernel_xiaomi_sm8350/commit/0d964cde06255c54f09c3d8c38485c4dbceda3df) 重建基线时才需应用一次。
-
-[定时器补丁](patches/posix-timer-rcu.patch)借鉴 [civi1s 的修复线索](https://github.com/mseoje05-cell/civi1s/blob/b98ab4716073cfb668d4976c7b1fcdadded4c8b1/artifacts/kernel-fixes.patch)，让 `arm_timer()` 的所有出口配对释放 RCU 读锁。[主机测试](tests/posix_timer.py)提取实际函数，核对线程和进程定时器的入队、到期缓存与时钟通知。固定基线的 48 个组合中有 36 个退出时读锁深度失衡，修复后为 0。该结果仅覆盖函数逻辑，未测量手机上的调度延迟。
 
 手动运行 [GitHub Actions](.github/workflows/compat.yml) 可在独立目录应用补丁、导入[驱动](drivers/zijin/)和校验过的上游文件，编译 Image、模块和设备树，检查主机模拟、ARM64 ELF、符号版本与依赖。诊断报告保留 14 天。复核历史结果时按表中的提交、配置和版本串取同批文件。`-dirty` 来自临时内核树上的移植改动。
 
