@@ -19,6 +19,8 @@
 
 [5.4.302 基线 3ef794938be9](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa)已包含[首轮硬件补丁](patches/zijin-hardware.patch)。只有从 [0d964cde0625](https://github.com/Piracola/android_kernel_xiaomi_sm8350/commit/0d964cde06255c54f09c3d8c38485c4dbceda3df) 重建基线时才需应用一次。
 
+[定时器补丁](patches/posix-timer-rcu.patch)借鉴 [civi1s 的修复线索](https://github.com/mseoje05-cell/civi1s/blob/b98ab4716073cfb668d4976c7b1fcdadded4c8b1/artifacts/kernel-fixes.patch)，让 `arm_timer()` 的所有出口配对释放 RCU 读锁。[主机测试](tests/posix_timer.py)提取实际函数，核对线程和进程定时器的入队、到期缓存与时钟通知。固定基线的 48 个组合中有 36 个退出时读锁深度失衡，修复后为 0。该结果仅覆盖函数逻辑，未测量手机上的调度延迟。
+
 手动运行 [GitHub Actions](.github/workflows/compat.yml) 可在独立目录应用补丁、导入[驱动](drivers/zijin/)和校验过的上游文件，编译 Image、模块和设备树，检查主机模拟、ARM64 ELF、符号版本与依赖。诊断报告保留 14 天。复核历史结果时按表中的提交、配置和版本串取同批文件。`-dirty` 来自临时内核树上的移植改动。
 
 本机使用 WCN6750，优先核对 `modular-6750` 的早期显示装载。`builtin-6750` 将 `msm_drm`、`xiaomi_touch`、`synaptics_tcm_spi`、`synaptics_tcm_core_module` 和 `goodix_fod` 编入内核，用来对照探测时序。两组 QCA6490 配置只用于核对另一种无线芯片的驱动。
