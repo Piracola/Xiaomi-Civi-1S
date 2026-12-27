@@ -26,6 +26,9 @@ static struct sysinfo memory = {10, 800000, 600000};
 static struct work_struct *pending;
 static u64 now;
 static bool queue_failure, pm_freezing;
+static unsigned possible_cpus = 4;
+#define S8_MAX 127
+#define num_possible_cpus() possible_cpus
 #define CONFIG_FREEZER 1
 #define SWAP_BATCH 64
 #define get_nr_swap_pages() ((long)memory.freeswap)
@@ -177,6 +180,37 @@ static void boost(int mode)
     accept(event,"1");
     finish();
 }
+static void check_unflushed_counters(void)
+{
+    /* Both per-CPU s8 buckets can still hide a negative delta. */
+    for (possible_cpus = 1; possible_cpus <= 32; possible_cpus *= 2) {
+        unsigned long drift = 256UL * possible_cpus;
+        unsigned long file = 26200 + drift;
+        unsigned long anon = 51500 + drift;
+
+        state[NR_FILE_PAGES] = file + swapcache + memory.bufferram;
+        assert(!batch_size(false, 100) && !batch_size(true, 100));
+        state[NR_FILE_PAGES]++;
+        assert(batch_size(false, 100) == 1);
+        state[NR_FILE_PAGES] = 1000000;
+        state[NR_ACTIVE_FILE] = file - 100;
+        state[NR_INACTIVE_FILE] = 100;
+        assert(!batch_size(false, 100) && !batch_size(true, 100));
+        state[NR_INACTIVE_FILE] += 9;
+        assert(batch_size(false, 100) == 9 && batch_size(true, 100) == 9);
+        state[NR_ACTIVE_FILE] = state[NR_INACTIVE_FILE] = 400000;
+        state[NR_ACTIVE_ANON] = anon - 100;
+        state[NR_INACTIVE_ANON] = 100;
+        assert(!batch_size(true, 100) && batch_size(false, 100) == 100);
+        state[NR_INACTIVE_ANON]++;
+        assert(batch_size(true, 100) == 1);
+        state[NR_INACTIVE_ANON] += 8;
+        assert(batch_size(true, 100) == 9 && batch_size(true, 2) == 2);
+        state[NR_ACTIVE_ANON] = 800000;
+        state[NR_INACTIVE_ANON] = 100000;
+    }
+    possible_cpus = 4;
+}
 int main(void)
 {
     char out[PAGE_SIZE];
@@ -211,9 +245,7 @@ int main(void)
     swapcache = 100;
     state[NR_FILE_PAGES] = 2;
     assert(!batch_size(false,100) && !batch_size(true,100));
-    state[NR_FILE_PAGES] = 26200 + 110 + 9;
-    assert(batch_size(false,100) == 9);
-    state[NR_FILE_PAGES] = 1000000;
+    check_unflushed_counters();
     state[NR_ACTIVE_FILE] = 0;
     state[NR_INACTIVE_FILE] = 15360;
     assert(!batch_size(false,100));
