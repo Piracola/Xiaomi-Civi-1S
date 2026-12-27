@@ -1,8 +1,8 @@
 # Xiaomi Civi 1S · zijin
 
-本项目将 Xiaomi Civi 1S（K9E，SM7325）的硬件驱动移植到 5.4.302 qGKI，保留原厂 HyperOS V816.0.12.0.ULPCNXM 的用户空间和固件。
+本项目将 Xiaomi Civi 1S（K9E，SM7325）的硬件驱动移植到 [Linux 5.4 系列最终版 5.4.302](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux.git/+/refs/tags/v5.4.302) qGKI，内置 [BakaSU v1.0.0](https://github.com/Baka-SU/BakaSU/releases/tag/v1.0.0)，保留原厂 HyperOS V816.0.12.0.ULPCNXM 的用户空间和固件。
 
-**仅完成离线验收，暂不可刷。** 原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。[最新四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51972729431)合计覆盖原厂清单中的 392 个模块位置。本地已用 `aac5cf9557` 重建 boot、vendor_boot、vendor 和测试签名清单，保留原厂 DTBO，修正[温控通知](docs/charger.md#温控通知与设备树顺序)并在电脑上演练四个改动分区的恢复。原厂和候选均通过接口兼容性检查及各自公钥下的 AVB 验证，均未通过额外的 SELinux 严格编译。手机能否接受测试签名、正常启动和独立恢复仍未知。仓库不分发原厂二进制、手机备份或刷机镜像。
+**仅供离线验收，暂不可刷。** 原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。加入 BakaSU 前的[四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51972729431)合计覆盖原厂清单中的 392 个模块位置。此前用 `aac5cf9557` 重建的 boot、vendor_boot、vendor 和测试签名清单不含 BakaSU，不能与本轮产物混用。该批镜像和原厂均通过接口兼容性检查及各自公钥下的 AVB 验证，均未通过额外的 SELinux 严格编译。手机能否接受测试签名、正常启动和独立恢复仍未知。仓库不分发原厂二进制、手机备份或刷机镜像。
 
 ## 验收记录
 
@@ -18,6 +18,8 @@
 ## 编译与复核
 
 [5.4.302 基线 3ef794938be9](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa)已包含[首轮硬件补丁](patches/zijin-hardware.patch)。只有从 [0d964cde0625](https://github.com/Piracola/android_kernel_xiaomi_sm8350/commit/0d964cde06255c54f09c3d8c38485c4dbceda3df) 重建基线时才需应用一次。
+
+四组配置都用[同一份补丁](patches/bakasu.patch)将 [BakaSU 5a0e8dd6](https://github.com/Baka-SU/BakaSU/tree/5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac)直接编入 Image。按[上游 5.4 指引](https://bakasu.org/guide/build)使用手动钩子，只接受 BakaSU 管理器签名，保留应用授权策略，关闭调试、多管理器和 SUSFS。[编译检查](tests/verify_inventory.py)在 `inventory.json` 的 `bakasu` 项记录驱动版本、内置状态、ARM64 预初始化程序和各调用点。实机启动、管理器识别和授权仍待验证。
 
 手动运行 [GitHub Actions](.github/workflows/compat.yml) 可在独立目录应用补丁、导入[驱动](drivers/zijin/)和校验过的上游文件，编译 Image、模块和设备树，检查主机模拟、ARM64 ELF、符号版本与依赖。诊断报告保留 14 天。复核历史结果时按表中的提交、配置和版本串取同批文件。`-dirty` 来自临时内核树上的移植改动。
 

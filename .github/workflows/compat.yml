@@ -61,6 +61,18 @@ jobs:
           path: kernel
           persist-credentials: false
 
+      - name: Fetch BakaSU v1.0.0 with its version history
+        run: |
+          set -euo pipefail
+          # Kbuild derives the driver version from the tag and full commit count.
+          revision=5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac
+          git init -q --object-format=sha1 kernel/KernelSU
+          git -C kernel/KernelSU fetch --no-tags https://github.com/Baka-SU/BakaSU.git \
+            refs/tags/v1.0.0:refs/tags/v1.0.0
+          test "$(git -C kernel/KernelSU rev-parse 'v1.0.0^{commit}')" = "$revision"
+          git -C kernel/KernelSU checkout -q --detach "$revision"
+          ln -s ../KernelSU/kernel kernel/drivers/kernelsu
+
       - name: Prepare the isolated source tree
         env:
           GH_TOKEN: ${{ github.token }}
@@ -69,7 +81,7 @@ jobs:
           for change in display-thermal thermal-notify embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 \
                         panel panel-esd panel-alpha display-feature panel-icon panel-aod \
-                        charger charger-display charger-auth hyperos-io media; do
+                        charger charger-display charger-auth hyperos-io media bakasu; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 tests/display_thermal.py kernel
@@ -172,21 +184,30 @@ jobs:
           for opt in ARCH_KEEP_MEMBLOCK QCOM_SMEM MODVERSIONS NETFILTER POWER_RESET_MSM AKSYS_QRD_FF INPUT_FF_MEMLESS \
                      SCSI_UFSHCD_QTI PROC_FS OF TREE_SRCU ZIJIN_K8_CHARGER BQ_FG_1S BQ_FUEL_GAUGE \
                      BQ_CLOUD_AUTHENTICATION BLK_WBT BLK_WBT_MQ ZRAM ZRAM_WRITEBACK TASK_DELAY_ACCT \
-                     NETFILTER_XT_MATCH_CONNBYTES; do
+                     NETFILTER_XT_MATCH_CONNBYTES KSU KSU_MANUAL_HOOK KALLSYMS_ALL SECURITY_SELINUX \
+                     KSU_MANUAL_HOOK_AUTO_SETUID_HOOK KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
+                     KSU_MANUAL_HOOK_AUTO_INPUT_HOOK; do
             grep -Fx "CONFIG_$opt=y" out/.config
+          done
+          for opt in KSU_TRACEPOINT_HOOK KSU_SUSFS KSU_DEBUG KSU_DISABLE_MANAGER KSU_DISABLE_POLICY KSU_MULTI_MANAGER_SUPPORT; do
+            grep -Fx "# CONFIG_$opt is not set" out/.config
           done
           cp out/.config report/zijin.config
           git -C kernel rev-parse HEAD > report/kernel-commit.txt
+          git -C kernel/KernelSU rev-parse HEAD > report/bakasu-commit.txt
           git rev-parse HEAD > report/overlay-commit.txt
 
       - name: Build Image and modules without loading them
         id: build
         run: |
           set -euo pipefail
+          # Generate compile.h and the SELinux headers before BakaSU includes them.
           make -C kernel O="$PWD/out" -k -j"$(nproc)" drivers/zijin/ \
             drivers/input/touchscreen/ drivers/input/fingerprint/ drivers/leds/ \
             drivers/scsi/ufs/ drivers/power/supply/ drivers/soc/qcom/ \
-            techpack/display/ 2>&1 | tee report/candidates.log
+            techpack/display/ init/version.o security/selinux/ 2>&1 | tee report/candidates.log
+          make -C kernel O="$PWD/out" -j"$(nproc)" drivers/kernelsu/ fs/exec.o fs/open.o \
+            fs/stat.o kernel/reboot.o 2>&1 | tee report/bakasu.log
           make -C kernel O="$PWD/out" -j"$(nproc)" Image modules 2>&1 | tee report/build.log
           make -C kernel O="$PWD/out" -j"$(nproc)" dtbs 2>&1 | tee report/dtbs.log
           test -s out/block/blk-wbt.o

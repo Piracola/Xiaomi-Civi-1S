@@ -1,0 +1,181 @@
+--- a/arch/arm64/configs/vendor/zijin_QGKI.config
++++ b/arch/arm64/configs/vendor/zijin_QGKI.config
+@@ -37,3 +37,10 @@
+ 
+ # WiFi
+ CONFIG_CNSS_QCA6750=y
++
++# BakaSU on qGKI 5.4
++CONFIG_KSU=y
++# CONFIG_KSU_MULTI_MANAGER_SUPPORT is not set
++# CONFIG_KSU_TRACEPOINT_HOOK is not set
++CONFIG_KSU_MANUAL_HOOK=y
++# CONFIG_KSU_SUSFS is not set
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -232,4 +232,6 @@
+ 
+ source "drivers/uwb-sr100/Kconfig"
+ 
++source "drivers/kernelsu/Kconfig"
++
+ endmenu
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -187,3 +187,4 @@
+ obj-$(CONFIG_INTERCONNECT)	+= interconnect/
+ obj-$(CONFIG_COUNTER)		+= counter/
+ obj-$(CONFIG_NXP_SR100)         += uwb-sr100/
++obj-$(CONFIG_KSU)		+= kernelsu/
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1745,6 +1745,13 @@
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++extern int ksu_handle_execveat(int *fd, struct filename **filename,
++			       void *argv, void *envp, int *flags);
++extern int ksu_handle_post_execveat(int *fd, struct filename **filename,
++				    void *argv, void *envp, int *flags, int *retval);
++#endif
++
+ /*
+  * sys_execve() executes a new program.
+  */
+@@ -1757,9 +1764,18 @@
+ 	struct linux_binprm *bprm;
+ 	struct files_struct *displaced;
+ 	int retval;
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	bool ksu_exec = false;
++#endif
+ 
+ 	if (IS_ERR(filename))
+ 		return PTR_ERR(filename);
++
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	if (filename)
++		ksu_exec = !ksu_handle_execveat(&fd, &filename, &argv,
++						 &envp, &flags);
++#endif
+ 
+ 	/*
+ 	 * We move the actual failure in case of RLIMIT_NPROC excess from
+@@ -1878,6 +1894,12 @@
+ 	task_numa_free(current, false);
+ 	free_bprm(bprm);
+ 	kfree(pathbuf);
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	/* Only complete a session for this successful su exec. */
++	if (ksu_exec)
++		ksu_handle_post_execveat(&fd, &filename, &argv, &envp,
++					 &flags, &retval);
++#endif
+ 	if (filename)
+ 		putname(filename);
+ 	if (displaced)
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -440,8 +440,16 @@
+ 	return res;
+ }
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++extern int ksu_handle_faccessat(int *dfd, const char __user **filename,
++				int *mode, int *flags);
++#endif
++
+ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+ {
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
++#endif
+ 	return do_faccessat(dfd, filename, mode);
+ }
+ 
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -357,6 +357,16 @@
+ 	return cp_new_stat(&stat, statbuf);
+ }
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++extern int ksu_handle_stat(int *dfd, const char __user **filename, int *flags);
++extern void ksu_handle_newfstat_ret(unsigned int *fd,
++				    struct stat __user **statbuf);
++#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)
++extern void ksu_handle_fstat64_ret(unsigned long *fd,
++				   struct stat64 __user **statbuf);
++#endif
++#endif
++
+ #if !defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_SYS_NEWFSTATAT)
+ SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,
+ 		struct stat __user *, statbuf, int, flag)
+@@ -364,6 +374,9 @@
+ 	struct kstat stat;
+ 	int error;
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_stat(&dfd, &filename, &flag);
++#endif
+ 	error = vfs_fstatat(dfd, filename, &stat, flag);
+ 	if (error)
+ 		return error;
+@@ -379,6 +392,10 @@
+ 	if (!error)
+ 		error = cp_new_stat(&stat, statbuf);
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	if (!error)
++		ksu_handle_newfstat_ret(&fd, &statbuf);
++#endif
+ 	return error;
+ }
+ #endif
+@@ -506,6 +523,10 @@
+ 	if (!error)
+ 		error = cp_new_stat64(&stat, statbuf);
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	if (!error)
++		ksu_handle_fstat64_ret(&fd, &statbuf);
++#endif
+ 	return error;
+ }
+ 
+@@ -515,6 +536,9 @@
+ 	struct kstat stat;
+ 	int error;
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_stat(&dfd, &filename, &flag);
++#endif
+ 	error = vfs_fstatat(dfd, filename, &stat, flag);
+ 	if (error)
+ 		return error;
+--- a/kernel/reboot.c
++++ b/kernel/reboot.c
+@@ -302,6 +302,11 @@
+ 
+ DEFINE_MUTEX(system_transition_mutex);
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,
++				 void __user **arg);
++#endif
++
+ /*
+  * Reboot system call: for obvious reasons only root may call it,
+  * and even root needs to set up some magic numbers in the registers
+@@ -317,6 +322,9 @@
+ 	char buffer[256];
+ 	int ret = 0;
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
++#endif
+ 	/* We only trust the superuser with rebooting the system. */
+ 	if (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))
+ 		return -EPERM;
