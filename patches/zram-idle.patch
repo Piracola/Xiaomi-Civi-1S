@@ -1,0 +1,422 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index 656fadd..b1951c2 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -33,6 +33,8 @@
+ #include <linux/sysfs.h>
+ #include <linux/debugfs.h>
+ #include <linux/cpuhotplug.h>
++#include <linux/memcontrol.h>
++#include <linux/sched/signal.h>
+ 
+ #include "zram_drv.h"
+ 
+@@ -284,14 +286,80 @@ static ssize_t mem_used_max_store(struct device *dev,
+ 	return len;
+ }
+ 
++/* HyperOS ExtM uses 4 KiB pages and spare bits above the normal flags. */
++#if defined(CONFIG_ZRAM_WRITEBACK) && defined(CONFIG_ARM64) && PAGE_SHIFT == 12
++#define ZRAM_EXTM 1
++#else
++#define ZRAM_EXTM 0
++#endif
++#define ZRAM_IDLE_MAX 10U
++#define ZRAM_IDLE_MASK (0xfUL << __NR_ZRAM_PAGEFLAGS)
++
++static unsigned int zram_idle_rounds(struct zram *zram, u32 index)
++{
++	BUILD_BUG_ON(ZRAM_EXTM && __NR_ZRAM_PAGEFLAGS + 4 > BITS_PER_LONG);
++	return (zram->table[index].flags & ZRAM_IDLE_MASK) >> __NR_ZRAM_PAGEFLAGS;
++}
++
++static void zram_clear_idle(struct zram *zram, u32 index)
++{
++	zram_clear_flag(zram, index, ZRAM_IDLE);
++	if (ZRAM_EXTM)
++		zram->table[index].flags &= ~ZRAM_IDLE_MASK;
++}
++
++/* The stock 50% threshold is strict. Camera pages still enter the counts. */
++static bool zram_idle_candidate(struct zram *zram, u32 index)
++{
++	return zram_get_obj_size(zram, index) > PAGE_SIZE / 2 &&
++		!zram_test_flag(zram, index, ZRAM_SAME) &&
++		!zram_test_flag(zram, index, ZRAM_WB) &&
++		!zram_test_flag(zram, index, ZRAM_UNDER_WB);
++}
++
++#if ZRAM_EXTM
++static ssize_t idle_stat_show(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct zram *zram = dev_to_zram(dev);
++	unsigned long counts[ZRAM_IDLE_MAX] = {};
++	unsigned long index, nr_pages;
++	unsigned int rounds;
++	ssize_t len = 0;
++
++	down_read(&zram->init_lock);
++	if (!init_done(zram)) {
++		up_read(&zram->init_lock);
++		return -EINVAL;
++	}
++
++	nr_pages = zram->disksize >> PAGE_SHIFT;
++	for (index = 0; index < nr_pages; index++) {
++		cond_resched();
++		zram_slot_lock(zram, index);
++		rounds = zram_idle_rounds(zram, index);
++		if (rounds && rounds <= ZRAM_IDLE_MAX &&
++		    zram_idle_candidate(zram, index))
++			counts[rounds - 1]++;
++		zram_slot_unlock(zram, index);
++	}
++	up_read(&zram->init_lock);
++
++	for (rounds = 0; rounds < ZRAM_IDLE_MAX; rounds++)
++		len += scnprintf(buf + len, PAGE_SIZE - len, "%lu%c",
++				 counts[rounds], rounds + 1 == ZRAM_IDLE_MAX ? '\n' : ' ');
++	return len;
++}
++static DEVICE_ATTR_RO(idle_stat);
++#endif
++
+ static ssize_t idle_store(struct device *dev,
+ 		struct device_attribute *attr, const char *buf, size_t len)
+ {
+ 	struct zram *zram = dev_to_zram(dev);
+-	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
+-	int index;
++	unsigned long index, nr_pages;
+ 
+-	if (!sysfs_streq(buf, "all"))
++	if (memchr(buf, '\0', len) || !sysfs_streq(buf, "all"))
+ 		return -EINVAL;
+ 
+ 	down_read(&zram->init_lock);
+@@ -300,14 +368,20 @@ static ssize_t idle_store(struct device *dev,
+ 		return -EINVAL;
+ 	}
+ 
++	nr_pages = zram->disksize >> PAGE_SHIFT;
+ 	for (index = 0; index < nr_pages; index++) {
++		cond_resched();
+ 		/*
+ 		 * Do not mark ZRAM_UNDER_WB slot as ZRAM_IDLE to close race.
+ 		 * See the comment in writeback_store.
+ 		 */
+ 		zram_slot_lock(zram, index);
++		if (ZRAM_EXTM && zram_idle_candidate(zram, index) &&
++		    zram_idle_rounds(zram, index) < ZRAM_IDLE_MAX)
++			zram->table[index].flags += BIT(__NR_ZRAM_PAGEFLAGS);
++		/* Keep the plain "idle" command independent of compression. */
+ 		if (zram_allocated(zram, index) &&
+-				!zram_test_flag(zram, index, ZRAM_UNDER_WB))
++		    !zram_test_flag(zram, index, ZRAM_UNDER_WB))
+ 			zram_set_flag(zram, index, ZRAM_IDLE);
+ 		zram_slot_unlock(zram, index);
+ 	}
+@@ -623,12 +697,63 @@ static int read_from_bdev_async(struct zram *zram, struct bio_vec *bvec,
+ #define HUGE_WRITEBACK 1
+ #define IDLE_WRITEBACK 2
+ 
++/* "idle <pages> [<minimum rounds>]", with a single optional final LF. */
++static bool zram_parse_idle(const char *buf, size_t len,
++			    unsigned long *pages, unsigned int *rounds)
++{
++	char args[32]; /* 20 digits, space, 10 digits, NUL */
++	char *rest = args, *limit;
++
++	if (len <= 5 || strncmp(buf, "idle ", 5))
++		return false;
++	if (buf[len - 1] == '\n')
++		len--;
++	len -= 5;
++	if (len >= sizeof(args) || memchr(buf + 5, '\n', len))
++		return false;
++	memcpy(args, buf + 5, len);
++	args[len] = '\0';
++	limit = strsep(&rest, " ");
++	if (*limit == '+' || kstrtoul(limit, 10, pages) ||
++	    (rest && (*rest == '+' || kstrtouint(rest, 10, rounds))))
++		return false;
++	*rounds = clamp(*rounds, 1U, ZRAM_IDLE_MAX);
++	return true;
++}
++
++static bool zram_flush_cancelled(void)
++{
++	bool cancel;
++
++	if (!signal_pending(current))
++		return false;
++	/* vold's stopExtMFlush sends SIGUSR1 to the flush process. */
++	spin_lock_irq(&current->sighand->siglock);
++	cancel = sigismember(&current->pending.signal, SIGUSR1) ||
++		 sigismember(&current->signal->shared_pending.signal, SIGUSR1);
++	spin_unlock_irq(&current->sighand->siglock);
++	return cancel;
++}
++
++static bool zram_writeback_quota(struct zram *zram, bool charge)
++{
++	const unsigned long units = 1UL << (PAGE_SHIFT - 12);
++	bool allowed;
++
++	spin_lock(&zram->wb_limit_lock);
++	allowed = !zram->wb_limit_enable || zram->bd_wb_limit >= units;
++	if (charge && allowed && zram->wb_limit_enable)
++		zram->bd_wb_limit -= units;
++	spin_unlock(&zram->wb_limit_lock);
++	return allowed;
++}
++
+ static ssize_t writeback_store(struct device *dev,
+ 		struct device_attribute *attr, const char *buf, size_t len)
+ {
+ 	struct zram *zram = dev_to_zram(dev);
+-	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
+-	unsigned long index;
++	unsigned long index, nr_pages, max_pages = ULONG_MAX;
++	unsigned int min_rounds = 0;
+ 	struct bio bio;
+ 	struct bio_vec bio_vec;
+ 	struct page *page;
+@@ -636,10 +761,14 @@ static ssize_t writeback_store(struct device *dev,
+ 	int mode, err;
+ 	unsigned long blk_idx = 0;
+ 
++	if (memchr(buf, '\0', len))
++		return -EINVAL;
+ 	if (sysfs_streq(buf, "idle"))
+ 		mode = IDLE_WRITEBACK;
+ 	else if (sysfs_streq(buf, "huge"))
+ 		mode = HUGE_WRITEBACK;
++	else if (ZRAM_EXTM && zram_parse_idle(buf, len, &max_pages, &min_rounds))
++		mode = IDLE_WRITEBACK;
+ 	else
+ 		return -EINVAL;
+ 
+@@ -654,26 +783,34 @@ static ssize_t writeback_store(struct device *dev,
+ 		goto release_init_lock;
+ 	}
+ 
++	if (!max_pages)
++		goto release_init_lock;
++
+ 	page = alloc_page(GFP_KERNEL);
+ 	if (!page) {
+ 		ret = -ENOMEM;
+ 		goto release_init_lock;
+ 	}
+ 
+-	for (index = 0; index < nr_pages; index++) {
++	nr_pages = zram->disksize >> PAGE_SHIFT;
++	for (index = 0; index < nr_pages && max_pages; index++) {
+ 		struct bio_vec bvec;
++		bool was_idle;
++
++		cond_resched();
++		if (min_rounds && zram_flush_cancelled()) {
++			ret = -EINTR;
++			break;
++		}
+ 
+ 		bvec.bv_page = page;
+ 		bvec.bv_len = PAGE_SIZE;
+ 		bvec.bv_offset = 0;
+ 
+-		spin_lock(&zram->wb_limit_lock);
+-		if (zram->wb_limit_enable && !zram->bd_wb_limit) {
+-			spin_unlock(&zram->wb_limit_lock);
++		if (!zram_writeback_quota(zram, false)) {
+ 			ret = -EIO;
+ 			break;
+ 		}
+-		spin_unlock(&zram->wb_limit_lock);
+ 
+ 		if (!blk_idx) {
+ 			blk_idx = alloc_block_bdev(zram);
+@@ -692,8 +829,13 @@ static ssize_t writeback_store(struct device *dev,
+ 				zram_test_flag(zram, index, ZRAM_UNDER_WB))
+ 			goto next;
+ 
+-		if (mode == IDLE_WRITEBACK &&
+-			  !zram_test_flag(zram, index, ZRAM_IDLE))
++		was_idle = zram_test_flag(zram, index, ZRAM_IDLE);
++		if (mode == IDLE_WRITEBACK && !was_idle)
++			goto next;
++		if (min_rounds && (!zram_idle_candidate(zram, index) ||
++				   zram_idle_rounds(zram, index) < min_rounds))
++			goto next;
++		if (ZRAM_EXTM && zram_test_flag(zram, index, ZRAM_CAMERA))
+ 			goto next;
+ 		if (mode == HUGE_WRITEBACK &&
+ 			  !zram_test_flag(zram, index, ZRAM_HUGE))
+@@ -709,11 +851,41 @@ static ssize_t writeback_store(struct device *dev,
+ 		if (zram_bvec_read(zram, &bvec, index, 0, NULL)) {
+ 			zram_slot_lock(zram, index);
+ 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+-			zram_clear_flag(zram, index, ZRAM_IDLE);
++			zram_clear_idle(zram, index);
+ 			zram_slot_unlock(zram, index);
++			/* No BIO was issued. Preserve the old commands' retry policy. */
++			if (min_rounds) {
++				ret = -EIO;
++				break;
++			}
+ 			continue;
+ 		}
+ 
++		if (ZRAM_EXTM) {
++			/* A replacement (including a camera page) cancels this copy. */
++			zram_slot_lock(zram, index);
++			if (!zram_test_flag(zram, index, ZRAM_IDLE)) {
++				zram_clear_flag(zram, index, ZRAM_UNDER_WB);
++				goto next;
++			}
++			/*
++			 * Charge before submission so parallel writers cannot
++			 * overdraw the last 4 KiB. A failed or discarded BIO
++			 * may still have written to the backing device.
++			 */
++			if (!zram_writeback_quota(zram, true)) {
++				zram_clear_flag(zram, index, ZRAM_UNDER_WB);
++				/* Undo only the marker added for a huge page. */
++				if (!was_idle)
++					zram_clear_idle(zram, index);
++				zram_slot_unlock(zram, index);
++				ret = -EIO;
++				break;
++			}
++			zram_slot_unlock(zram, index);
++			max_pages--;
++		}
++
+ 		bio_init(&bio, &bio_vec, 1);
+ 		bio_set_dev(&bio, zram->bdev);
+ 		bio.bi_iter.bi_sector = blk_idx * (PAGE_SIZE >> 9);
+@@ -729,7 +901,7 @@ static ssize_t writeback_store(struct device *dev,
+ 		if (err) {
+ 			zram_slot_lock(zram, index);
+ 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+-			zram_clear_flag(zram, index, ZRAM_IDLE);
++			zram_clear_idle(zram, index);
+ 			zram_slot_unlock(zram, index);
+ 			/*
+ 			 * Return last IO error unless every IO were
+@@ -753,7 +925,7 @@ static ssize_t writeback_store(struct device *dev,
+ 		if (!zram_allocated(zram, index) ||
+ 			  !zram_test_flag(zram, index, ZRAM_IDLE)) {
+ 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+-			zram_clear_flag(zram, index, ZRAM_IDLE);
++			zram_clear_idle(zram, index);
+ 			goto next;
+ 		}
+ 
+@@ -763,10 +935,8 @@ static ssize_t writeback_store(struct device *dev,
+ 		zram_set_element(zram, index, blk_idx);
+ 		blk_idx = 0;
+ 		atomic64_inc(&zram->stats.pages_stored);
+-		spin_lock(&zram->wb_limit_lock);
+-		if (zram->wb_limit_enable && zram->bd_wb_limit > 0)
+-			zram->bd_wb_limit -=  1UL << (PAGE_SHIFT - 12);
+-		spin_unlock(&zram->wb_limit_lock);
++		if (!ZRAM_EXTM)
++			zram_writeback_quota(zram, true);
+ next:
+ 		zram_slot_unlock(zram, index);
+ 	}
+@@ -866,7 +1036,7 @@ static void zram_debugfs_destroy(void)
+ 
+ static void zram_accessed(struct zram *zram, u32 index)
+ {
+-	zram_clear_flag(zram, index, ZRAM_IDLE);
++	zram_clear_idle(zram, index);
+ 	zram->table[index].ac_time = ktime_get_boottime();
+ }
+ 
+@@ -952,7 +1122,7 @@ static void zram_debugfs_create(void) {};
+ static void zram_debugfs_destroy(void) {};
+ static void zram_accessed(struct zram *zram, u32 index)
+ {
+-	zram_clear_flag(zram, index, ZRAM_IDLE);
++	zram_clear_idle(zram, index);
+ };
+ static void zram_debugfs_register(struct zram *zram) {};
+ static void zram_debugfs_unregister(struct zram *zram) {};
+@@ -1180,8 +1350,9 @@ static void zram_free_page(struct zram *zram, size_t index)
+ #ifdef CONFIG_ZRAM_MEMORY_TRACKING
+ 	zram->table[index].ac_time = 0;
+ #endif
+-	if (zram_test_flag(zram, index, ZRAM_IDLE))
+-		zram_clear_flag(zram, index, ZRAM_IDLE);
++	zram_clear_idle(zram, index);
++	if (ZRAM_EXTM)
++		zram_clear_flag(zram, index, ZRAM_CAMERA);
+ 
+ 	if (zram_test_flag(zram, index, ZRAM_HUGE)) {
+ 		zram_clear_flag(zram, index, ZRAM_HUGE);
+@@ -1314,6 +1485,22 @@ out:
+ 	return ret;
+ }
+ 
++static bool zram_camera_page(struct page *page)
++{
++#ifdef CONFIG_MEMCG
++	struct mem_cgroup *memcg = lock_page_memcg(page);
++	bool camera;
++
++	/* init.miui.cameraopt.rc marks the provider via soft_limit_in_bytes. */
++	camera = memcg && READ_ONCE(memcg->soft_limit) ==
++			  (36818038505472ULL >> PAGE_SHIFT);
++	unlock_page_memcg(page);
++	return camera;
++#else
++	return false;
++#endif
++}
++
+ static int __zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
+ 				u32 index, struct bio *bio)
+ {
+@@ -1326,6 +1513,7 @@ static int __zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
+ 	struct page *page = bvec->bv_page;
+ 	unsigned long element = 0;
+ 	enum zram_pageflags flags = 0;
++	bool camera = ZRAM_EXTM && zram->backing_dev && zram_camera_page(page);
+ 
+ 	mem = kmap_atomic(page);
+ 	if (page_same_filled(mem, &element)) {
+@@ -1425,6 +1613,8 @@ out:
+ 	}  else {
+ 		zram_set_handle(zram, index, handle);
+ 		zram_set_obj_size(zram, index, comp_len);
++		if (camera)
++			zram_set_flag(zram, index, ZRAM_CAMERA);
+ 	}
+ 	zram_slot_unlock(zram, index);
+ 
+@@ -1856,6 +2046,9 @@ static struct attribute *zram_disk_attrs[] = {
+ 	&dev_attr_mem_limit.attr,
+ 	&dev_attr_mem_used_max.attr,
+ 	&dev_attr_idle.attr,
++#if ZRAM_EXTM
++	&dev_attr_idle_stat.attr,
++#endif
+ 	&dev_attr_max_comp_streams.attr,
+ 	&dev_attr_comp_algorithm.attr,
+ #ifdef CONFIG_ZRAM_WRITEBACK
+diff --git a/drivers/block/zram/zram_drv.h b/drivers/block/zram/zram_drv.h
+index f2fd46d..34a1a83 100644
+--- a/drivers/block/zram/zram_drv.h
++++ b/drivers/block/zram/zram_drv.h
+@@ -50,6 +50,7 @@ enum zram_pageflags {
+ 	ZRAM_UNDER_WB,	/* page is under writeback */
+ 	ZRAM_HUGE,	/* Incompressible page */
+ 	ZRAM_IDLE,	/* not accessed page since last idle marking */
++	ZRAM_CAMERA,	/* camera provider page, excluded from writeback */
+ 
+ 	__NR_ZRAM_PAGEFLAGS,
+ };

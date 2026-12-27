@@ -69,7 +69,7 @@ jobs:
           for change in posix-timer-rcu forced-poweroff display-thermal thermal-notify embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 \
                         panel panel-esd panel-alpha display-feature panel-icon panel-aod fod-session fod-contact \
-                        charger charger-display charger-auth hyperos-io media reclaim-pages camera-reclaim mi-reclaim binder-freeze; do
+                        charger charger-display charger-auth hyperos-io media reclaim-pages camera-reclaim mi-reclaim binder-freeze zram-idle; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 -B tests/posix_timer.py kernel
@@ -79,6 +79,7 @@ jobs:
           python3 -B tests/camera_reclaim.py kernel
           python3 -B tests/mi_reclaim.py kernel
           python3 -B tests/binder_freeze.py kernel
+          python3 -B tests/zram_idle.py kernel
           python3 tests/display_thermal.py kernel
           python3 -B tests/touch_lifecycle.py kernel
           python3 -B tests/touch_modes.py kernel
@@ -179,9 +180,11 @@ jobs:
           for opt in ARCH_KEEP_MEMBLOCK QCOM_SMEM MODVERSIONS NETFILTER POWER_RESET_MSM AKSYS_QRD_FF INPUT_FF_MEMLESS \
                      SCSI_UFSHCD_QTI PROC_FS OF TREE_SRCU ZIJIN_K8_CHARGER BQ_FG_1S BQ_FUEL_GAUGE \
                      BQ_CLOUD_AUTHENTICATION BLK_WBT BLK_WBT_MQ ZRAM ZRAM_WRITEBACK TASK_DELAY_ACCT \
-                     NETFILTER_XT_MATCH_CONNBYTES COMPACTION SYSCTL CAM_RECLAIM MI_RECLAIM; do
+                     NETFILTER_XT_MATCH_CONNBYTES COMPACTION SYSCTL CAM_RECLAIM MI_RECLAIM \
+                     ARM64_4K_PAGES MEMCG ANDROID_BINDER_IPC ANDROID_BINDERFS; do
             grep -Fx "CONFIG_$opt=y" out/.config
           done
+          grep -Fx 'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' out/.config
           cp out/.config report/zijin.config
           git -C kernel rev-parse HEAD > report/kernel-commit.txt
           git rev-parse HEAD > report/overlay-commit.txt
@@ -211,6 +214,8 @@ jobs:
           test -s out/kernel/delayacct.o
           test -s out/net/netfilter/xt_connbytes.o
           test -s out/drivers/block/zram/zram_drv.o
+          llvm-nm --defined-only out/drivers/block/zram/zram_drv.o > "$RUNNER_TEMP/zram-defined"
+          grep -E ' [Tt] idle_stat_show([$][[:xdigit:]]+)?$' "$RUNNER_TEMP/zram-defined"
           test -s out/techpack/display/msm/mi_disp/k9e_display.o
           test -s out/techpack/display/msm/mi_disp/k9e_aod.o
           if grep -E '(k9e_(display|aod)|k8_capacity|camera_reclaim)\.[ch]:.*warning:' report/candidates.log report/build.log; then exit 1; fi
