@@ -236,6 +236,10 @@ static int dsi_display_get_fps(struct dsi_display *d, u32 *out) {
 CHECKS = r"""
 #define call(f,cmd,p) feature_ioctl(f,MI_DISP_IOCTL_##cmd,(uintptr_t)(p))
 int main(void) {
+    _Static_assert(MI_DISP_IOCTL_VERSION == 0x800c4400U, "version");
+    _Static_assert(MI_DISP_IOCTL_SET_FEATURE == 0xc0304401U, "feature");
+    _Static_assert(DISP_FEATURE_DOZE_BRIGHTNESS == 3, "AOD feature");
+    _Static_assert(MI_DISP_IOCTL_GET_BRIGHTNESS == 0x8010440bU, "brightness");
     _Static_assert(MI_DISP_IOCTL_REGISTER_EVENT == 0x400c4407U, "register");
     _Static_assert(MI_DISP_IOCTL_DEREGISTER_EVENT == 0x400c4408U, "deregister");
     _Static_assert(MI_DISP_IOCTL_GET_FPS == 0x800c4406U, "fps");
@@ -251,6 +255,9 @@ int main(void) {
     struct disp_event_req e = {.type=MI_DISP_EVENT_BRIGHTNESS_CLONE};
     struct k9e_record r[8];
     struct disp_doze_brightness_req da;
+    struct disp_brightness_req br = {.brightness=25, .brightness_clone=30};
+    struct disp_version version = {.base={1,1}};
+    struct disp_feature_req ft = {.feature_id=DISP_FEATURE_DOZE_BRIGHTNESS};
     struct disp_fps_info f;
     char dst[6] = "......";
     struct disp_panel_info info = {.info_len=5, .info=dst};
@@ -274,6 +281,12 @@ int main(void) {
     assert(feature_open(&i,&a)==-ENODEV);
     feature=&c;
     assert(!feature_open(&i,&a) && !feature_open(&i,&b));
+    assert(!call(&a,VERSION,&version) && version.version==0x100);
+    assert(!version.base.disp_id && !version.base.flag);
+    assert(call(&a,VERSION,NULL)==-EFAULT);
+    assert(call(&a,GET_BRIGHTNESS,&br)==-EAGAIN);
+    assert(br.brightness==25 && br.brightness_clone==30);
+    assert(feature_ioctl(&a,0x800c440bU,(uintptr_t)&br)==-ENOTTY);
     strcpy(panel_name, "panel_name=k9e\n");
     assert(!call(&a,GET_PANEL_INFO,&info) && info.info_len==strlen(panel_name));
     assert(!memcmp(dst,"panel.",6));
@@ -296,7 +309,7 @@ int main(void) {
     assert(!call(&a,GET_WP_INFO,&info) && info.info_len==5 && !memcmp(dst,"test\n",5));
     assert(!feature_ioctl(&a,K9E_WP32,(uintptr_t)&small) && small.info_len==5);
     assert(call(&a,WRITE_DSI_CMD,&info)==-ENOTTY && call(&a,READ_DSI_CMD,&info)==-ENOTTY);
-    assert(call(&a,SET_FEATURE,&info)==-ENOTTY);
+    assert(call(&a,SET_FEATURE,&ft)==-ENOTTY);
     assert(feature_ioctl(&a,0x40044407,0)==-ENOTTY);
     assert(!call(&a,GET_FPS,&f) && f.fps==120 && !f.base.disp_id && !f.base.flag);
     d.rate=0;
@@ -364,6 +377,14 @@ int main(void) {
            !d.display_lock.taken && !p.panel_lock.taken && !access_lock.taken);
     e.type=MI_DISP_EVENT_DOZE;
     assert(!call(&a,REGISTER_EVENT,&e));
+    /* Generic AOD can leave a partial DMA batch. Only the HAL's dedicated
+     * single-message request is supported, even on a writable LP session.
+     */
+    for (ft.base.flag=0;ft.base.flag<=MI_DISP_FLAG_NONBLOCK;ft.base.flag++)
+        for (ft.feature_val=0;ft.feature_val<DOZE_BRIGHTNESS_MAX;ft.feature_val++) {
+            assert(call(&a,SET_FEATURE,&ft)==-ENOTTY);
+            assert(!aod.pending && !aod_work.queued && !transfers && !feature_ready(a.private_data));
+        }
     for (u32 n=0;n<=4095;n++) {
         p.bl_config.real_bl_level=p.k9e_aod.normal=n;
         for (u32 v=0;v<=2;v++) {
@@ -381,6 +402,7 @@ int main(void) {
     assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EIO && !feature_ready(a.private_data));
     assert(p.mipi_device.mode_flags==8 && p.doze_mode_active==DSI_DOZE_MODE_LP_LBM);
     assert(call(&a,GET_DOZE_BRIGHTNESS,&da)==-EAGAIN);
+    assert(call(&b,GET_BRIGHTNESS,&br)==-EAGAIN);
     tx_rc=0; during_tx=&p;
     assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EIO && !feature_ready(a.private_data));
     during_tx=NULL; p.esd_recovery_pending=false;
@@ -491,10 +513,24 @@ int main(void) {
     assert(brightness_clone_store(&node,NULL,"-1",2)<0);
     assert(brightness_clone_store(&node,NULL,"4096",4)==-ERANGE);
     assert(!feature_ready(a.private_data));
+    assert(call(&b,GET_BRIGHTNESS,NULL)==-EFAULT);
+#define reject_brightness(field,bad) do { __typeof__(field) old=(field); (field)=(bad); \
+    assert(call(&b,GET_BRIGHTNESS,&br)==-EAGAIN && !p.panel_lock.taken && !access_lock.taken); \
+    assert(br.brightness==25 && br.brightness_clone==30); (field)=old; } while (0)
+    reject_brightness(p.panel_initialized,false);
+    reject_brightness(p.esd_recovery_pending,true);
+    reject_brightness(p.k9e_aod.mode_uncertain,true);
+    reject_brightness(p.fod_hbm_dirty,true);
+    reject_brightness(p.bl_config.real_bl_level,0);
+    int prior_transfers=transfers;
     for (int n=0;n<4096;n++) {
         char v[12];
         int len=snprintf(v,sizeof(v),"%d\n",n);
         assert(brightness_clone_store(&node,NULL,v,len)==len && clone_value==(u32)n);
+        p.bl_config.real_bl_level=p.k9e_aod.normal=4095-n;
+        memset(&br,0xff,sizeof(br));
+        assert(!call(&b,GET_BRIGHTNESS,&br) && !br.base.disp_id && !br.base.flag);
+        assert(br.brightness==(u32)(4095-n) && br.brightness_clone==(u32)n);
         assert(feature_ready(a.private_data)&EPOLLIN);
         assert(feature_read(&a,(char *)r,15,NULL)==-EMSGSIZE);
         assert(feature_read(&a,NULL,16,NULL)==-EFAULT);
@@ -502,6 +538,7 @@ int main(void) {
         assert(!r[0].header.disp_id && r[0].header.type==5 && r[0].header.length==16);
         assert(r[0].value==(u32)n && !feature_ready(b.private_data));
     }
+    assert(transfers==prior_transfers);
     for (int n=0;n<6;n++) {
         if (n==2) continue;
         e.type=n;
@@ -539,11 +576,12 @@ int main(void) {
         assert(clone_value==500 && !feature_ready(b.private_data));
     }
     a.private_data->dead=true;
+    assert(call(&a,VERSION,&version)==-ENODEV && call(&a,GET_BRIGHTNESS,&br)==-ENODEV);
     assert(call(&a,GET_FPS,&f)==-ENODEV && feature_ready(a.private_data)&EPOLLHUP);
     assert(feature_read(&a,(char *)r,sizeof(r),NULL)==-ENODEV);
     assert(!feature_release(&i,&a) && !feature_release(&i,&b));
     assert(readers.next==&readers && readers.prev==&readers);
-    puts("K9E display: native/compat ABI, events, 4096 clone/cooling levels and 3 x 4096 AOD values passed");
+    puts("K9E display: native/compat ABI, events, 4096 brightness/clone/cooling levels and 3 x 4096 AOD values passed");
     return 0;
 }
 """
