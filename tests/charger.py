@@ -58,6 +58,9 @@ def host_check(kernel, opts):
     definitions = [f"#define {k} 1" for k in sorted(set(symbols))
                    if k + "=y" in opts]
     definitions += re.findall(r"^#define\s+FB_(?:UN)?BLANK\s+\d+", source, re.MULTILINE)
+    thermal = (kernel / "include/linux/thermal.h").read_text()
+    definitions.append(re.search(r"^#define\s+THERMAL_TEMP_INVALID\s+-\d+",
+                                 thermal, re.MULTILINE)[0])
     definitions += re.findall(r"^#define\s+MI_DISP_DPMS_(?:EARLY_)?EVENT\s+\w+",
                               notifier, re.MULTILINE)
     definitions.append(re.search(r"^enum \{[^}]*MI_DISP_DPMS_ON[^}]*\};",
@@ -254,7 +257,9 @@ struct power_supply { void *priv; };
 struct thermal_zone_device { struct power_supply *devdata; };
 typedef int64_t ktime_t, s64;
 static ktime_t now_ms = 10;
+static ktime_t sleep_ms;
 #define ktime_get() now_ms
+#define ktime_get_boottime() (now_ms + sleep_ms)
 #define ktime_ms_delta(a,b) ((a) - (b))
 #define power_supply_get_drvdata(p) ((p)->priv)
 struct psy_state {
@@ -282,7 +287,8 @@ SCENARIOS = r"""
 enum { SUCCESS, SILENT, TRANSPORT_ERROR, DENIED, WRONG_ID, WRONG_OP, TRUNCATED,
        WRONG_OWNER, WRONG_TYPE, LINK_DROP, QUIESCE, SERIAL, PARTIAL, RESET_DURING_SN,
        RESET_BEFORE_TX, RESET_WITHOUT_REPLY, EDGE_ACK, EDGE_REJECT, EDGE_ABORT,
-       EDGE_RESET, TX_TIMEOUT, RESET_TX_FAILED, UP_AFTER_RETURN, ACK_WHILE_DOWN };
+       EDGE_RESET, TX_TIMEOUT, RESET_TX_FAILED, UP_AFTER_RETURN, ACK_WHILE_DOWN,
+       TEMP_ACK_RESET, TEMP_NEGATIVE, TEMP_OVERFLOW, TEMP_UNDERFLOW, TEMP_INVALID };
 static unsigned int serial_words;
 static unsigned int scenario, calls;
 static struct battery_charger_resp_msg reply;
@@ -327,6 +333,16 @@ static int pmic_glink_write(struct battery_chg_dev *dev, void *data, int len)
     case RESET_WITHOUT_REPLY:
     case SILENT: return 0;
     case TX_TIMEOUT: return -ETIMEDOUT;
+    case TEMP_NEGATIVE: reply.value = (u32)-5; break;
+    case TEMP_OVERFLOW: reply.value = INT_MAX / 1000 + 1; break;
+    case TEMP_UNDERFLOW: reply.value = (u32)(INT_MIN / 1000 - 1); break;
+    case TEMP_INVALID: reply.value = (u32)-274; break;
+    case TEMP_ACK_RESET:
+        assert(req->property_id == XM_PROP_THERMAL_TEMP);
+        assert(k8_handle_reply(dev, &reply, sizeof(reply)));
+        battery_chg_state_cb(dev, PMIC_GLINK_STATE_DOWN);
+        battery_chg_state_cb(dev, PMIC_GLINK_STATE_UP);
+        return 0;
     case RESET_TX_FAILED: return -EIO;
     case UP_AFTER_RETURN:
     case ACK_WHILE_DOWN:
@@ -533,8 +549,30 @@ int main(void)
     scenario = TRANSPORT_ERROR;
     assert(fb_notifier_callback(&d.fb_notifier, MI_DISP_DPMS_EVENT, &notify) == NOTIFY_OK);
     assert(power_supply_read_temp(&tzd, &temp) == -EIO && temp == 1);
+    scenario = TEMP_ACK_RESET;
+    int ret = power_supply_read_temp(&tzd, &temp);
+    assert(ret == -ENODATA && temp == 1 && !d.last_temp_time);
+    scenario = TEMP_OVERFLOW;
+    assert(power_supply_read_temp(&tzd, &temp) == -ERANGE && temp == 1);
+    scenario = TEMP_UNDERFLOW;
+    assert(power_supply_read_temp(&tzd, &temp) == -ERANGE && temp == 1);
+    scenario = TEMP_INVALID;
+    assert(power_supply_read_temp(&tzd, &temp) == -ERANGE && temp == 1 && !d.last_temp_time);
+    scenario = TEMP_NEGATIVE;
+    assert(!power_supply_read_temp(&tzd, &temp) && temp == -5000);
+    before = calls;
+    now_ms += 4999;
+    assert(!power_supply_read_temp(&tzd, &temp) && temp == -5000 && calls == before);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_DOWN);
+    assert(power_supply_read_temp(&tzd, &temp) == -ENOTCONN && calls == before);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
     scenario = SUCCESS;
     assert(!power_supply_read_temp(&tzd, &temp) && temp == 459000);
+    assert(calls == before + 1);
+    before = calls;
+    sleep_ms += 3600000;
+    scenario = TEMP_NEGATIVE;
+    assert(!power_supply_read_temp(&tzd, &temp) && temp == -5000 && calls == before + 1);
     scenario = DENIED;
     now_ms += 5000;
     assert(power_supply_read_temp(&tzd, &temp) == -EREMOTEIO);
