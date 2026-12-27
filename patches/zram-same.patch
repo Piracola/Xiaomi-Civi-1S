@@ -1,0 +1,41 @@
+From 90f82cbfe502e96e602614ebbaf7725470c5208a Mon Sep 17 00:00:00 2001
+From: Taejoon Song <taejoon.song@lge.com>
+Date: Thu, 30 Jan 2020 22:15:22 -0800
+Subject: [PATCH] zram: try to avoid worst-case scenario on same element pages
+
+Upstream: https://github.com/torvalds/linux/commit/90f82cbfe502e96e602614ebbaf7725470c5208a
+
+Signed-off-by: Taejoon Song <taejoon.song@lge.com>
+Acked-by: Minchan Kim <minchan@kernel.org>
+Cc: Sergey Senozhatsky <sergey.senozhatsky.work@gmail.com>
+Cc: Jens Axboe <axboe@kernel.dk>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ drivers/block/zram/zram_drv.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index 4285e75e52c342..71d594609b78ed 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -207,14 +207,17 @@ static inline void zram_fill_page(void *ptr, unsigned long len,
+ 
+ static bool page_same_filled(void *ptr, unsigned long *element)
+ {
+-	unsigned int pos;
+ 	unsigned long *page;
+ 	unsigned long val;
++	unsigned int pos, last_pos = PAGE_SIZE / sizeof(*page) - 1;
+ 
+ 	page = (unsigned long *)ptr;
+ 	val = page[0];
+ 
+-	for (pos = 1; pos < PAGE_SIZE / sizeof(*page); pos++) {
++	if (val != page[last_pos])
++		return false;
++
++	for (pos = 1; pos < last_pos; pos++) {
+ 		if (val != page[pos])
+ 			return false;
+ 	}
