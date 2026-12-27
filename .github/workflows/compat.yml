@@ -68,7 +68,7 @@ jobs:
           set -euo pipefail
           for change in posix-timer-rcu forced-poweroff display-thermal thermal-notify embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 \
-                        panel panel-esd panel-alpha display-feature panel-icon panel-aod fod-session \
+                        panel panel-esd panel-alpha display-feature panel-icon panel-aod fod-session fod-contact \
                         charger charger-display charger-auth hyperos-io media reclaim-pages camera-reclaim; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done

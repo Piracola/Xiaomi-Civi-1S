@@ -1,7 +1,16 @@
 diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c
 --- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c
 +++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c
-@@ -43,6 +43,7 @@
+@@ -36,6 +36,8 @@
+ 
+ #include <linux/input/mt.h>
+ #include <linux/interrupt.h>
++#include <linux/k9e_fod.h>
++#include <linux/of.h>
+ #include "synaptics_tcm_core.h"
+ 
+ #define TYPE_B_PROTOCOL
+@@ -43,6 +45,7 @@
  //#define USE_DEFAULT_TOUCH_REPORT_CONFIG
  
  #define TOUCH_REPORT_CONFIG_SIZE 128
@@ -9,7 +18,13 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  
  enum touch_status {
  	LIFT = 0,
-@@ -147,6 +148,8 @@
+@@ -143,10 +146,14 @@
+ struct touch_hcd {
+ 	bool init_touch_ok;
+ 	bool suspend_touch;
++	bool k9e;
++	bool fod_contact; /* Physical DOWN, independent of the icon and input key. */
+ 	unsigned char *prev_status;
  	unsigned int max_x;
  	unsigned int max_y;
  	unsigned int max_objects;
@@ -18,7 +33,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  	struct mutex report_mutex;
  	struct input_dev *input_dev;
  	struct touch_data touch_data;
-@@ -157,7 +160,6 @@
+@@ -157,7 +164,6 @@
  };
  
  static struct touch_hcd *touch_hcd;
@@ -26,7 +41,21 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  
  #define CENTER_X_MONA 5400
  #define CENTER_Y_MONA 21470
-@@ -198,12 +200,27 @@
+@@ -189,7 +195,12 @@
+ {
+ 	struct syna_tcm_hcd *tcm_hcd = touch_hcd->tcm_hcd;
+ 
+-	/* Todo: add customer FOD action. */
++	/* MOVE can refresh the vendor key but cannot start a display session. */
++	if (touch_hcd->k9e && !touch_hcd->fod_contact && tcm_hcd->finger_unlock_status &&
++	    touch_hcd->touch_data.gesture_id == GESTURE_TOUCH_AND_HOLD_DOWN_EVENT) {
++		touch_hcd->fod_contact = true;
++		k9e_fod_contact(true);
++	}
+ 	if (!tcm_hcd->fod_display_enabled) {
+ 		input_report_key(touch_hcd->input_dev, BTN_INFO, 1);
+ 		input_sync(touch_hcd->input_dev);
+@@ -198,14 +209,36 @@
  	}
  }
  
@@ -48,13 +77,23 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  {
  	struct syna_tcm_hcd *tcm_hcd = touch_hcd->tcm_hcd;
  
++	if (touch_hcd->fod_contact) {
++		touch_hcd->fod_contact = false;
++		k9e_fod_contact(false);
++	}
++	tcm_hcd->fod_finger = false;
++	tcm_hcd->fod_display_enabled = false;
++	if (!touch_hcd->input_dev)
++		return;
  	LOGI(tcm_hcd->pdev->dev.parent, "FOD UP Detected\n");
  	input_report_key(touch_hcd->input_dev, BTN_INFO, 0);
 +	touch_clear_fod_width();
  	input_sync(touch_hcd->input_dev);
- 	tcm_hcd->fod_display_enabled = false;
+-	tcm_hcd->fod_display_enabled = false;
  }
-@@ -214,13 +231,15 @@
+ 
+ int touch_flush_slots(struct syna_tcm_hcd *tcm_hcd)
+@@ -214,13 +247,15 @@
  
  	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
  
@@ -75,7 +114,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  #ifdef TYPE_B_PROTOCOL
  		input_mt_slot(touch_hcd->input_dev, idx);
  		input_mt_report_slot_state(touch_hcd->input_dev,
-@@ -230,8 +249,6 @@
+@@ -230,8 +265,6 @@
  				BTN_TOUCH, 1);
  		input_report_key(touch_hcd->input_dev,
  				BTN_TOOL_FINGER, 1);
@@ -84,10 +123,11 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  
  #ifndef TYPE_B_PROTOCOL
  		input_mt_sync(touch_hcd->input_dev);
-@@ -247,6 +264,27 @@
+@@ -246,6 +279,52 @@
+ 
  	LOGN(tcm_hcd->pdev->dev.parent, "-----exit-----%s\n", __func__);
  
- 	return 0;
++	return 0;
 +}
 +
 +/* Called with report_mutex held. */
@@ -109,10 +149,34 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
 +	input_mt_sync(touch_hcd->input_dev);
 +#endif
 +	input_sync(touch_hcd->input_dev);
++}
++
++/* Apply the software state before queuing the firmware command. The event
++ * workqueue can coalesce disable and re-enable without another IRQ frame.
++ */
++int touch_set_fod_mode(struct syna_tcm_hcd *tcm_hcd, int value, bool enabled,
++		       int *requested)
++{
++	if (!touch_hcd || touch_hcd->tcm_hcd != tcm_hcd)
++		return -ENODEV;
++
++	mutex_lock(&touch_hcd->report_mutex);
++	tcm_hcd->finger_unlock_status = enabled ? value : FOD_STATUS_INVALID;
++	WRITE_ONCE(tcm_hcd->fod_enabled, enabled);
++	/* The ioctl and cb_debug paths have different outer locks. Publish
++	 * the original request here too, preserving DELETED separately.
++	 */
++	WRITE_ONCE(*requested, value);
++	if (!enabled && (tcm_hcd->fod_finger || touch_hcd->fod_contact)) {
++		touch_fod_up_event();
++		if (tcm_hcd->in_suspend && touch_hcd->input_dev)
++			touch_release_slots_locked();
++	}
++	mutex_unlock(&touch_hcd->report_mutex);
+ 	return 0;
  }
  
- /**
-@@ -256,16 +294,13 @@
+@@ -256,41 +335,16 @@
   */
  int touch_free_objects(struct syna_tcm_hcd *tcm_hcd)
  {
@@ -123,19 +187,16 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
  
 -	if (touch_hcd->input_dev == NULL)
-+	mutex_lock(&touch_hcd->report_mutex);
-+	if (!touch_hcd->input_dev) {
-+		mutex_unlock(&touch_hcd->report_mutex);
- 		return 0;
+-		return 0;
 -
--	mutex_lock(&touch_hcd->report_mutex);
-+	}
- 
- 	/* clear FOD finger flag */
- 	if (tcm_hcd->fod_finger) {
-@@ -273,24 +308,11 @@
- 		/*For FOD_STATUS_DELETED */
- 		LOGN(tcm_hcd->pdev->dev.parent, "touch free FOD event\n");
+ 	mutex_lock(&touch_hcd->report_mutex);
+-
+-	/* clear FOD finger flag */
+-	if (tcm_hcd->fod_finger) {
+-		tcm_hcd->fod_finger = false;
+-		/*For FOD_STATUS_DELETED */
+-		LOGN(tcm_hcd->pdev->dev.parent, "touch free FOD event\n");
++	if (tcm_hcd->fod_finger || touch_hcd->fod_contact)
  		touch_fod_up_event();
 -	}
 -
@@ -155,15 +216,23 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
 -	input_mt_sync(touch_hcd->input_dev);
 -#endif
 -	input_sync(touch_hcd->input_dev);
-+	} else {
++	else if (touch_hcd->input_dev)
 +		touch_clear_fod_width();
-+	}
 +
-+	touch_release_slots_locked();
++	if (touch_hcd->input_dev)
++		touch_release_slots_locked();
  
  	mutex_unlock(&touch_hcd->report_mutex);
  	LOGN(tcm_hcd->pdev->dev.parent, "-----exit-----%s\n", __func__);
-@@ -767,6 +789,68 @@
+@@ -393,6 +447,7 @@
+ 
+ 	touch_data = &touch_hcd->touch_data;
+ 	object_data = touch_hcd->touch_data.object_data;
++	touch_data->gesture_id = NO_GESTURE_DETECTED;
+ 
+ 	config_data = tcm_hcd->config.buf;
+ 	config_size = tcm_hcd->config.data_length;
+@@ -767,6 +822,89 @@
  	return 0;
  }
  
@@ -229,10 +298,31 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
 +			 min(major, TOUCH_FOD_WIDTH_MAX));
 +}
 +
++/* Only the controller dispatch path owns the in-buffer payload. A raw
++ * diagnostic reader can also call report_touch with its own buffer.
++ * K9E configures an 8-bit gesture followed by six bytes of area data.
++ */
++static int touch_has_fod_report(struct syna_tcm_hcd *tcm_hcd)
++{
++	struct syna_tcm_buffer *report = &tcm_hcd->report.buffer;
++	unsigned int gesture = touch_hcd->touch_data.gesture_id;
++
++	if (tcm_hcd->report.id != REPORT_TOUCH || !tcm_hcd->in.buf ||
++	    tcm_hcd->in.buf_size <= MESSAGE_HEADER_SIZE ||
++	    report->buf != tcm_hcd->in.buf + MESSAGE_HEADER_SIZE ||
++	    !report->data_length ||
++	    report->data_length > tcm_hcd->in.buf_size - MESSAGE_HEADER_SIZE ||
++	    report->buf[0] != gesture)
++		return 0;
++
++	return gesture == GESTURE_TOUCH_AND_HOLD_UP_EVENT ||
++	       report->data_length >= 1 + sizeof(struct gesture_data);
++}
++
  /**
   * touch_report() - Report touch events
   *
-@@ -779,7 +863,6 @@
+@@ -779,7 +917,6 @@
  	unsigned int idx;
  	unsigned int x;
  	unsigned int y;
@@ -240,7 +330,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  	unsigned int temp;
  	unsigned int status;
  	unsigned int touch_count;
-@@ -788,10 +871,8 @@
+@@ -788,10 +925,8 @@
  	struct syna_tcm_hcd *tcm_hcd = touch_hcd->tcm_hcd;
  	const struct syna_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
  
@@ -253,7 +343,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  		return;
  
  	if (tcm_hcd->in_suspending) {
-@@ -802,6 +883,8 @@
+@@ -802,6 +937,8 @@
  		return;
  
  	mutex_lock(&touch_hcd->report_mutex);
@@ -262,7 +352,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  
  	retval = touch_parse_report();
  	if (retval < 0) {
-@@ -816,13 +899,19 @@
+@@ -816,13 +953,24 @@
  #if WAKEUP_GESTURE
  	x = le2_to_uint(touch_data->gesture_data.x_pos);
  	y = le2_to_uint(touch_data->gesture_data.y_pos);
@@ -275,26 +365,35 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  			tcm_hcd->fod_enabled, tcm_hcd->finger_unlock_status, tcm_hcd->fod_finger);
 +	/* A disable request can stop hold reports before the final UP. */
 +	if (!tcm_hcd->fod_enabled && tcm_hcd->fod_finger) {
-+		tcm_hcd->fod_finger = false;
 +		touch_fod_up_event();
 +		if (tcm_hcd->in_suspend)
 +			touch_release_slots_locked();
 +	}
++	if (touch_hcd->k9e &&
++	    (touch_data->gesture_id == GESTURE_TOUCH_AND_HOLD_DOWN_EVENT ||
++	     touch_data->gesture_id == GESTURE_TOUCH_AND_HOLD_MOVE_EVENT ||
++	     touch_data->gesture_id == GESTURE_TOUCH_AND_HOLD_UP_EVENT) &&
++	    !touch_has_fod_report(tcm_hcd))
++		touch_data->gesture_id = NO_GESTURE_DETECTED;
  	if (tcm_hcd->fod_enabled && (tcm_hcd->finger_unlock_status || tcm_hcd->fod_finger)) {
  		if (touch_data->gesture_id == GESTURE_TOUCH_AND_HOLD_DOWN_EVENT ||
  				touch_data->gesture_id == GESTURE_TOUCH_AND_HOLD_MOVE_EVENT) {
-@@ -834,6 +923,10 @@
- 			if (tcm_hcd->fod_finger) {
- 				tcm_hcd->fod_finger = false;
+@@ -830,10 +978,11 @@
+ 			touch_fod_down_event();
+ 			goto finger_pos;
+ 		} else if (touch_data->gesture_id == GESTURE_TOUCH_AND_HOLD_UP_EVENT) {
+-			/* Todo: add customer FOD action. */
+-			if (tcm_hcd->fod_finger) {
+-				tcm_hcd->fod_finger = false;
++			if (tcm_hcd->fod_finger || touch_hcd->fod_contact)
  				touch_fod_up_event();
-+			}
 +			if (tcm_hcd->in_suspend) {
 +				touch_release_slots_locked();
 +				goto exit;
  			}
  			goto finger_pos;
  		}
-@@ -861,6 +954,7 @@
+@@ -861,6 +1010,7 @@
  		goto exit;
  
  finger_pos:
@@ -302,7 +401,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  	touch_count = 0;
  
  	for (idx = 0; idx < touch_hcd->max_objects; idx++) {
-@@ -920,15 +1014,7 @@
+@@ -920,15 +1070,7 @@
  			input_report_abs(touch_hcd->input_dev,
  					ABS_MT_POSITION_Y, y);
  
@@ -319,7 +418,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  
  #ifndef TYPE_B_PROTOCOL
  			input_mt_sync(touch_hcd->input_dev);
-@@ -958,8 +1044,6 @@
+@@ -958,8 +1100,6 @@
  	input_sync(touch_hcd->input_dev);
  
  exit:
@@ -328,7 +427,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  	mutex_unlock(&touch_hcd->report_mutex);
  
  	return;
-@@ -975,18 +1059,23 @@
+@@ -975,18 +1115,23 @@
  static int touch_set_input_params(void)
  {
  	struct syna_tcm_hcd *tcm_hcd = touch_hcd->tcm_hcd;
@@ -357,7 +456,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  
  	touch_hcd->input_params.max_x = touch_hcd->max_x;
  	touch_hcd->input_params.max_y = touch_hcd->max_y;
-@@ -1218,22 +1307,25 @@
+@@ -1218,22 +1363,25 @@
   */
  static int touch_check_input_params(void)
  {
@@ -391,7 +490,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  		return 1;
  	}
  
-@@ -1267,7 +1359,7 @@
+@@ -1267,7 +1415,7 @@
  		return 0;
  	}
  
@@ -400,7 +499,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  
  	touch_free_objects(tcm_hcd);
  
-@@ -1311,9 +1403,9 @@
+@@ -1311,9 +1459,9 @@
  	}
  
  exit:
@@ -412,3 +511,85 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c b/
  
  	return retval;
  }
+@@ -1331,6 +1479,8 @@
+ 	}
+ 
+ 	touch_hcd->tcm_hcd = tcm_hcd;
++	touch_hcd->k9e = of_device_is_compatible(tcm_hcd->pdev->dev.parent->of_node,
++						 "xiaomi,k9e-spi");
+ 
+ 	mutex_init(&touch_hcd->report_mutex);
+ 
+@@ -1367,6 +1517,8 @@
+ 		goto exit;
+ 
+ 	tcm_hcd->report_touch = NULL;
++	WRITE_ONCE(touch_hcd->init_touch_ok, false);
++	touch_free_objects(tcm_hcd);
+ 
+ 	if (touch_hcd->input_dev)
+ 		input_unregister_device(touch_hcd->input_dev);
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
+@@ -4132,7 +4132,7 @@
+ 	struct syna_tcm_hcd *tcm_hcd =
+ 			container_of(work, struct syna_tcm_hcd, fod_work);
+ 
+-	val = (tcm_hcd->fod_enabled) ? 3 : 0;
++	val = READ_ONCE(tcm_hcd->fod_enabled) ? 3 : 0;
+ 	LOGI(tcm_hcd->pdev->dev.parent,"set touch and hold enable control, value = 0x%02x\n", val);
+ 	retval = tcm_hcd->set_dynamic_config(tcm_hcd, DC_ENABLE_TOUCH_AND_HOLD, val);
+ 	if (retval < 0) {
+@@ -4805,6 +4805,7 @@
+ {
+ 	int retval = 0;
+ 	int maxVal, minVal;
++	bool fod_enabled;
+ 	struct syna_tcm_hcd *tcm_hcd = gloab_tcm_hcd;
+ 
+ 	if (!p_xiaomi_touch_interfaces) {
+@@ -4838,19 +4839,18 @@
+ 		return 0;
+ 	case Touch_Fod_Enable:
+ 		LOGI(tcm_hcd->pdev->dev.parent, "Touch_Fod_Enable value [%d]\n", val);
+-		if (val == FOD_STATUS_INVALID || val == FOD_STATUS_DELETED) {
+-			tcm_hcd->finger_unlock_status = FOD_STATUS_INVALID;
+-			tcm_hcd->fod_enabled = FLAG_FOD_DISABLE;
+-		} else if (val == FOD_STATUS_UNLOCKED || val == FOD_STATUS_UNLOCKING ||
+-			val == FOD_STATUS_INPUT_FINGERPRINT || val == FOD_STATUS_UNLOCK_FAILED) {
+-			tcm_hcd->finger_unlock_status = val;
+-			tcm_hcd->fod_enabled = FLAG_FOD_ENABLE;
+-		} else {
++		if (val == FOD_STATUS_INVALID || val == FOD_STATUS_DELETED)
++			fod_enabled = FLAG_FOD_DISABLE;
++		else if (val == FOD_STATUS_UNLOCKED || val == FOD_STATUS_UNLOCKING ||
++			 val == FOD_STATUS_INPUT_FINGERPRINT || val == FOD_STATUS_UNLOCK_FAILED)
++			fod_enabled = FLAG_FOD_ENABLE;
++		else
+ 			return -EINVAL;
+-		}
+-
+-		/* Preserve the requested status. Zero and DELETED are distinct. */
+-		WRITE_ONCE(p_xiaomi_touch_interfaces->touch_mode[mode][GET_CUR_VALUE], val);
++
++		retval = touch_set_fod_mode(tcm_hcd, val, fod_enabled,
++				&p_xiaomi_touch_interfaces->touch_mode[mode][GET_CUR_VALUE]);
++		if (retval < 0)
++			return retval;
+ 		queue_work(tcm_hcd->event_wq, &tcm_hcd->fod_work);
+ 		return 0;
+ 	case Touch_Power_Status:
+diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
+--- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
++++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
+@@ -930,6 +930,9 @@
+ 	return (dividend + divisor - 1) / divisor;
+ }
+ 
++int touch_set_fod_mode(struct syna_tcm_hcd *tcm_hcd, int value, bool enabled,
++		       int *requested);
++
+ int touch_free_objects(struct syna_tcm_hcd *tcm_hcd);
+ 
+ int touch_flush_slots(struct syna_tcm_hcd *tcm_hcd);

@@ -170,6 +170,26 @@ def inspect_module(path, release, symbols):
             "exports": {s: f"0x{v:08x}" for s, v in exported.items()}}
 
 
+def check_contact_link(out, profile, symbols):
+    name = "k9e_fod_contact"
+    provider = "vmlinux" if profile == "builtin" else "techpack/display/msm/msm_drm"
+    require(name in symbols and symbols[name][1] == provider, (name, provider))
+    crc = symbols[name][0]
+    if profile == "modular":
+        core = out / "drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core_module.ko"
+        with core.open("rb") as src:
+            elf = ELFFile(src)
+            require(any(s.name == name and s["st_shndx"] == "SHN_UNDEF" and
+                        s["st_info"]["bind"] == "STB_GLOBAL"
+                        for s in elf.get_section_by_name(".symtab").iter_symbols()),
+                    "touch contact callback not linked")
+            versions = elf.get_section_by_name("__versions").data()
+            require(any(s.split(b"\0", 1)[0] == name.encode() and v == crc
+                        for v, s in struct.iter_unpack("<Q56s", versions)),
+                    "touch/display contact CRC mismatch")
+    return {"provider": provider, "crc": hex(crc)}
+
+
 def main(out, profile):
     release = (out / "include/config/kernel.release").read_text().strip()
     require(release.startswith("5.4.302-"), release)
@@ -193,6 +213,7 @@ def main(out, profile):
         results[name] = inspect_module(out / "drivers/zijin" / (name + ".ko"),
                                        release, symbols)
     print(json.dumps({"release": release, "profile": profile,
+                      "k9e_fod_contact": check_contact_link(out, profile, symbols),
                       "hardware_checked": len(HARDWARE), "modules": results}, indent=2))
 
 

@@ -114,7 +114,7 @@ struct dsi_panel {
     int panel_lock;
     enum dsi_doze_mode_type doze_mode_active, doze_mode_requested;
     bool aod_nolp_command_enabled;
-    u64 k9e_fod_session;
+    u64 k9e_fod_session, k9e_release_session;
     bool fod_hbm_enabled, fod_hbm_requested, fod_hbm_dirty, fod_ui, panel_initialized, k9e_icon_ready;
     int esd_recovery_pending;
     struct dsi_backlight_config bl_config;
@@ -222,11 +222,14 @@ static void device_unregister(struct device *dev) {
     removed++;
 }
 void dsi_panel_request_fod_hbm(struct dsi_panel *panel, bool status);
-static int repress, waits;
+void dsi_panel_drop_released_fod(struct dsi_panel *panel);
+void k9e_fod_contact(bool down);
+static int repress, waits, release_on_event;
 static struct drm_crtc *reset_while_waiting;
 static int wait_frame(struct dsi_panel *p, int event) {
     assert(!p->panel_lock);
     waits++;
+    if (release_on_event == event) k9e_fod_contact(false);
     if (cancel || event == repress)
         dsi_panel_request_fod_hbm(p, false);
     if (event == repress)
@@ -244,13 +247,25 @@ static int wait_rdptr(struct drm_encoder *e) {
         e->enc.cur_master = NULL;
     return rc;
 }
-static int icon_changes;
-static void k9e_update_icon(struct dsi_panel *p, bool visible) {
-    assert(p->panel_lock);
-    bool ready = visible && p->fod_ui && p->fod_hbm_enabled && p->fod_hbm_requested &&
-                 !p->fod_hbm_dirty && p->panel_initialized && !p->esd_recovery_pending;
-    if (ready != p->k9e_icon_ready) icon_changes++;
-    p->k9e_icon_ready = ready;
+static int icon_changes, icon_value, events_lock, access_lock, up_in_tx, switch_on_icon_off;
+static struct dsi_display *primary;
+#define spin_lock_irqsave(m,f) do { (f) = 1; mutex_lock(m); } while (0)
+#define spin_unlock_irqrestore(m,f) do { assert(f); mutex_unlock(m); \
+    if (switch_on_icon_off && !icon_value) { \
+        switch_on_icon_off = 0; k9e_fod_contact(false); k9e_fod_contact(true); \
+    } } while (0)
+#define MI_DISP_EVENT_FOD 2
+#define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
+#define pr_err(...) ((void)0)
+struct work_struct { int queued; };
+#define DECLARE_WORK(name,cb) struct work_struct name
+#define schedule_work(w) do { assert(events_lock); (w)->queued=1; } while (0)
+static void emit_locked(int event, int value) {
+    assert(events_lock && primary && primary->panel->panel_lock);
+    assert(event == MI_DISP_EVENT_FOD && (value == 0 || value == 3));
+    assert(icon_value != value);
+    icon_value = value;
+    icon_changes++;
 }
 static int doze_events;
 static void k9e_doze_event(struct dsi_panel *p) {
@@ -262,6 +277,7 @@ static int dsi_panel_tx_cmd_set(struct dsi_panel *p, enum dsi_cmd_set_type type)
     ++transfers;
     prev = last;
     last = type;
+    if (up_in_tx) k9e_fod_contact(false);
     if (esd_on_transfer) p->esd_recovery_pending = 1;
     return type == fail_type ? -ETIMEDOUT : tx_result;
 }
@@ -304,6 +320,7 @@ int main(void) {
         .display = &display, .ops.set_power = dpms };
 #define conn bridge.base
     char text[4096];
+    primary = &display;
     mock_dev.data = &display;
     for (fail = 1; fail <= 2; ++fail) {
         dsi_mi_display_init(&display);
@@ -651,6 +668,108 @@ int main(void) {
     sde_connector_fod_snapshot(&conn, &frame);
     sde_connector_fod_pre_kickoff(&conn);
     assert(prev == DSI_CMD_SET_NOLP && last == DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT);
+
+    /* The touch IRQ may only expire an existing request. It never drives DSI. */
+    sde_connector_fod_post_kickoff(&conn, &atomic, true);
+    assert(p.fod_ui && icon_value == 3);
+    prior = transfers;
+    k9e_fod_contact(false);
+    assert(!contact_release.queued);
+    k9e_fod_contact(true);
+    k9e_fod_contact(true);
+    k9e_fod_contact(false);
+    k9e_fod_contact(false);
+    assert(contact_release.queued && p.fod_hbm_enabled && k9e_fod_released(&p));
+    assert(sysfs_fod_ui_read(&mock_dev, NULL, text)==2 && !strcmp(text,"0\n"));
+    contact_release.queued = 0;
+    contact_release_worker(&contact_release);
+    assert(!p.fod_hbm_requested && !p.fod_ui && !icon_value && !access_lock && !events_lock);
+    assert(p.fod_hbm_enabled && prior == transfers);
+    sde_connector_fod_pre_kickoff(&conn);
+    assert(!p.fod_hbm_enabled && !p.fod_hbm_dirty);
+    prior = transfers;
+    k9e_fod_contact(true);
+    sde_connector_fod_snapshot(&conn, &frame);
+    sde_connector_fod_pre_kickoff(&conn);
+    assert(prior == transfers && !p.fod_hbm_requested && !p.fod_ui);
+    dsi_panel_request_fod_hbm(&p, true);
+    sde_connector_fod_snapshot(&conn, &frame);
+    k9e_fod_contact(false);
+    sde_connector_fod_pre_kickoff(&conn);
+    assert(prior == transfers && !p.fod_hbm_requested && !p.fod_hbm_enabled);
+
+    for (release_on_event = MSM_ENC_TX_COMPLETE; release_on_event <= MSM_ENC_VBLANK;
+         release_on_event++) {
+        k9e_fod_contact(true);
+        dsi_panel_request_fod_hbm(&p, true);
+        sde_connector_fod_snapshot(&conn, &frame);
+        sde_connector_fod_pre_kickoff(&conn);
+        assert(p.fod_hbm_enabled);
+        sde_connector_fod_post_kickoff(&conn, &atomic, true);
+        assert(!p.fod_ui && !icon_value && contact_release.queued && k9e_fod_released(&p));
+    }
+    release_on_event = 0;
+    /* A late worker must not revoke a new request or re-use the old frame. */
+    k9e_fod_contact(true);
+    dsi_panel_request_fod_hbm(&p, true);
+    contact_release.queued = 0;
+    contact_release_worker(&contact_release);
+    assert(p.fod_hbm_requested && !k9e_fod_released(&p));
+    sde_connector_fod_post_kickoff(&conn, &atomic, true);
+    assert(!p.fod_ui && !icon_value);
+    sde_connector_fod_snapshot(&conn, &frame);
+    sde_connector_fod_pre_kickoff(&conn);
+    sde_connector_fod_post_kickoff(&conn, &atomic, true);
+    assert(p.fod_ui && icon_value == 3);
+    k9e_fod_contact(false);
+    dsi_panel_request_fod_hbm(&p, true);
+    assert(p.fod_hbm_requested && !p.fod_ui && !icon_value);
+    contact_release.queued = 0;
+    contact_release_worker(&contact_release);
+    k9e_fod_contact(true);
+    dsi_panel_request_fod_hbm(&p, false);
+    dsi_panel_request_fod_hbm(&p, true);
+    k9e_fod_contact(false);
+    assert(!contact_release.queued && !k9e_fod_released(&p) && !contact_down);
+    k9e_fod_contact(true);
+    sde_connector_fod_snapshot(&conn, &frame);
+    sde_connector_fod_pre_kickoff(&conn);
+    sde_connector_fod_post_kickoff(&conn, &atomic, true);
+    assert(icon_value == 3);
+    switch_on_icon_off = 1;
+    dsi_panel_request_fod_hbm(&p, false);
+    assert(!switch_on_icon_off && !icon_value && contact_down);
+    dsi_panel_request_fod_hbm(&p, true);
+    sde_connector_fod_snapshot(&conn, &frame);
+    sde_connector_fod_pre_kickoff(&conn);
+    sde_connector_fod_post_kickoff(&conn, &atomic, true);
+    assert(p.fod_ui && icon_value == 3);
+    k9e_fod_contact(false);
+    contact_release.queued = 0;
+    contact_release_worker(&contact_release);
+    assert(!p.fod_hbm_requested && !p.fod_ui && !icon_value);
+    sde_connector_fod_pre_kickoff(&conn);
+    assert(!p.fod_hbm_enabled);
+
+    /* An in-flight transfer cannot be recalled. OFF uses the next frame. */
+    up_in_tx = 1;
+    k9e_fod_contact(true);
+    dsi_panel_request_fod_hbm(&p, true);
+    sde_connector_fod_snapshot(&conn, &frame);
+    sde_connector_fod_pre_kickoff(&conn);
+    up_in_tx = 0;
+    contact_release_worker(&contact_release);
+    sde_connector_fod_post_kickoff(&conn, &atomic, true);
+    assert(!p.fod_hbm_requested && p.fod_hbm_enabled && !p.fod_ui && !icon_value);
+    sde_connector_fod_pre_kickoff(&conn);
+    assert(!p.fod_hbm_enabled && !p.fod_hbm_dirty);
+    k9e_fod_contact(true);
+    k9e_forget_contact(&p, true);
+    assert(!contact_down);
+    primary = NULL;
+    k9e_fod_contact(true);
+    contact_release_worker(&contact_release);
+    assert(!contact_down && !events_lock && !access_lock);
     return 0;
 }
 """
@@ -661,14 +780,21 @@ def check_callbacks(root):
     connector = (root / "techpack/display/msm/sde/sde_connector.c").read_text()
     display = (root / "techpack/display/msm/dsi/dsi_display.c").read_text()
     code = MOCK.replace("struct dsi_panel {", alpha_declarations(root) + "struct dsi_panel {")
+    features = (root / "techpack/display/msm/mi_disp/k9e_display.c").read_text()
+    panel_h = (root / "techpack/display/msm/dsi/dsi_panel.h").read_text()
+    code += extract(panel_h, r"^static inline bool k9e_fod_released\(.*?^\}")
+    code += extract(features, r"^void k9e_update_icon\(.*?^\}")
+    code += features[features.index("static bool contact_down;"):features.index("EXPORT_SYMBOL_GPL(k9e_fod_contact)")]
+    code += extract(panel, r"^static ssize_t sysfs_fod_ui_read\(.*?^\}")
     for name in ("dsi_display_get_fps", "panel_info_show", "dynamic_fps_show",
                  "dsi_mi_display_init", "dsi_mi_display_deinit", "dsi_display_unpublish",
                  "dsi_display_get_num_of_displays", "dsi_display_get_active_displays"):
         code += extract(display, rf"^(?:static )?(?:int|ssize_t|void) {name}\(.*?^\}}")
     for name in ("update_doze", "set_doze_status", "request_doze_power", "update_cmd_reg51",
-                 "update_k9e_alpha", "set_fod_hbm", "is_fod_hbm_applied",
+                 "update_k9e_alpha", "set_fod_hbm", "expire_fod", "is_fod_hbm_applied",
+                 "withdraw_fod_ui", "drop_released_fod",
                  "request_fod_hbm", "apply_requested_fod_hbm", "set_fod_ui"):
-        code += extract(panel, rf"^(?:static )?(?:int|void) dsi_panel_{name}\(.*?^\}}")
+        code += extract(panel, rf"^(?:static )?(?:int|void|bool) dsi_panel_{name}\(.*?^\}}")
     encoder = (root / "techpack/display/msm/sde/sde_encoder.c").read_text()
     code += extract(encoder, r"^static bool sde_k9e_sync_active\(.*?^\}")
     code += extract(encoder, r"^bool sde_encoder_wait_for_k9e_frame\(.*?^\}")
