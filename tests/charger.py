@@ -54,6 +54,9 @@ def host_check(kernel, opts):
     lib = (kernel / "include/linux/soc/qcom/battery_charger.h").read_text()
     notifier = (kernel / "include/drm/mi_disp_notifier.h").read_text()
     enum = get_struct(hdr, "xm_property_id")
+    require("INIT_WORK(&bcdev->fb_notifier_work, battery_chg_fb_notifier_work);" in source and
+            "cancel_work_sync(&bcdev->fb_notifier_work);" in source and
+            "battery_chg_publish(bcdev);" in source, "display worker lifetime")
     symbols = re.findall(r"defined\((CONFIG_[0-9A-Z_]+)\)", enum)
     definitions = [f"#define {k} 1" for k in sorted(set(symbols))
                    if k + "=y" in opts]
@@ -67,16 +70,18 @@ def host_check(kernel, opts):
                                  notifier, re.MULTILINE)[0])
     definitions += re.findall(
         r"^#define\s+(?:MSG_OWNER_BC|MSG_TYPE_REQ_RESP|BC_BATTERY_STATUS_GET|"
-        r"BC_BATTERY_STATUS_SET|BC_XM_STATUS_[SG]ET|BC_WAIT_TIME_MS)\s+\w+",
+        r"BC_BATTERY_STATUS_SET|BC_XM_STATUS_[SG]ET|BC_SHIP_MODE_REQ_SET|BC_SHUTDOWN_REQ_SET|BC_WAIT_TIME_MS)\s+\w+",
         hdr, re.MULTILINE)
     values = {"XM_PROP_" + k: v for k, v in IDS.items()}
     values.update(XM_PROP_UVDM_STATE=60, XM_PROP_MAX=100,
                   BATTERY_RESISTANCE=0, BATT_RESISTANCE=22, BATT_CHG_CTRL_LIM=10,
                   BATT_CONSTANT_CURRENT=12, BATT_CAPACITY=4)
     checks = [f'_Static_assert({name} == {v}, "{name}");' for name, v in values.items()]
-    body = source[source.index("int battery_chg_write("):
+    body = source[source.index("static int battery_chg_write_locked("):
                   source.index("static int get_property_id(")]
-    for name in ("battery_chg_state_cb", "fb_notifier_callback",
+    for name in ("battery_chg_state_cb", "fb_notifier_callback", "battery_chg_fb_notifier_work",
+                 "battery_chg_publish", "battery_chg_quiesce",
+                 "battery_chg_ship_mode", "battery_chg_shutdown",
                  "get_property_id", "battery_psy_set_fcc", "battery_psy_set_charge_current",
                  "battery_psy_set_prop", "power_supply_read_temp"):
         body += re.search(r"^static (?:int|void) " + name + r"\(.*?^\}",
@@ -85,9 +90,12 @@ def host_check(kernel, opts):
     require("int rc = k8_read_server_sn(bcdev, test);" in vendor, "serial reader disconnected")
     body += re.search(r"^static int k8_read_server_sn\(.*?^\}", vendor,
                       re.MULTILINE | re.DOTALL)[0]
-    parts = [*definitions, PRELUDE, get_struct(hdr, "psy_type"),
+    parts = [*definitions, PRELUDE, get_struct(notifier, "mi_disp_id"),
+             get_struct(notifier, "mi_disp_notifier"), get_struct(hdr, "psy_type"),
              get_struct(hdr, "battery_property_id"), get_struct(lib, "battery_charger_prop"),
-             enum, get_struct(hdr, "battery_charger_req_msg"),
+             enum, get_struct(hdr, "battery_charger_req_msg"), get_struct(hdr, "ship_mode_type"),
+             get_struct(hdr, "battery_charger_ship_mode_req_msg"),
+             get_struct(hdr, "battery_charger_shutdown_req_msg"),
              get_struct(hdr, "battery_charger_resp_msg"), get_struct(hdr, "k8_pending_reply"),
              *checks, TRANSPORT, body, SCENARIOS]
     with tempfile.TemporaryDirectory(prefix="zijin-k8-") as tmp:
@@ -135,12 +143,20 @@ def check_elf(charger, flash, stock):
     syms = charger.get_section_by_name(".symtab")
     writer = symbols["battery_chg_write"]
     calls = set()
+    queue_calls = set()
     for rel in charger.get_section_by_name(".rela.text").iter_relocations():
         target = syms.get_symbol(rel["r_info_sym"])
+        if rel["r_info_type"] == 283 and target.name == "queue_work_on":
+            queue_calls.add(rel["r_offset"])
         if (rel["r_info_type"] == 283 and
                 target["st_shndx"] == writer["st_shndx"] and
                 target["st_value"] + rel["r_addend"] == writer["st_value"]):
             calls.add(rel["r_offset"])
+    callback = functions["fb_notifier_callback"]
+    start = callback["st_value"]
+    end = start + callback["st_size"]
+    require(any(start <= pos < end for pos in queue_calls) and
+            not any(start <= pos < end for pos in calls), "K8 deferred display callback")
     aliases = dict(FASTCHGMODE="fastchg_mode", QBG_VPH_PWR="vph_pwr",
                    FG1_FAST_CHARGE="fg1_fastcharge", FG_VENDOR_ID="fg_vendor")
     request = {"qti_battery_charger_get_prop": 22, "battery_psy_set_prop": 10}
@@ -224,14 +240,22 @@ struct completion { int done; };
 #define __clear_bit(k,b) ((b)[k] = false)
 enum pmic_glink_state { PMIC_GLINK_STATE_DOWN, PMIC_GLINK_STATE_UP };
 #define READ_ONCE(v) (v)
+#define U32_MAX UINT32_MAX
+#define lockdep_assert_held(p) assert(*(p))
 #define WRITE_ONCE(v,x) ((v)=(x))
 #define atomic_read(p) (*(p))
 #define atomic_set(p,v) (*(p)=(v))
 #define bitmap_zero(b,n) memset((b), 0, sizeof(b))
 #define container_of(p,t,f) ((t *)((char *)(p)-offsetof(t, f)))
-#define schedule_work(p) (++*(p))
+struct work_struct { bool pending; };
+#define schedule_work(p) ((p)->pending = true)
 #define WARN_ON(x) assert(!(x))
+#define SYS_RESTART 1
+#define SYS_HALT 2
+#define SYS_POWER_OFF 3
+#define NOTIFY_DONE 0
 #define NOTIFY_OK 1
+#define pr_emerg(...) ((void)0)
 #define pr_err_ratelimited(...) ((void)0)
 #define pr_debug(...) ((void)0)
 #define pr_err(...) ((void)0)
@@ -241,6 +265,7 @@ enum pmic_glink_state { PMIC_GLINK_STATE_DOWN, PMIC_GLINK_STATE_UP };
 #define spin_unlock_irqrestore(p,f) do { assert(f); mutex_unlock(p); } while (0)
 #define reinit_completion(p) ((p)->done = 0)
 #define complete(p) ((p)->done = 1)
+#define complete_all(p) complete(p)
 static int finish_wait(struct completion *p);
 #define wait_for_completion_timeout(p,t) finish_wait(p)
 """
@@ -252,7 +277,6 @@ enum power_supply_property {
 };
 union power_supply_propval { int intval; };
 struct notifier_block { int dummy; };
-struct mi_disp_notifier { void *data; };
 struct power_supply { void *priv; };
 struct thermal_zone_device { struct power_supply *devdata; };
 typedef int64_t ktime_t, s64;
@@ -271,10 +295,12 @@ struct battery_chg_dev {
     bool debug_battery_detected, block_tx, initialized;
     int state, rw_lock;
     bool published;
-    int curr_thermal_level, num_thermal_levels, subsys_up_work, last_temp;
+    int curr_thermal_level, num_thermal_levels, last_temp;
+    struct work_struct subsys_up_work, fb_notifier_work;
     ktime_t last_temp_time;
-    struct notifier_block fb_notifier;
-    unsigned int blank_state;
+    bool ship_mode_en;
+    struct notifier_block fb_notifier, shutdown_notifier, reboot_notifier;
+    int blank_state;
     struct completion ack;
     struct k8_pending_reply k8;
     struct battery_chg_dev *client;
@@ -288,9 +314,10 @@ enum { SUCCESS, SILENT, TRANSPORT_ERROR, DENIED, WRONG_ID, WRONG_OP, TRUNCATED,
        WRONG_OWNER, WRONG_TYPE, LINK_DROP, QUIESCE, SERIAL, PARTIAL, RESET_DURING_SN,
        RESET_BEFORE_TX, RESET_WITHOUT_REPLY, EDGE_ACK, EDGE_REJECT, EDGE_ABORT,
        EDGE_RESET, TX_TIMEOUT, RESET_TX_FAILED, UP_AFTER_RETURN, ACK_WHILE_DOWN,
-       TEMP_ACK_RESET, TEMP_NEGATIVE, TEMP_OVERFLOW, TEMP_UNDERFLOW, TEMP_INVALID };
+       TEMP_ACK_RESET, TEMP_NEGATIVE, TEMP_OVERFLOW, TEMP_UNDERFLOW, TEMP_INVALID,
+       BLANK_DURING_TX };
 static unsigned int serial_words;
-static unsigned int scenario, calls;
+static unsigned int scenario, calls, sent_blank, stopping;
 static struct battery_charger_resp_msg reply;
 static struct battery_chg_dev *waiting;
 static int finish_wait(struct completion *p)
@@ -316,9 +343,31 @@ static int finish_wait(struct completion *p)
 static int pmic_glink_write(struct battery_chg_dev *dev, void *data, int len)
 {
     struct battery_charger_req_msg *req = data;
+    const struct pmic_glink_hdr *hdr = data;
+    if (hdr->opcode == BC_SHIP_MODE_REQ_SET || hdr->opcode == BC_SHUTDOWN_REQ_SET) {
+        assert(dev->rw_lock && dev->k8.blank_stopped && !dev->k8.blank_pending);
+        assert(hdr->owner == MSG_OWNER_BC && hdr->type == MSG_TYPE_REQ_RESP);
+        if (hdr->opcode == BC_SHIP_MODE_REQ_SET) {
+            const struct battery_charger_ship_mode_req_msg *ship = data;
+            assert(len == sizeof(*ship) && ship->ship_mode_type == SHIP_MODE_PMIC);
+        } else {
+            assert(len == sizeof(struct battery_charger_shutdown_req_msg));
+        }
+        stopping = hdr->opcode;
+        complete(&dev->ack);
+        return 0;
+    }
     assert(dev->rw_lock && len == sizeof(*req));
-    if (req->hdr.opcode == BC_XM_STATUS_SET && req->property_id == XM_PROP_FB_BLANK_STATE)
-        assert(req->value == dev->blank_state);
+    if (req->hdr.opcode == BC_XM_STATUS_SET && req->property_id == XM_PROP_FB_BLANK_STATE) {
+        assert(req->value == (u32)dev->blank_state && !dev->k8.blank_pending);
+        sent_blank = req->value;
+        if (scenario == BLANK_DURING_TX) {
+            int on = MI_DISP_DPMS_ON;
+            struct mi_disp_notifier event = { .disp_id = MI_DISPLAY_PRIMARY, .data = &on };
+            assert(fb_notifier_callback(&dev->fb_notifier, MI_DISP_DPMS_EVENT, &event) == NOTIFY_OK);
+            assert(dev->fb_notifier_work.pending && dev->k8.blank_pending);
+        }
+    }
     if (scenario == RESET_BEFORE_TX || scenario == RESET_WITHOUT_REPLY ||
         scenario == RESET_TX_FAILED) {
         /* The link can cycle after request setup and before the wire send. */
@@ -384,6 +433,155 @@ static int pmic_glink_write(struct battery_chg_dev *dev, void *data, int len)
     k8_handle_reply(dev, &reply, len);
     return 0;
 }
+static void run_panel(struct battery_chg_dev *d)
+{
+    assert(d->fb_notifier_work.pending && !d->k8.lock && !d->rw_lock);
+    d->fb_notifier_work.pending = false;
+    battery_chg_fb_notifier_work(&d->fb_notifier_work);
+    assert(!d->k8.lock && !d->rw_lock);
+}
+
+static void display_checks(void)
+{
+    struct battery_chg_dev d = { .initialized = true, .state = PMIC_GLINK_STATE_UP };
+    struct psy_state *xm = &d.psy_list[PSY_TYPE_XM];
+    int blank = MI_DISP_DPMS_POWERDOWN;
+    struct mi_disp_notifier n = { .disp_id = MI_DISPLAY_PRIMARY, .data = &blank };
+    const int sleep[] = {MI_DISP_DPMS_POWERDOWN, MI_DISP_DPMS_LP1, MI_DISP_DPMS_LP2};
+    const int other[] = {MI_DISP_DPMS_STANDBY, MI_DISP_DPMS_SUSPEND, -1, 6};
+    unsigned int base = calls;
+
+    d.client = &d;
+    xm->prop_count = XM_PROP_MAX;
+    xm->opcode_set = BC_XM_STATUS_SET;
+    scenario = SUCCESS;
+#define PANEL() assert(fb_notifier_callback(&d.fb_notifier, MI_DISP_DPMS_EVENT, &n) == NOTIFY_OK)
+    PANEL();
+    assert(!d.fb_notifier_work.pending && d.k8.blank_pending && calls == base);
+    battery_chg_publish(&d);
+    run_panel(&d);
+    assert(calls == ++base && sent_blank == FB_BLANK);
+
+    blank = MI_DISP_DPMS_ON;
+    assert(fb_notifier_callback(&d.fb_notifier, MI_DISP_DPMS_EARLY_EVENT, &n) == NOTIFY_OK);
+    assert(fb_notifier_callback(&d.fb_notifier, MI_DISP_DPMS_EVENT, NULL) == NOTIFY_OK);
+    n.data = NULL;
+    PANEL();
+    n.data = &blank;
+    n.disp_id = MI_DISPLAY_SECONDARY;
+    PANEL();
+    n.disp_id = MI_DISPLAY_PRIMARY;
+    for (unsigned int i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
+        blank = other[i];
+        PANEL();
+    }
+    assert(d.blank_state == FB_BLANK && !d.fb_notifier_work.pending && calls == base);
+    for (unsigned int i = 0; i < sizeof(sleep) / sizeof(sleep[0]); i++) {
+        blank = MI_DISP_DPMS_ON;
+        d.rw_lock = 1;
+        PANEL();
+        d.rw_lock = 0;
+        assert(calls == base && d.blank_state == FB_UNBLANK);
+        run_panel(&d);
+        assert(calls == ++base && sent_blank == FB_UNBLANK);
+        blank = sleep[i];
+        PANEL();
+        assert(calls == base && d.blank_state == FB_BLANK);
+        run_panel(&d);
+        assert(calls == ++base && sent_blank == FB_BLANK);
+    }
+    /* Coalesce the newest state, even if another request held rw_lock. */
+    blank = MI_DISP_DPMS_ON;
+    PANEL();
+    blank = MI_DISP_DPMS_LP1;
+    PANEL();
+    assert(!write_property_id(&d, xm, XM_PROP_FB_BLANK_STATE, FB_UNBLANK));
+    assert(calls == ++base && sent_blank == FB_BLANK);
+    run_panel(&d);
+    assert(calls == base && !d.fb_notifier_work.pending);
+    scenario = BLANK_DURING_TX;
+    PANEL();
+    run_panel(&d);
+    assert(calls == ++base && sent_blank == FB_BLANK);
+    scenario = SUCCESS;
+    run_panel(&d);
+    assert(calls == ++base && sent_blank == FB_UNBLANK);
+
+    /* Do not retry an unconfirmed write. Only a newer event may wait. */
+    scenario = SILENT;
+    PANEL();
+    run_panel(&d);
+    assert(calls == ++base && !d.fb_notifier_work.pending && !d.k8.blank_pending);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    assert(!d.fb_notifier_work.pending);
+    blank = MI_DISP_DPMS_ON;
+    PANEL();
+    assert(!d.fb_notifier_work.pending && d.k8.blank_pending);
+    assert(k8_handle_reply(&d, &reply, sizeof(reply) - 1));
+    assert(!d.fb_notifier_work.pending);
+    assert(k8_handle_reply(&d, &reply, sizeof(reply)));
+    scenario = SUCCESS;
+    run_panel(&d);
+    assert(calls == ++base && sent_blank == FB_UNBLANK);
+
+    blank = MI_DISP_DPMS_LP2;
+    PANEL();
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_DOWN);
+    run_panel(&d);
+    assert(calls == base && d.k8.blank_pending);
+    blank = MI_DISP_DPMS_ON;
+    PANEL();
+    assert(!d.fb_notifier_work.pending);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    run_panel(&d);
+    assert(calls == ++base && sent_blank == FB_UNBLANK);
+    scenario = RESET_WITHOUT_REPLY;
+    PANEL();
+    run_panel(&d);
+    assert(calls == ++base && !d.k8.blank_pending && !d.fb_notifier_work.pending);
+    blank = MI_DISP_DPMS_POWERDOWN;
+    PANEL();
+    assert(!d.fb_notifier_work.pending);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_DOWN);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    scenario = TRANSPORT_ERROR;
+    run_panel(&d);
+    assert(calls == ++base && sent_blank == FB_BLANK && !d.fb_notifier_work.pending);
+
+    /* If ship mode is requested, it precedes ADSP shutdown at power-off. */
+    PANEL();
+    assert(battery_chg_ship_mode(&d.reboot_notifier, SYS_POWER_OFF, NULL) == NOTIFY_DONE);
+    d.ship_mode_en = true;
+    assert(battery_chg_ship_mode(&d.reboot_notifier, SYS_RESTART, NULL) == NOTIFY_DONE);
+    assert(battery_chg_shutdown(&d.shutdown_notifier, SYS_HALT, NULL) == NOTIFY_DONE);
+    assert(!stopping && d.k8.blank_pending && !d.k8.blank_stopped);
+    assert(battery_chg_ship_mode(&d.reboot_notifier, SYS_POWER_OFF, NULL) == NOTIFY_DONE);
+    assert(stopping == 0x36);
+    run_panel(&d);
+    PANEL();
+    assert(!d.fb_notifier_work.pending && calls == base);
+    assert(battery_chg_shutdown(&d.shutdown_notifier, SYS_POWER_OFF, NULL) == NOTIFY_DONE);
+    assert(stopping == 0x37);
+
+    /* A restart or teardown also cancels queued and future requests. */
+    d.k8.blank_stopped = false;
+    stopping = 0;
+    PANEL();
+    assert(battery_chg_shutdown(&d.shutdown_notifier, SYS_RESTART, NULL) == NOTIFY_DONE);
+    assert(stopping == 0x37);
+    run_panel(&d);
+    PANEL();
+    assert(!d.fb_notifier_work.pending && calls == base);
+    d.k8.blank_stopped = false;
+    PANEL();
+    battery_chg_quiesce(&d);
+    run_panel(&d);
+    PANEL();
+    assert(!d.published && !d.initialized && !d.k8.blank_pending &&
+           !d.fb_notifier_work.pending && calls == base);
+#undef PANEL
+}
+
 int main(void)
 {
     struct battery_chg_dev d = { .initialized = true, .state = PMIC_GLINK_STATE_UP };
@@ -479,12 +677,12 @@ int main(void)
     assert(write_property_id(&d, bat, BATT_CHG_CTRL_LIM, 0) == -EAGAIN);
     assert(read_property_id(&d, xm, XM_PROP_CHIP_OK) == -ETIMEDOUT);
     battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
-    assert(!d.subsys_up_work);
+    assert(!d.subsys_up_work.pending);
     assert(write_property_id(&d, bat, BATT_CHG_CTRL_LIM, 0) == -EAGAIN);
     battery_chg_state_cb(&d, PMIC_GLINK_STATE_DOWN);
-    d.published = true;
+    battery_chg_publish(&d);
     battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
-    assert(d.subsys_up_work == 1);
+    assert(d.subsys_up_work.pending);
     d.num_thermal_levels = 4;
     scenario = DENIED;
     assert(battery_psy_set_charge_current(&d, 1) == -EREMOTEIO);
@@ -516,8 +714,6 @@ int main(void)
     before = calls;
     assert(!battery_psy_set_charge_current(&d, 2) && calls == before);
     scenario = SUCCESS;
-    unsigned int blank = MI_DISP_DPMS_ON;
-    struct mi_disp_notifier notify = { .data = &blank };
     struct power_supply psy = { .priv = &d };
     const union power_supply_propval current = { .intval = 100000 };
     const enum power_supply_property fcc = POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT;
@@ -533,21 +729,8 @@ int main(void)
            d.curr_thermal_level == 2);
     struct thermal_zone_device tzd = { .devdata = &psy };
     int temp = 1;
-    const unsigned int sleep_modes[] = { MI_DISP_DPMS_POWERDOWN, MI_DISP_DPMS_LP1,
-                                         MI_DISP_DPMS_LP2 };
-    for (unsigned int i = 0; i < sizeof(sleep_modes) / sizeof(sleep_modes[0]); ++i) {
-        blank = sleep_modes[i];
-        before = calls;
-        assert(fb_notifier_callback(&d.fb_notifier, MI_DISP_DPMS_EARLY_EVENT, &notify) == NOTIFY_OK);
-        assert(calls == before && d.blank_state == FB_UNBLANK);
-        assert(fb_notifier_callback(&d.fb_notifier, MI_DISP_DPMS_EVENT, &notify) == NOTIFY_OK);
-        assert(calls == before + 1 && d.blank_state == FB_BLANK);
-        blank = MI_DISP_DPMS_ON;
-        assert(fb_notifier_callback(&d.fb_notifier, MI_DISP_DPMS_EVENT, &notify) == NOTIFY_OK);
-        assert(calls == before + 2 && d.blank_state == FB_UNBLANK);
-    }
+    display_checks();
     scenario = TRANSPORT_ERROR;
-    assert(fb_notifier_callback(&d.fb_notifier, MI_DISP_DPMS_EVENT, &notify) == NOTIFY_OK);
     assert(power_supply_read_temp(&tzd, &temp) == -EIO && temp == 1);
     scenario = TEMP_ACK_RESET;
     int ret = power_supply_read_temp(&tzd, &temp);

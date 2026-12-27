@@ -60,7 +60,12 @@
  		 * When a battery is absent, we expect -ENODEV. Don't abort;
 --- a/drivers/power/supply/qti_battery_charger.h
 +++ b/drivers/power/supply/qti_battery_charger.h
-@@ -476,6 +476,8 @@
+@@ -476,10 +476,13 @@
+ 	bool sending;
+ 	bool blank_pending;
+ 	bool blank_stopped;
++	bool capacity_armed;
+ 	u32 property_id;
  	int status;
  	int requested_level;
  	bool level_valid;
@@ -71,7 +76,88 @@
  #endif
 --- a/drivers/power/supply/qti_battery_charger.c
 +++ b/drivers/power/supply/qti_battery_charger.c
-@@ -509,6 +509,27 @@
+@@ -123,30 +123,15 @@
+ 	return rc;
+ }
+ 
+-int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
+-				int len)
+-{
+-	int rc;
+-
+-	/*
+-	 * When the subsystem goes down, it's better to return the last
+-	 * known values until it comes back up. Hence, return 0 so that
+-	 * pmic_glink_write() is not attempted until pmic glink is up.
+-	 */
+-	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
+-		pr_debug("glink state is down\n");
+-		return 0;
+-	}
+-
+-	if (bcdev->debug_battery_detected && bcdev->block_tx)
+-		return 0;
+-
+-	mutex_lock(&bcdev->rw_lock);
+-	reinit_completion(&bcdev->ack);
+-	if (!READ_ONCE(bcdev->initialized)) {
+-		mutex_unlock(&bcdev->rw_lock);
++/* Caller holds rw_lock and has reset ack before arming its receiver. */
++static int battery_chg_write_locked(struct battery_chg_dev *bcdev,
++				    void *data, int len)
++{
++	int rc;
++
++	lockdep_assert_held(&bcdev->rw_lock);
++	if (!READ_ONCE(bcdev->initialized))
+ 		return -ESHUTDOWN;
+-	}
+ 	rc = pmic_glink_write(bcdev->client, data, len);
+ 	if (!rc) {
+ 		rc = wait_for_completion_timeout(&bcdev->ack,
+@@ -160,6 +145,31 @@
+ 	}
+ 	if (!READ_ONCE(bcdev->initialized))
+ 		rc = -ESHUTDOWN;
++
++	return rc;
++}
++
++int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
++				int len)
++{
++	int rc;
++
++	/*
++	 * When the subsystem goes down, it's better to return the last
++	 * known values until it comes back up. Hence, return 0 so that
++	 * pmic_glink_write() is not attempted until pmic glink is up.
++	 */
++	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
++		pr_debug("glink state is down\n");
++		return 0;
++	}
++
++	if (bcdev->debug_battery_detected && bcdev->block_tx)
++		return 0;
++
++	mutex_lock(&bcdev->rw_lock);
++	reinit_completion(&bcdev->ack);
++	rc = battery_chg_write_locked(bcdev, data, len);
+ 	mutex_unlock(&bcdev->rw_lock);
+ 
+ 	return rc;
+@@ -224,6 +234,9 @@
+ 		k8->status = error;
+ 		complete(&k8->done);
+ 	}
++	/* Also invalidate an ACK received just before a link restart. */
++	k8->capacity_armed = false;
++	k8->capacity_raw = U32_MAX;
+ 	bcdev->last_temp_time = 0;
+ 	spin_unlock_irqrestore(&k8->lock, flags);
+ }
+@@ -621,6 +634,31 @@
  static struct power_supply_desc usb_psy_desc;
  
  #define MODEL_DEBUG_BOARD	"Debug_Board"
@@ -85,13 +171,17 @@
 +	unsigned long flags;
 +
 +	if (len != sizeof(*msg) || msg->ret_code ||
++	    msg->hdr.opcode != BC_BATTERY_STATUS_GET ||
 +	    msg->property_id != BATT_CAPACITY ||
 +	    msg->hdr.owner != MSG_OWNER_BC || msg->hdr.type != MSG_TYPE_REQ_RESP)
 +		return;
 +
 +	spin_lock_irqsave(&k8->lock, flags);
-+	k8->capacity_raw = msg->value;
-+	k8->capacity_seq++;
++	if (k8->capacity_armed) {
++		k8->capacity_armed = false;
++		k8->capacity_raw = msg->value;
++		k8->capacity_seq++;
++	}
 +	spin_unlock_irqrestore(&k8->lock, flags);
 +}
 +#endif
@@ -99,7 +189,7 @@
  static void handle_message(struct battery_chg_dev *bcdev, void *data,
  				size_t len)
  {
-@@ -544,6 +565,9 @@
+@@ -656,6 +694,9 @@
  		/* Other response should be of same type as they've u32 value */
  		if (validate_message(resp_msg, len) &&
  		    resp_msg->property_id < pst->prop_count) {
@@ -109,7 +199,7 @@
  			pst->prop[resp_msg->property_id] = resp_msg->value;
  			ack_set = true;
  		}
-@@ -1357,6 +1381,35 @@
+@@ -1471,6 +1512,65 @@
  	POWER_SUPPLY_PROP_POWER_AVG,
  };
  
@@ -119,25 +209,55 @@
 +	struct battery_chg_dev *bcdev = power_supply_get_drvdata(psy);
 +	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
 +	struct k8_pending_reply *k8 = &bcdev->k8;
++	struct battery_charger_req_msg req = {
++		.hdr.owner = MSG_OWNER_BC,
++		.hdr.type = MSG_TYPE_REQ_RESP,
++		.hdr.opcode = BC_BATTERY_STATUS_GET,
++		.property_id = BATT_CAPACITY,
++	};
 +	unsigned long flags;
 +	u32 seq;
 +	int ret;
 +
-+	spin_lock_irqsave(&k8->lock, flags);
-+	seq = k8->capacity_seq;
-+	spin_unlock_irqrestore(&k8->lock, flags);
++	if (BATT_CAPACITY >= pst->prop_count ||
++	    pst->opcode_get != BC_BATTERY_STATUS_GET)
++		return -EINVAL;
 +
-+	ret = read_property_id(bcdev, pst, BATT_CAPACITY);
-+	if (ret < 0)
-+		return ret;
-+
-+	/* The generic transport can return success without sending a request. */
++	/*
++	 * Other readers use the same untagged reply. Arm only after obtaining
++	 * exclusive access, and finish before the next reader can send.
++	 */
++	mutex_lock(&bcdev->rw_lock);
++	reinit_completion(&bcdev->ack);
 +	spin_lock_irqsave(&k8->lock, flags);
-+	if (seq == k8->capacity_seq || k8->capacity_raw > 10000)
++	if (!READ_ONCE(bcdev->initialized)) {
++		ret = -ESHUTDOWN;
++		goto out;
++	}
++	if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP ||
++	    (bcdev->debug_battery_detected && bcdev->block_tx)) {
 +		ret = -ENODATA;
-+	else
-+		ret = k8->capacity_raw;
++		goto out;
++	}
++	seq = k8->capacity_seq;
++	k8->capacity_armed = true;
 +	spin_unlock_irqrestore(&k8->lock, flags);
++
++	ret = battery_chg_write_locked(bcdev, &req, sizeof(req));
++	spin_lock_irqsave(&k8->lock, flags);
++	k8->capacity_armed = false;
++	if (ret > 0)
++		ret = -EIO;
++	if (!ret) {
++		if (seq == k8->capacity_seq || k8->capacity_raw > 10000 ||
++		    atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
++			ret = -ENODATA;
++		else
++			ret = k8->capacity_raw;
++	}
++out:
++	spin_unlock_irqrestore(&k8->lock, flags);
++	mutex_unlock(&bcdev->rw_lock);
 +	return ret;
 +}
 +#endif
@@ -145,7 +265,7 @@
  static const struct power_supply_desc batt_psy_desc = {
  	.name			= "battery",
  #if defined(CONFIG_BQ_FUEL_GAUGE)
-@@ -1366,6 +1419,9 @@
+@@ -1480,6 +1580,9 @@
  	.properties		= battery_props,
  	.num_properties		= ARRAY_SIZE(battery_props),
  	.get_property		= battery_psy_get_prop,
