@@ -69,7 +69,7 @@ jobs:
           for change in posix-timer-rcu forced-poweroff display-thermal thermal-notify embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 \
                         panel panel-esd panel-alpha display-feature panel-icon panel-aod fod-session fod-contact \
-                        charger charger-display charger-auth hyperos-io media reclaim-pages camera-reclaim mi-reclaim; do
+                        charger charger-display charger-auth hyperos-io media reclaim-pages camera-reclaim mi-reclaim binder-freeze; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 -B tests/posix_timer.py kernel
@@ -78,6 +78,7 @@ jobs:
           python3 -B tests/reclaim_pages.py kernel
           python3 -B tests/camera_reclaim.py kernel
           python3 -B tests/mi_reclaim.py kernel
+          python3 -B tests/binder_freeze.py kernel
           python3 tests/display_thermal.py kernel
           python3 -B tests/touch_lifecycle.py kernel
           python3 -B tests/touch_modes.py kernel
@@ -204,6 +205,8 @@ jobs:
             grep -E " [Tt] ${sym}$" "$RUNNER_TEMP/zijin-defined"
           done
           grep -E ' [Tt] mi_reclaim_worker([$][[:xdigit:]]+)?$' "$RUNNER_TEMP/zijin-defined"
+          llvm-nm --defined-only out/drivers/android/binder.o > "$RUNNER_TEMP/binder-defined"
+          grep -E ' [DdBb] binder_freeze_lock([$][[:xdigit:]]+)?$' "$RUNNER_TEMP/binder-defined"
           test -s out/block/blk-wbt.o
           test -s out/kernel/delayacct.o
           test -s out/net/netfilter/xt_connbytes.o

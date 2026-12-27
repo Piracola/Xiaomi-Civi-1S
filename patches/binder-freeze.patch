@@ -1,0 +1,492 @@
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -1708,7 +1708,8 @@
+ 		if (target_proc->outstanding_txns < 0)
+ 			pr_warn("%s: Unexpected outstanding_txns %d\n",
+ 				__func__, target_proc->outstanding_txns);
+-		if (!target_proc->outstanding_txns && target_proc->is_frozen)
++		if (!target_proc->outstanding_txns &&
++		    (target_proc->is_frozen || proc_wrapper(target_proc)->freeze_pending))
+ 			wake_up_interruptible_all(&target_proc->freeze_wait);
+ 		if (t->buffer)
+ 			t->buffer->transaction = NULL;
+@@ -2883,6 +2884,7 @@
+ 	struct binder_node *node = t->buffer->target_node;
+ 	bool oneway = !!(t->flags & TF_ONE_WAY);
+ 	bool pending_async = false;
++	bool frozen;
+ 	struct binder_transaction *t_outdated = NULL;
+ 
+ 	BUG_ON(!node);
+@@ -2898,16 +2900,20 @@
+ 	}
+ 
+ 	binder_inner_proc_lock(proc);
+-	if (proc->is_frozen) {
++	/* Reject new sync calls during drain, but only a committed freeze
++	 * may coalesce queued one-way transactions or notify observers.
++	 */
++	frozen = proc->is_frozen || proc_wrapper(proc)->freeze_pending;
++	if (frozen) {
+ 		proc->sync_recv |= !oneway;
+ 		proc->async_recv |= oneway;
+ 	}
+ 
+-	if ((proc->is_frozen && !oneway) || proc->is_dead ||
++	if ((frozen && !oneway) || proc->is_dead ||
+ 			(thread && thread->is_dead)) {
+ 		binder_inner_proc_unlock(proc);
+ 		binder_node_unlock(node);
+-		return proc->is_frozen ? BR_FROZEN_REPLY : BR_DEAD_REPLY;
++		return frozen ? BR_FROZEN_REPLY : BR_DEAD_REPLY;
+ 	}
+ 
+ 	if (!thread && !pending_async)
+@@ -5290,6 +5296,9 @@
+ 
+ 		if (t->to_thread == thread) {
+ 			thread->proc->outstanding_txns--;
++			if (!proc->outstanding_txns &&
++			    (proc->is_frozen || proc_wrapper(proc)->freeze_pending))
++				wake_up_interruptible_all(&proc->freeze_wait);
+ 			t->to_proc = NULL;
+ 			t->to_thread = NULL;
+ 			if (t->buffer) {
+@@ -5560,6 +5569,10 @@
+ 	struct binder_ref *ref;
+ 
+ 	binder_inner_proc_lock(proc);
++	if (proc->is_dead) {
++		binder_inner_proc_unlock(proc);
++		return;
++	}
+ 	for (n = rb_first(&proc->nodes); n; n = rb_next(n)) {
+ 		struct binder_node *node;
+ 
+@@ -5569,6 +5582,12 @@
+ 		if (prev)
+ 			binder_put_node(prev);
+ 		binder_node_lock(node);
++		/* A temporary reference pins the node, not its owner. */
++		if (node->proc != proc) {
++			binder_node_unlock(node);
++			binder_put_node(node);
++			return;
++		}
+ 		hlist_for_each_entry(ref, &node->refs, node_entry) {
+ 			/*
+ 			 * Need the node lock to synchronize
+@@ -5576,8 +5595,10 @@
+ 			 * inner lock to synchronize with queued
+ 			 * freeze notifications.
+ 			 */
++			if (!ref->freeze)
++				continue;
+ 			binder_inner_proc_lock(ref->proc);
+-			if (!ref->freeze) {
++			if (ref->proc->is_dead) {
+ 				binder_inner_proc_unlock(ref->proc);
+ 				continue;
+ 			}
+@@ -5604,59 +5625,170 @@
+ 		binder_put_node(prev);
+ }
+ 
++/*
++ * The stock platform grants these two ioctls only to system_server on
++ * /dev/binder. Keep that SELinux policy and also require the caller's
++ * system uid and initial namespace kill capability, even on a passed fd.
++ */
++static bool binder_freeze_allowed(struct binder_proc *proc)
++{
++	return proc->tsk == current->group_leader &&
++	       !strcmp(proc->context->name, "binder") &&
++	       task_active_pid_ns(current) == &init_pid_ns &&
++	       uid_eq(current_euid(), KUIDT_INIT(1000)) && capable(CAP_KILL);
++}
++
++struct binder_freeze_target {
++	struct binder_proc *proc;
++	bool changed;
++};
++
++/*
++ * Serialize only the two control ioctls. No transaction, open or teardown
++ * waits for this mutex. Never sleep for transaction completion under the
++ * process list mutex, or nest two process inner locks.
++ */
++static DEFINE_MUTEX(binder_freeze_lock);
++
++static bool binder_group_alive(struct task_struct *task)
++{
++	return pid_alive(task) && atomic_read(&task->signal->live);
++}
++
++static int binder_freeze_wait(struct binder_freeze_target *targets,
++			      size_t count, unsigned int timeout_ms)
++{
++	unsigned long until = jiffies + msecs_to_jiffies(timeout_ms);
++	unsigned long now;
++	struct binder_proc *proc;
++	size_t i;
++	long left;
++
++	for (i = 0; i < count; i++) {
++		proc = targets[i].proc;
++		now = jiffies;
++		if (!time_before(now, until))
++			break;
++		left = wait_event_interruptible_timeout(proc->freeze_wait,
++				!READ_ONCE(proc->outstanding_txns) ||
++				READ_ONCE(proc->is_dead), until - now);
++		if (left < 0)
++			return left;
++		if (!left || READ_ONCE(proc->is_dead))
++			break;
++	}
++	/* Always check transaction stacks and membership again at commit. */
++	return 0;
++}
++
++/* binder_procs_lock protects the list and insertion order across this pass. */
++static int binder_freeze_validate(struct task_struct *task,
++				  struct binder_freeze_target *targets,
++				  size_t count)
++{
++	struct binder_proc *proc;
++	size_t i = 0;
++	bool busy;
++
++	hlist_for_each_entry(proc, &binder_procs, proc_node) {
++		if (proc->tsk != task)
++			continue;
++		if (i == count || proc != targets[i++].proc)
++			return -EAGAIN;
++		binder_inner_proc_lock(proc);
++		busy = proc->is_dead || binder_txns_pending_ilocked(proc);
++		binder_inner_proc_unlock(proc);
++		if (busy)
++			return -EAGAIN;
++	}
++	return i == count && binder_group_alive(task) ? 0 : -EAGAIN;
++}
++
+ static int binder_ioctl_freeze(struct binder_freeze_info *info,
+-			       struct binder_proc *target_proc)
+-{
++			       struct task_struct *task)
++{
++	struct binder_freeze_target *targets;
++	struct binder_proc *proc;
++	size_t count = 0, i = 0;
+ 	int ret = 0;
+ 
+-	if (!info->enable) {
+-		binder_inner_proc_lock(target_proc);
+-		target_proc->sync_recv = false;
+-		target_proc->async_recv = false;
+-		target_proc->is_frozen = false;
+-		binder_inner_proc_unlock(target_proc);
+-		binder_add_freeze_work(target_proc, false);
+-		return 0;
++	/* Stock requests use 10 or 100 ms. Bound the entire group's wait. */
++	if (info->enable > 1 || (info->enable && info->timeout_ms > 1000))
++		return -EINVAL;
++
++	mutex_lock(&binder_procs_lock);
++	hlist_for_each_entry(proc, &binder_procs, proc_node) {
++		if (proc->tsk == task)
++			count++;
++	}
++	if (!count) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++	targets = kcalloc(count, sizeof(*targets), GFP_KERNEL);
++	if (!targets) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++
++	hlist_for_each_entry(proc, &binder_procs, proc_node) {
++		if (proc->tsk != task)
++			continue;
++		binder_inner_proc_lock(proc);
++		proc->tmp_ref++;
++		targets[i].proc = proc;
++		targets[i].changed = proc->is_frozen != info->enable;
++		if (info->enable && !proc->is_frozen)
++			proc_wrapper(proc)->freeze_pending = true;
++		binder_inner_proc_unlock(proc);
++		i++;
++	}
++
++	if (info->enable) {
++		if (info->timeout_ms) {
++			mutex_unlock(&binder_procs_lock);
++			ret = binder_freeze_wait(targets, count, info->timeout_ms);
++			mutex_lock(&binder_procs_lock);
++		}
++		if (!ret)
++			ret = binder_freeze_validate(task, targets, count);
+ 	}
+ 
+ 	/*
+-	 * Freezing the target. Prevent new transactions by
+-	 * setting frozen state. If timeout specified, wait
+-	 * for transactions to drain.
++	 * No notification can expose a tentative freeze. On failure only
++	 * discard receive bits for previously thawed contexts. On repeat
++	 * requests keep all activity observed since the original freeze.
+ 	 */
+-	binder_inner_proc_lock(target_proc);
+-	target_proc->sync_recv = false;
+-	target_proc->async_recv = false;
+-	target_proc->is_frozen = true;
+-	binder_inner_proc_unlock(target_proc);
+-
+-	if (info->timeout_ms > 0)
+-		ret = wait_event_interruptible_timeout(
+-			target_proc->freeze_wait,
+-			(!target_proc->outstanding_txns),
+-			msecs_to_jiffies(info->timeout_ms));
+-
+-	/* Check pending transactions that wait for reply */
+-	if (ret >= 0) {
+-		binder_inner_proc_lock(target_proc);
+-		if (binder_txns_pending_ilocked(target_proc))
+-			ret = -EAGAIN;
+-		binder_inner_proc_unlock(target_proc);
+-	}
+-
+-	if (ret < 0) {
+-		binder_inner_proc_lock(target_proc);
+-		target_proc->is_frozen = false;
+-		binder_inner_proc_unlock(target_proc);
+-	} else {
+-		binder_add_freeze_work(target_proc, true);
+-	}
+-
++	for (i = 0; i < count; i++) {
++		proc = targets[i].proc;
++		binder_inner_proc_lock(proc);
++		if (!ret)
++			proc->is_frozen = info->enable;
++		proc_wrapper(proc)->freeze_pending = false;
++		if (!proc->is_frozen) {
++			proc->sync_recv = false;
++			proc->async_recv = false;
++		}
++		binder_inner_proc_unlock(proc);
++	}
++	mutex_unlock(&binder_procs_lock);
++	for (i = 0; i < count; i++) {
++		proc = targets[i].proc;
++		if (!ret && targets[i].changed)
++			binder_add_freeze_work(proc, info->enable);
++		binder_proc_dec_tmpref(proc);
++	}
++	kfree(targets);
+ 	return ret;
++
++unlock:
++	mutex_unlock(&binder_procs_lock);
++	return ret;
+ }
+ 
+ static int binder_ioctl_get_freezer_info(
+-				struct binder_frozen_status_info *info)
++				struct binder_frozen_status_info *info,
++				struct task_struct *task)
+ {
+ 	struct binder_proc *target_proc;
+ 	bool found = false;
+@@ -5667,7 +5799,7 @@
+ 
+ 	mutex_lock(&binder_procs_lock);
+ 	hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+-		if (target_proc->pid == info->pid) {
++		if (target_proc->tsk == task) {
+ 			found = true;
+ 			binder_inner_proc_lock(target_proc);
+ 			txns_pending = binder_txns_pending_ilocked(target_proc);
+@@ -5803,86 +5935,61 @@
+ 		}
+ 		break;
+ 	}
+-#if 0
+-	case BINDER_FREEZE: {
++	case BINDER_FREEZE:
++	case BINDER_GET_FROZEN_INFO: {
++		struct binder_frozen_status_info status;
+ 		struct binder_freeze_info info;
+-		struct binder_proc **target_procs = NULL, *target_proc;
+-		int target_procs_count = 0, i = 0;
+-
+-		ret = 0;
+-
+-		if (copy_from_user(&info, ubuf, sizeof(info))) {
++		struct task_struct *task;
++		u32 pid;
++
++		if (!binder_freeze_allowed(proc)) {
++			ret = -EPERM;
++			goto err;
++		}
++
++		if (cmd == BINDER_FREEZE) {
++			if (copy_from_user(&info, ubuf, sizeof(info))) {
++				ret = -EFAULT;
++				goto err;
++			}
++			pid = info.pid;
++		} else {
++			if (copy_from_user(&status, ubuf, sizeof(status))) {
++				ret = -EFAULT;
++				goto err;
++			}
++			pid = status.pid;
++		}
++
++		/* Pin identity before waiting, never match a recycled number. */
++		if (!pid || pid > PID_MAX_LIMIT) {
++			ret = -EINVAL;
++			goto err;
++		}
++		task = find_get_task_by_vpid(pid);
++		if (!task) {
++			ret = -EINVAL;
++			goto err;
++		}
++		mutex_lock(&binder_freeze_lock);
++		if (!binder_group_alive(task))
++			ret = -EINVAL;
++		else if (cmd == BINDER_FREEZE)
++			ret = binder_ioctl_freeze(&info, task);
++		else
++			ret = binder_ioctl_get_freezer_info(&status, task);
++		mutex_unlock(&binder_freeze_lock);
++		put_task_struct(task);
++		if (ret)
++			goto err;
++
++		if (cmd == BINDER_GET_FROZEN_INFO &&
++		    copy_to_user(ubuf, &status, sizeof(status))) {
+ 			ret = -EFAULT;
+ 			goto err;
+ 		}
+-
+-		mutex_lock(&binder_procs_lock);
+-		hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+-			if (target_proc->pid == info.pid)
+-				target_procs_count++;
+-		}
+-
+-		if (target_procs_count == 0) {
+-			mutex_unlock(&binder_procs_lock);
+-			ret = -EINVAL;
+-			goto err;
+-		}
+-
+-		target_procs = kcalloc(target_procs_count,
+-				       sizeof(struct binder_proc *),
+-				       GFP_KERNEL);
+-
+-		if (!target_procs) {
+-			mutex_unlock(&binder_procs_lock);
+-			ret = -ENOMEM;
+-			goto err;
+-		}
+-
+-		hlist_for_each_entry(target_proc, &binder_procs, proc_node) {
+-			if (target_proc->pid != info.pid)
+-				continue;
+-
+-			binder_inner_proc_lock(target_proc);
+-			target_proc->tmp_ref++;
+-			binder_inner_proc_unlock(target_proc);
+-
+-			target_procs[i++] = target_proc;
+-		}
+-		mutex_unlock(&binder_procs_lock);
+-
+-		for (i = 0; i < target_procs_count; i++) {
+-			if (ret >= 0)
+-				ret = binder_ioctl_freeze(&info,
+-							  target_procs[i]);
+-
+-			binder_proc_dec_tmpref(target_procs[i]);
+-		}
+-
+-		kfree(target_procs);
+-
+-		if (ret < 0)
+-			goto err;
+ 		break;
+ 	}
+-	case BINDER_GET_FROZEN_INFO: {
+-		struct binder_frozen_status_info info;
+-
+-		if (copy_from_user(&info, ubuf, sizeof(info))) {
+-			ret = -EFAULT;
+-			goto err;
+-		}
+-
+-		ret = binder_ioctl_get_freezer_info(&info);
+-		if (ret < 0)
+-			goto err;
+-
+-		if (copy_to_user(ubuf, &info, sizeof(info))) {
+-			ret = -EFAULT;
+-			goto err;
+-		}
+-		break;
+-	}
+-#endif
+ 	case BINDER_ENABLE_ONEWAY_SPAM_DETECTION: {
+ 		uint32_t enable;
+ 
+@@ -6035,7 +6142,13 @@
+ 
+ 	mutex_lock(&binder_procs_lock);
+ 	hlist_for_each_entry(itr, &binder_procs, proc_node) {
+-		if (itr->pid == proc->pid) {
++		if (itr->tsk == proc->tsk) {
++			/* An open during drain invalidates that snapshot. After
++			 * commit a new context inherits the committed state.
++			 */
++			binder_inner_proc_lock(itr);
++			proc->is_frozen = itr->is_frozen;
++			binder_inner_proc_unlock(itr);
+ 			existing_pid = true;
+ 			break;
+ 		}
+@@ -6226,6 +6339,8 @@
+ 
+ 	proc->is_dead = true;
+ 	proc->is_frozen = false;
++	proc_wrapper(proc)->freeze_pending = false;
++	wake_up_interruptible_all(&proc->freeze_wait);
+ 	proc->sync_recv = false;
+ 	proc->async_recv = false;
+ 	threads = 0;
+diff --git a/drivers/android/binder_internal.h b/drivers/android/binder_internal.h
+--- a/drivers/android/binder_internal.h
++++ b/drivers/android/binder_internal.h
+@@ -506,6 +506,7 @@
+  * @cred                  struct cred associated with the `struct file`
+  *                        in binder_open()
+  *                        (invariant after initialized)
++ * @freeze_pending:       draining for a group freeze (protected by @inner_lock)
+  * @delivered_freeze:     list of delivered freeze notification
+  *                        (protected by @inner_lock)
+  *
+@@ -516,6 +517,7 @@
+ 	struct binder_proc proc;
+ 	const struct cred *cred;
+ 	struct list_head delivered_freeze;
++	bool freeze_pending;
+ };
+ 
+ static inline const struct cred *binder_get_cred(struct binder_proc *proc)
