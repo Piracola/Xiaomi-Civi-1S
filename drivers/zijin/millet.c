@@ -10,10 +10,12 @@
 #include <linux/filter.h>
 #include <linux/freezer.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
 #include <linux/pid_namespace.h>
 #include <linux/security.h>
+#include <linux/workqueue.h>
 #include <linux/zijin_millet.h>
 #include <net/netlink.h>
 #include <net/sock.h>
@@ -27,6 +29,10 @@ static struct sock *millet_server;
 static DEFINE_SPINLOCK(millet_lock);
 static struct sock *peers[MILLET_PKG + 1];
 static bool acknowledged[MILLET_PKG + 1];
+static bool ack_inflight[MILLET_PKG + 1];
+static bool retry_pending[MILLET_PKG + 1];
+static void millet_retry_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(millet_retry, millet_retry_work);
 static bool handshake_pending;
 static u64 handshake_seq;
 static u64 registration_seq;
@@ -84,6 +90,7 @@ static bool millet_sender(struct sk_buff *skb, bool monitor)
 
 static void reset_controller(void)
 {
+	retry_pending[MILLET_CONTROL] = false;
 	handshake_pending = false;
 	handshake_seq++;
 	memset(watched, 0, sizeof(watched));
@@ -110,6 +117,8 @@ static bool claim_peer(unsigned int role, struct sock *src, struct sock **old)
 	sock_hold(src);
 	*old = peers[role];
 	acknowledged[role] = role == MILLET_CONTROL;
+	ack_inflight[role] = false;
+	retry_pending[role] = false;
 	WRITE_ONCE(peers[role], src);
 	return true;
 }
@@ -136,6 +145,8 @@ static int millet_release(struct notifier_block *nb, unsigned long event,
 		drop[count++] = peers[i];
 		WRITE_ONCE(peers[i], NULL);
 		acknowledged[i] = false;
+		ack_inflight[i] = false;
+		retry_pending[i] = false;
 		if (i == MILLET_CONTROL)
 			reset_controller();
 	}
@@ -241,10 +252,20 @@ static void millet_watch(const struct millet_request *req)
 	}
 }
 
+/* Only transient failures get a delayed attempt. Keep no socket reference
+ * across the delay. Release and replacement invalidate the role's request.
+ */
+static void millet_defer(u32 role, int error)
+{
+	retry_pending[role] = error == -ENOMEM || error == -EAGAIN;
+	if (retry_pending[role])
+		schedule_delayed_work(&millet_retry, msecs_to_jiffies(100));
+}
+
 /* Greeze can request its first loop before the last monitor starts.
  * A monitor becomes visible only after its registration reply is queued.
  */
-static void millet_complete_loop(struct sock *registered, u32 role)
+static void millet_complete_loop(struct sock *registered, u32 role, bool delayed)
 {
 	struct millet_report out = {};
 	u64 sequence;
@@ -255,7 +276,13 @@ static void millet_complete_loop(struct sock *registered, u32 role)
 	out.monitor = MILLET_SIG;
 	out.type = MILLET_EVENT;
 	spin_lock_irqsave(&millet_lock, flags);
-	if (registered && registered == peers[role]) {
+	if ((delayed && !retry_pending[MILLET_CONTROL]) ||
+	    (registered && registered != peers[role]))
+		goto unlock;
+	retry_pending[MILLET_CONTROL] = false;
+	if (registered) {
+		ack_inflight[role] = false;
+		retry_pending[role] = false;
 		acknowledged[role] = true;
 		registration_seq++;
 	}
@@ -283,20 +310,87 @@ static void millet_complete_loop(struct sock *registered, u32 role)
 		if (handshake_seq != sequence || !peer_live(MILLET_CONTROL))
 			break;
 		handshake_pending = true;
-		if (retried || registrations == registration_seq)
+		if (retried || registrations == registration_seq) {
+			if (!delayed)
+				millet_defer(MILLET_CONTROL, ret);
 			break;
+		}
 		retried = true;
 	}
+unlock:
 	spin_unlock_irqrestore(&millet_lock, flags);
+}
+
+/* A second request during a send is satisfied by the same successful ACK.
+ * If it fails, keep the new request eligible for its own delayed attempt.
+ */
+static struct sock *millet_begin_ack(u32 role)
+{
+	if (ack_inflight[role]) {
+		retry_pending[role] = true;
+		return NULL;
+	}
+	ack_inflight[role] = true;
+	retry_pending[role] = false;
+	return peers[role];
+}
+
+static void millet_ack(struct sock *sk, u32 role, bool delayed)
+{
+	struct millet_report out = {};
+	unsigned long flags;
+	int ret;
+
+	out.owner = out.monitor = role;
+	out.type = MILLET_REGISTER;
+	ret = millet_send(sk, &out);
+	if (!ret) {
+		millet_complete_loop(sk, role, false);
+		return;
+	}
+	spin_lock_irqsave(&millet_lock, flags);
+	if (peers[role] == sk) {
+		ack_inflight[role] = false;
+		if ((!delayed || retry_pending[role]) && !acknowledged[role] &&
+		    !sock_flag(sk, SOCK_DEAD))
+			millet_defer(role, ret);
+		else
+			retry_pending[role] = false;
+	}
+	spin_unlock_irqrestore(&millet_lock, flags);
+}
+
+static void millet_retry_work(struct work_struct *work)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	millet_complete_loop(NULL, MILLET_CONTROL, true);
+	for (i = 1; i < ARRAY_SIZE(peers); i++) {
+		struct sock *sk = NULL;
+
+		spin_lock_irqsave(&millet_lock, flags);
+		if (retry_pending[i] && !ack_inflight[i] && peers[i] &&
+		    !sock_flag(peers[i], SOCK_DEAD)) {
+			sk = millet_begin_ack(i);
+			sock_hold(sk);
+		}
+		spin_unlock_irqrestore(&millet_lock, flags);
+		if (sk) {
+			millet_ack(sk, i, true);
+			sock_put(sk);
+		}
+	}
 }
 
 static void millet_input(struct sk_buff *skb)
 {
 	struct millet_request req;
-	struct millet_report out = {};
+	struct sock *retry[ARRAY_SIZE(peers)] = {};
 	struct sock *receiver = NULL, *old = NULL;
 	struct sock *src = NETLINK_CB(skb).sk;
 	unsigned long flags;
+	unsigned int i;
 	bool monitor;
 	u32 role;
 
@@ -315,7 +409,7 @@ static void millet_input(struct sk_buff *skb)
 	spin_lock_irqsave(&millet_lock, flags);
 	if (claim_peer(role, src, &old)) {
 		if (monitor) {
-			receiver = src;
+			receiver = millet_begin_ack(role);
 		} else if (req.owner == MILLET_QUERY) {
 			if (peer_live(MILLET_BINDER))
 				receiver = peers[MILLET_BINDER];
@@ -323,8 +417,18 @@ static void millet_input(struct sk_buff *skb)
 			millet_watch(&req);
 		} else {
 			handshake_seq++;
+			retry_pending[MILLET_CONTROL] = false;
 			handshake_pending = true;
 			receiver = src;
+			/* Stock monitors wait in recvmsg() without re-registering. */
+			for (i = 1; i < ARRAY_SIZE(peers); i++) {
+				if (!peers[i] || acknowledged[i] ||
+				    sock_flag(peers[i], SOCK_DEAD))
+					continue;
+				retry[i] = millet_begin_ack(i);
+				if (retry[i])
+					sock_hold(retry[i]);
+			}
 		}
 		if (receiver)
 			sock_hold(receiver);
@@ -338,12 +442,15 @@ static void millet_input(struct sk_buff *skb)
 	if (req.owner == MILLET_QUERY) {
 		zijin_millet_query(req.value, receiver);
 	} else if (monitor) {
-		out.owner = out.monitor = role;
-		out.type = MILLET_REGISTER;
-		if (!millet_send(receiver, &out))
-			millet_complete_loop(receiver, role);
+		millet_ack(receiver, role, false);
 	} else {
-		millet_complete_loop(NULL, MILLET_CONTROL);
+		millet_complete_loop(NULL, MILLET_CONTROL, false);
+		for (i = 1; i < ARRAY_SIZE(retry); i++) {
+			if (!retry[i])
+				continue;
+			millet_ack(retry[i], i, false);
+			sock_put(retry[i]);
+		}
 	}
 	sock_put(receiver);
 }

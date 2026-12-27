@@ -102,6 +102,13 @@ static int security_secid_to_secctx(u32 sid, char **ctx, u32 *len) {
 #define net_eq(a,b) ((a) == (b))
 #define sock_flag(s,f) ((s)->dead)
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof(*(a)))
+struct work_struct { void (*fn)(struct work_struct *); bool pending; };
+#define DECLARE_DELAYED_WORK(w, f) struct work_struct w = {.fn = f}
+#define msecs_to_jiffies(t) (t)
+static void schedule_delayed_work(struct work_struct *w, unsigned delay) {
+    assert(delay > 0);
+    w->pending = true;
+}
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x) = (v))
 #define DEFINE_SPINLOCK(l) int l
@@ -114,6 +121,7 @@ static void ktime_get_ts64(struct timespec64 *t) { *t = (struct timespec64){12, 
 /* Follow the 5.4 nonblocking attach contract. An error consumes both references. */
 static enum { OK, NOMEM, NOHDR, FILTER, TRUNCATE, FULL, ORPHAN } fault;
 static void (*on_full)(void);
+static unsigned full_attempts;
 static struct sk_buff outgoing, *queued;
 static struct sk_buff *nlmsg_new(size_t n, int flags) {
     assert(!queued && n == 144 && flags == GFP_ATOMIC);
@@ -139,6 +147,7 @@ static void netlink_detachskb(struct sock *sk, struct sk_buff *s) {
 static int netlink_attachskb(struct sock *sk, struct sk_buff *s, long *timeout, struct sock *from) {
     assert(!*timeout && from);
     if (fault == FULL) {
+        full_attempts++;
         netlink_detachskb(sk, s);
         if (on_full) on_full();
         return -EAGAIN;
@@ -158,11 +167,21 @@ static struct sock server;
 static struct millet_report last;
 static struct sock *recipient;
 static unsigned sent, loops;
+static void tick(void) {
+    assert(!millet_lock && millet_retry.pending);
+    millet_retry.pending = false;
+    millet_retry.fn(&millet_retry);
+    assert(!millet_lock && !queued);
+}
 
 static int netlink_sendskb(struct sock *sk, struct sk_buff *s) {
     assert(!millet_lock && !sk->dead && sk->refs >= 3);
     assert(s->len == 160 && s->hdr.nlmsg_len == 160);
     last = s->reply;
+    if (last.type == MILLET_REGISTER) {
+        assert(last.owner == 1 || last.owner == 2 || last.owner == 5);
+        assert(last.monitor == last.owner && sk == peers[last.owner]);
+    }
     assert(last.src == 0x12341234 && last.dst == 0xabcddcba);
     assert(!last.reserved && !last.pad && last.sec == 12 && last.nsec == 34);
     if (last.owner == 6) {
@@ -219,6 +238,9 @@ static void start(void) {
 }
 static void finish(void) {
     retire(&sig); retire(&binder); retire(&pkg); retire(&ctl);
+    unsigned before = sent;
+    if (millet_retry.pending) tick();
+    assert(sent == before && !millet_retry.pending);
     for (unsigned i = 0; i < ARRAY_SIZE(peers); ++i) assert(!peers[i]);
     assert(!queued && !watch_count && !handshake_pending);
 }
@@ -356,6 +378,163 @@ static void failures(void) {
     finish();
 }
 
+static void queue_drained(void) {
+    on_full = NULL;
+    fault = OK;
+}
+static void loop_during_ack(void) {
+    queue_drained();
+    request(&ctl, 6, 3, 0, 0);
+    assert(sent == 2 && !loops);
+}
+static void rebind_during_ack(void) {
+    queue_drained();
+    sig.sk.dead = true;
+    init_client(&replacement, sig.pid, true);
+    request(&replacement, 1, 1, 0, 0);
+}
+/* The stock monitors send one registration, then block in recvmsg(). */
+static void missed_ack(void) {
+    start();
+    fault = NOMEM;
+    request(&sig, 1, 1, 0, 0);
+    request(&binder, 2, 1, 0, 0);
+    request(&pkg, 5, 1, 0, 0);
+    fault = OK;
+    request(&ctl, 3, 3, 10007, 0);
+    request(&ctl, 5, 3, 3, 0);
+    struct sk_buff bad = input(&ctl, 6, 3, 0, 0);
+    active.sid = 3;
+    millet_input(&bad);
+    assert(!sent && !handshake_pending);
+    full_attempts = 0;
+    fault = FULL;
+    request(&ctl, 6, 3, 0, 0);
+    assert(full_attempts == 3 && !sent && handshake_pending);
+    fault = OK;
+    request(&ctl, 6, 3, 0, 0);
+    assert(sent == 4 && loops == 1 && !handshake_pending);
+    request(&ctl, 6, 3, 0, 0);
+    assert(sent == 5 && loops == 2);
+    finish();
+
+    void (*const actions[])(void) = {queue_drained, loop_during_ack, rebind_during_ack};
+    for (unsigned i = 0; i < ARRAY_SIZE(actions); i++) {
+        start();
+        request(&binder, 2, 1, 0, 0);
+        request(&pkg, 5, 1, 0, 0);
+        if (actions[i] != loop_during_ack)
+            request(&ctl, 6, 3, 0, 0);
+        on_full = actions[i];
+        fault = FULL;
+        request(&sig, 1, 1, 0, 0);
+        if (actions[i] != rebind_during_ack) {
+            assert(sent == 2 && !loops);
+            tick();
+        }
+        assert(!on_full && sent == 4 && loops == 1 && !handshake_pending);
+        if (actions[i] == rebind_during_ack) {
+            assert(recipient == &replacement.sk && sig.sk.refs == 1);
+            retire(&replacement);
+        } else {
+            assert(recipient == &sig.sk);
+        }
+        finish();
+    }
+}
+
+static void renew_during_retry(void) {
+    on_full = NULL;
+    request(&sig, 1, 1, 0, 0);
+    request(&ctl, 6, 3, 0, 0);
+}
+static void restart_during_retry(void) {
+    on_full = NULL;
+    retire(&ctl);
+    init_client(&ctl, 101, false);
+    request(&ctl, 6, 3, 0, 0);
+}
+static void replace_during_retry(void) {
+    on_full = NULL;
+    sig.sk.dead = true;
+    init_client(&replacement, sig.pid, true);
+    fault = NOMEM;
+    request(&replacement, 1, 1, 0, 0);
+}
+static void deferred(void) {
+    void (*const actions[])(void) = {NULL, renew_during_retry, restart_during_retry};
+    for (unsigned i = 0; i < ARRAY_SIZE(actions); ++i) {
+        start();
+        request(&binder, 2, 1, 0, 0);
+        request(&pkg, 5, 1, 0, 0);
+        fault = NOMEM;
+        request(&sig, 1, 1, 0, 0);
+        full_attempts = 0;
+        fault = FULL;
+        request(&ctl, 6, 3, 0, 0);
+        on_full = actions[i];
+        tick();
+        assert(full_attempts == 2 && !loops && !on_full && sent == 2);
+        fault = OK;
+        if (!actions[i]) {
+            assert(!millet_retry.pending);
+            request(&ctl, 6, 3, 0, 0);
+        } else {
+            tick();
+        }
+        assert(!millet_retry.pending && sent == 4 && loops == 1 && !handshake_pending);
+        finish();
+    }
+    start();
+    request(&ctl, 6, 3, 0, 0);
+    request(&binder, 2, 1, 0, 0);
+    request(&pkg, 5, 1, 0, 0);
+    fault = FULL;
+    request(&sig, 1, 1, 0, 0);
+    on_full = replace_during_retry;
+    tick();
+    assert(!on_full && sig.sk.refs == 1 && sent == 2 && !loops);
+    fault = OK;
+    tick();
+    assert(sent == 4 && loops == 1 && recipient == &replacement.sk);
+    retire(&replacement);
+    finish();
+
+    start();
+    fault = FILTER;
+    request(&sig, 1, 1, 0, 0);
+    assert(!millet_retry.pending && !sent);
+    fault = NOMEM;
+    request(&sig, 1, 1, 0, 0);
+    retire(&sig);
+    init_client(&sig, 102, true);
+    fault = OK;
+    tick();
+    assert(!sent && sig.sk.refs == 1);
+    request(&sig, 1, 1, 0, 0);
+    request(&binder, 2, 1, 0, 0);
+    request(&pkg, 5, 1, 0, 0);
+    fault = FULL;
+    request(&ctl, 6, 3, 0, 0);
+    fault = OK;
+    tick();
+    assert(loops == 1 && sent == 4 && !millet_retry.pending);
+    full_attempts = 0;
+    fault = FULL;
+    request(&ctl, 6, 3, 0, 0);
+    tick();
+    assert(full_attempts == 2 && !millet_retry.pending && handshake_pending && sent == 4);
+    fault = NOMEM;
+    request(&ctl, 6, 3, 0, 0);
+    retire(&ctl);
+    init_client(&ctl, 101, false);
+    fault = OK;
+    request(&ctl, 5, 3, 3, 0);
+    tick();
+    assert(sent == 4 && loops == 1 && !handshake_pending);
+    finish();
+}
+
 /* Interleave a successful ACK with the original failed unicast. */
 static void replace_sig(void) {
     assert(!millet_lock && !handshake_pending);
@@ -456,9 +635,11 @@ int main(void) {
     rejected();
     startup(0);
     failures();
+    missed_ack();
+    deferred();
     overlapping();
     events();
-    puts("Millet host checks passed: ABI, sender, 24 startup orders, ACK failures, "
+    puts("Millet host checks passed: ABI, sender, 24 startup orders, ACK recovery, "
          "socket replacement, Binder, signals and subscriptions");
 }
 """
