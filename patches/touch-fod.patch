@@ -1463,14 +1463,25 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  	LOGN(tcm_hcd->pdev->dev.parent,
  			"Start testing\n");
  	testing_hcd->result = false;
-@@ -1240,9 +1236,19 @@
- 	retval = (testing_hcd->result) ? 2 : 1; // 1-failed 2-passed
+@@ -1217,9 +1213,7 @@
+ 	if (retval < 0) {
+ 		LOGE(tcm_hcd->pdev->dev.parent,
+ 				"Failed to do identification\n");
+-		/* 1-failed 2-passed */
+-		retval = 1;
+-		goto exit;
++		return retval;
+ 	}
  
- exit:
--	mutex_unlock(&tcm_hcd->extif_mutex);
--	return retval;
+ 	id_info = &tcm_hcd->id_info;
+@@ -1237,12 +1231,19 @@
+ 	LOGN(tcm_hcd->pdev->dev.parent,
+ 			"Result = %s\n", (testing_hcd->result)?"pass":"fail");
+ 
+-	retval = (testing_hcd->result) ? 2 : 1; // 1-failed 2-passed
 -
-+	return retval;
+-exit:
++	return testing_hcd->result ? 2 : 1;
 +}
 +
 +/* The sysfs wrapper already holds extif_mutex. Procfs calls us directly. */
@@ -1481,12 +1492,13 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
 +
 +	mutex_lock(&tcm_hcd->extif_mutex);
 +	retval = testing_device_id();
-+	mutex_unlock(&tcm_hcd->extif_mutex);
-+	return retval;
+ 	mutex_unlock(&tcm_hcd->extif_mutex);
+ 	return retval;
+-
  }
  
  static int testing_config_id(void)
-@@ -2265,6 +2271,10 @@
+@@ -2265,6 +2266,10 @@
  	rows = le2_to_uint(app_info->num_of_image_rows);
  	cols = le2_to_uint(app_info->num_of_image_cols);
  
@@ -1497,7 +1509,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  	frame_size = rows * cols * 2;
  
  	limits_size = testing_get_limits_bytes(&limits_rows, &limits_cols, testing_hcd->test_item);
-@@ -2272,6 +2282,8 @@
+@@ -2272,6 +2277,8 @@
  	if ((limits_size != frame_size) ||
  		(limits_size != testing_hcd->pt_hi_limits.data_length)){
  		LOGE(tcm_hcd->pdev->dev.parent, "Mismatching limits size\n");
@@ -1506,7 +1518,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  	}
  
  	/* calc the gap diff based on the data in output */
-@@ -2280,7 +2292,6 @@
+@@ -2280,7 +2287,6 @@
  	if (frame_size != testing_hcd->output.data_length) {
  		LOGE(tcm_hcd->pdev->dev.parent,
  				"Frame size mismatch\n");
@@ -1514,7 +1526,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  		retval = -EINVAL;
  		goto unlock_bufffer;
  	}
-@@ -2288,7 +2299,6 @@
+@@ -2288,7 +2294,6 @@
  	if (rows > limits_rows || cols > limits_cols) {
  		LOGE(tcm_hcd->pdev->dev.parent,
  				"Mismatching limits data\n");
@@ -1522,16 +1534,30 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  		retval = -EINVAL;
  		goto unlock_bufffer;
  	}
-@@ -2457,7 +2467,7 @@
+@@ -2373,7 +2378,9 @@
+ 	char result_info[RESULT_INFO_LEN] = {0};
+ 	char *save_buf = NULL;
+ 	unsigned int offset = 0;
++#if defined(CONFIG_FACTORY_BUILD) && TESTING_RESULT_IN_CSV
+ 	unsigned int cnt;
++#endif
+ 	unsigned int result_flag = 0;
+ 	unsigned int gap_diff_test_result = 0;
+ 	unsigned int mask;
+@@ -2457,9 +2464,9 @@
  	offset = testing_save_output(save_buf, offset, NULL);
  
  	/* print the panel result */
 -	testing_hcd->result = ((result_flag & mask) == mask) ? true : false;
+-
+-	cnt = snprintf(result_info, RESULT_INFO_LEN,
 +	testing_hcd->result = (result_flag & mask) == mask && gap_diff_test_result;
- 
- 	cnt = snprintf(result_info, RESULT_INFO_LEN,
++
++	snprintf(result_info, RESULT_INFO_LEN,
  					"Panel Test Result = %s: PT1 = %s  PT3 = %s  PT22 = %s  GAP_DIFF = %s  PT10 = %s  PT18 = %s\n",
-@@ -2483,6 +2493,9 @@
+ 					(testing_hcd->result) ? "pass" : "fail",
+ 					(result_flag & (1<<TEST_PT1_TRX_TRX_SHORTS)) ? "pass":"fail",
+@@ -2483,6 +2490,9 @@
  		snprintf(buf, RESULT_INFO_LEN, "%s", result_info);
  
  exit:
@@ -1541,16 +1567,45 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  	LOGN(tcm_hcd->pdev->dev.parent,
  		"Panel Test Result = %s\n", (testing_hcd->result)?"pass":"fail");
  	return retval;
-@@ -2538,7 +2551,7 @@
- 	}
+@@ -2516,32 +2526,14 @@
  
- exit:
+ static int testing_xiaomi_self_test(char *buf)
+ {
++	struct syna_tcm_hcd *tcm_hcd = testing_hcd->tcm_hcd;
+ 	int retval;
+-	char result_info[RESULT_INFO_LEN + 1] = {0};
+-	struct syna_tcm_hcd *tcm_hcd = testing_hcd->tcm_hcd;
+ 
+ 	mutex_lock(&tcm_hcd->extif_mutex);
+-
+-	retval = tcm_hcd->enable_irq(tcm_hcd, true, NULL);
+-	if (retval < 0) {
+-		LOGE(tcm_hcd->pdev->dev.parent,
+-			"Failed to enable interrupt\n");
+-		goto exit;
+-	}
+-
+-	retval = testing_self_test(result_info);
+-	if (retval < 0) {
+-		LOGE(tcm_hcd->pdev->dev.parent,
+-			"Failed to do self_test, testing_hcd->result = %d\n",
+-			testing_hcd->result);
+-		goto exit;
+-	}
+-
+-exit:
 -	if (testing_hcd->result)
-+	if (retval >= 0 && testing_hcd->result)
- 		retval = true;
- 	else
- 		retval = false;
-@@ -2558,6 +2571,7 @@
+-		retval = true;
+-	else
+-		retval = false;
++	/* testing_self_test enables the IRQ. Only a completed test has a verdict. */
++	retval = testing_self_test(buf);
++	if (retval >= 0)
++		retval = testing_hcd->result;
+ 	mutex_unlock(&tcm_hcd->extif_mutex);
+ 
+ 	return retval;
+@@ -2558,6 +2550,7 @@
  	unsigned int has_hybrid;
  	unsigned int idx;
  	unsigned int cnt, offset;
@@ -1558,7 +1613,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  	unsigned char *data_buf = NULL;
  	char *pfmt = NULL;
  	struct syna_tcm_app_info *app_info;
-@@ -2571,8 +2585,16 @@
+@@ -2571,8 +2564,16 @@
  	/* print data */
  	LOCK_BUFFER(testing_hcd->report);
  	pfmt = (report_type == REPORT_RID161) ? (FORMAT_4U) : (FORMAT_4D);
@@ -1576,7 +1631,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  	offset += cnt;
  	data_buf = testing_hcd->report.buf;
  
-@@ -2582,48 +2604,50 @@
+@@ -2582,48 +2583,50 @@
  		for (col = 0; col < cols; col++) {
  			data = (int)((unsigned short)(data_buf[idx] & 0xff) |
  					(unsigned short)(data_buf[idx+1] << 8));
@@ -1635,7 +1690,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  	UNLOCK_BUFFER(testing_hcd->report);
  
  	return retval;
-@@ -2779,9 +2803,10 @@
+@@ -2779,9 +2782,10 @@
  		goto err_sysfs_create_bin_file;
  	}
  
@@ -1647,7 +1702,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  	return 0;
  
  err_sysfs_create_bin_file:
-@@ -2813,6 +2838,11 @@
+@@ -2813,6 +2817,11 @@
  	if (!testing_hcd)
  		goto exit;
  
@@ -1659,7 +1714,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  	sysfs_remove_bin_file(testing_hcd->sysfs_dir, &bin_attr);
  
  	for (idx = 0; idx < ARRAY_SIZE(attrs); idx++)
-@@ -2832,7 +2862,6 @@
+@@ -2832,7 +2841,6 @@
  	testing_hcd = NULL;
  
  exit:
@@ -1667,7 +1722,7 @@ diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_testing.c 
  
  	return 0;
  }
-@@ -2883,8 +2912,6 @@
+@@ -2883,8 +2891,6 @@
  {
  	syna_tcm_add_module(&testing_module, false);
  

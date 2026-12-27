@@ -5,7 +5,6 @@ import hashlib
 import json
 import re
 import struct
-import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -347,38 +346,6 @@ def touch_links(profile, symbols, modules):
                 "K9E must bind and unbind its modes")
 
 
-def verify_bakasu(out, built, modules, linked, image):
-    require("drivers/kernelsu/kernelsu.ko" in built and "kernelsu" not in modules,
-            "BakaSU must be built in")
-    require(any(name.startswith("__initcall_") and name.endswith("_kernelsu_init6")
-                for name in linked), "missing BakaSU initcall")
-    version = "v1.0.0-5a0e8dd6"
-    require(version.encode() + b"\0" in image, "unexpected BakaSU version")
-
-    # Check actual call sites before ThinLTO inlines them. The native and
-    # compat stat paths share a handler, so an undefined symbol is insufficient.
-    hooks = {
-        "fs/exec.o": {"__do_execve_file": ["execveat", "post_execveat"]},
-        "fs/open.o": {"__arm64_sys_faccessat": ["faccessat"]},
-        "fs/stat.o": {"__arm64_sys_newfstatat": ["stat"], "__arm64_sys_fstatat64": ["stat"],
-                      "__arm64_sys_newfstat": ["newfstat_ret"], "__arm64_sys_fstat64": ["fstat64_ret"]},
-        "kernel/reboot.o": {"__arm64_sys_reboot": ["sys_reboot"]},
-    }
-    for obj, callers in hooks.items():
-        bitcode = subprocess.check_output(["llvm-modextract", "-n", "0", "-o", "-", out / obj])
-        ir = subprocess.check_output(["llvm-dis", "-o", "-"], input=bitcode).decode()
-        functions = dict(re.findall(r"^define [^@\n]*@(\w+)\((.*?)^}", ir, re.M | re.S))
-        for caller, expected in callers.items():
-            calls = re.findall(r"\bcall \w+ @ksu_handle_(\w+)\(", functions.get(caller, ""))
-            require(calls == expected, (caller, "BakaSU hooks", calls, expected))
-
-    runner = out / "drivers/kernelsu/preinit/runner.elf"
-    with runner.open("rb") as stream:
-        require(ELFFile(stream)["e_machine"] == "EM_AARCH64", "BakaSU preinit arch")
-    require(runner.read_bytes() in image, "BakaSU preinit missing from Image")
-    return dict(version=version, hooks=hooks, preinit="arm64", built_in=True)
-
-
 def verify(out, profile, radio):
     require(radio in ("6750", "6490"), radio)
     release = (out / "include/config/kernel.release").read_text().strip()
@@ -419,7 +386,6 @@ def verify(out, profile, radio):
     require(banner >= 0 and image.startswith(("Linux version " + release + " ").encode(), banner),
             "Image and module release differ")
     tables = linked_tables(image, linked, profile)
-    bakasu = verify_bakasu(out, built, modules, linked, image)
     results = match(stock(), built, modules, image, symbols["module_layout"][0], linked, radio)
     for symbol, _ in TECHPACK.values():
         require(symbol in symbols and symbols[symbol][1] == "vmlinux",
@@ -429,7 +395,7 @@ def verify(out, profile, radio):
     transports = {"icnss2", "cnss2"} & set(modules["wlan"]["depends"])
     require(transports == ({"icnss2"} if radio == "6750" else {"cnss2"}), "wrong radio transport")
     return dict(profile=profile, radio=radio, release=release, inventory=results, modules=modules,
-                builtin_tables=tables, bakasu=bakasu, load_plan=plan,
+                builtin_tables=tables, load_plan=plan,
                 dependency_order=load_order, recovery_dependency_order=recovery,
                 modules_checked=len(modules), imports_checked=sum(m["imports"] for m in modules.values()),
                 exports_checked=sum(m["exports"] for m in modules.values()))

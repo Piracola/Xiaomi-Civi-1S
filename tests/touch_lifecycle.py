@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run host-side lifetime tests on the patched S3908P and Goodix FOD C functions.
+"""Run host-side lifetime and diagnostic tests on patched S3908P and Goodix FOD functions.
 
 The mocked GPIO, IRQ, work and locking operations check their ownership and
 ordering. No phone access, real IRQ scheduling or biometric test is involved.
@@ -14,7 +14,7 @@ import tempfile
 
 
 def function(source, name):
-    start = re.search(r"(?m)^(?:static )?(?:(?:int|void|u8|long) |struct syna_tcm_hcd \*)"
+    start = re.search(r"(?m)^(?:static )?(?:(?:int|void|u8|long|ssize_t) |struct syna_tcm_hcd \*)"
                       + name + r"\([^;{]*\)\n\{", source)
     if not start:
         raise ValueError(f"Missing C function {name}")
@@ -101,6 +101,14 @@ def build_test(kernel):
         DEVICE,
         *(function(device, f"device_{name}") for name in (
             "open", "begin_io", "release", "remove")),
+        DIAGNOSTICS,
+        testing[testing.index("#if (USE_KOBJ_SYSFS)"):testing.index("struct testing_hcd {")],
+        function(testing, "testing_device_id"), "testing_sysfs_show(device_id)",
+        function(testing, "testing_xiaomi_chip_id_read"),
+        function(testing, "testing_self_test"),
+        function(testing, "testing_sysfs_self_test_show"),
+        function(testing, "testing_xiaomi_self_test"),
+        function(core, "syna_tcm_selftest_write"), function(core, "syna_tcm_selftest_read"),
         GOODIX, function(platform, "gf_cleanup"),
         *(function(fp, f"gf_{name}") for name in (
             "disable_irq", "open", "close_locked", "release", "ioctl")),
@@ -113,8 +121,10 @@ HOST = r"""
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 
 typedef unsigned char u8;
 struct mutex { int held; };
@@ -148,8 +158,14 @@ struct work_struct { int pending; };
 struct workqueue_struct { int live; };
 enum module_type { TCM_REFLASH };
 struct module { bool going; int refs; };
+struct syna_tcm_identification { char part_number[16]; };
 struct syna_tcm_hcd {
     bool in_suspend;
+    struct mutex extif_mutex;
+    struct syna_tcm_identification id_info;
+    int maintenance_result;
+    int (*enable_irq)(struct syna_tcm_hcd *, bool, bool);
+    int (*identify)(struct syna_tcm_hcd *, bool);
     struct module *lockdown_owner, *testing_owner;
     int (*testing_xiaomi_report_data)(int, char *);
     int (*testing_xiaomi_self_test)(char *);
@@ -246,8 +262,68 @@ static void bind_tcm(struct inode *node)
     syna_tcm_device_online = true;
 }
 static int report(int type, char *buf) { return -EIO; }
-static int self_test(char *buf) { return -EIO; }
-static int chip_id(void) { return -EIO; }
+"""
+
+DIAGNOSTICS = r"""
+#define USE_KOBJ_SYSFS 1
+#define PAGE_SIZE 4096
+#define RESULT_INFO_LEN 200
+#define LOGE(...) ((void)0)
+#define LOGI(...) ((void)0)
+#define LOGN(...) ((void)0)
+#define vzalloc(size) calloc(1, size)
+#define vfree free
+#define __user
+#define loff_t long long
+#define copy_from_user(dst, src, len) (memcpy(dst, src, len), 0)
+#define sysfs_streq(a, b) (!strcmp(a, b))
+#define scnprintf snprintf
+#define strnstr(s, needle, size) strstr(s, needle)
+struct kobject;
+struct kobj_attribute;
+static const char device_id_limit[] = "s3908p-15.0.0";
+static struct syna_tcm_hcd *gloab_tcm_hcd = &panel;
+static struct testing_hcd {
+    bool result;
+    struct syna_tcm_hcd *tcm_hcd;
+} tester = { .tcm_hcd = &panel }, *testing_hcd = &tester;
+static int irq_calls, irq_error, test_error, id_error;
+static bool gap_failed;
+static ssize_t simple_read_from_buffer(char *dst, size_t size, loff_t *pos,
+                                       const char *src, size_t length)
+{
+    assert(!*pos && size >= length);
+    memcpy(dst, src, length);
+    *pos += length;
+    return length;
+}
+static int identify(struct syna_tcm_hcd *h, bool read_id)
+{
+    assert(h == &panel && h->extif_mutex.held && read_id);
+    return id_error;
+}
+static int panel_enable_irq(struct syna_tcm_hcd *h, bool enable, bool ns)
+{
+    assert(h == &panel && h->extif_mutex.held && enable);
+    ++irq_calls;
+    return irq_error;
+}
+static int test_item(bool passed, int error)
+{
+    assert(panel.extif_mutex.held && !irq_error);
+    testing_hcd->result = passed;
+    return error;
+}
+#define testing_pt01_trx_trx_short() test_item(true, 0)
+#define testing_pt03_trx_ground() test_item(true, 0)
+#define testing_pt22_trans_raw_cap() test_item(true, 0)
+#define testing_gap_diff() test_item(!gap_failed, 0)
+#define testing_pt10_noise() test_item(true, test_error)
+#define testing_pt18_hybrid_abs_raw() test_item(true, 0)
+static unsigned int testing_save_output(char *buf, unsigned int offset, char *name)
+{
+    return offset;
+}
 """
 
 GOODIX = r"""
@@ -297,6 +373,31 @@ static long gf_ioctl_locked(struct file *f, unsigned int cmd, unsigned long arg)
 """
 
 TESTS = r"""
+static void check_selftest(const char *command, int expected)
+{
+    char result[16] = {0}, wanted[16], buf[PAGE_SIZE];
+    loff_t pos = 0;
+    int per_test = strcmp(command, "i2c") != 0;
+    irq_calls = 0;
+    ssize_t count = strlen(command);
+    ssize_t ret = syna_tcm_selftest_write(NULL, command, count, NULL);
+    assert(ret == (expected < 0 ? expected : count));
+    assert(irq_calls == per_test && tester.result == (expected == 2));
+    assert(!owner.refs && !module_lifecycle_lock.held && !panel.extif_mutex.held);
+    int len = snprintf(wanted, sizeof(wanted), "%d\n", expected);
+    assert(syna_tcm_selftest_read(NULL, result, sizeof(result), &pos) == len);
+    assert(!strcmp(result, wanted));
+
+    ret = !strcmp(command, "i2c") ? testing_sysfs_device_id_show(NULL, NULL, buf)
+                                  : testing_sysfs_self_test_show(NULL, NULL, buf);
+    assert(irq_calls == 2 * per_test && tester.result == (expected == 2));
+    assert(!panel.extif_mutex.held);
+    if (expected < 0)
+        assert(ret == expected);
+    else
+        assert(ret == 7 && !strcmp(buf, expected == 2 ? "Passed\n" : "Failed\n"));
+}
+
 int main(void)
 {
     struct syna_tcm_module_cb client = { .init = attach, .remove = detach };
@@ -325,12 +426,32 @@ int main(void)
     syna_tcm_module_work(&mod_pool.work);
     assert(!syna_tcm_lock_testing());
     panel.testing_xiaomi_report_data = report;
-    panel.testing_xiaomi_self_test = self_test;
-    panel.testing_xiaomi_chip_id_read = chip_id;
+    panel.testing_xiaomi_self_test = testing_xiaomi_self_test;
+    panel.testing_xiaomi_chip_id_read = testing_xiaomi_chip_id_read;
     panel.testing_owner = &owner;
     assert(syna_tcm_lock_testing() == &panel);
     assert(owner.refs == 1 && module_lifecycle_lock.held && !mod_pool.mutex.held);
     syna_tcm_unlock_testing(&panel);
+    panel.enable_irq = panel_enable_irq;
+    panel.identify = identify;
+    check_selftest("short", 2);
+    irq_error = -ENODEV; /* IRQ teardown in progress */
+    check_selftest("short", irq_error);
+    irq_error = 0;
+    test_error = -EIO;
+    check_selftest("open", test_error);
+    test_error = 0;
+    gap_failed = true;
+    check_selftest("open", 1);
+    gap_failed = false;
+    check_selftest("open", 2);
+    check_selftest("i2c", 1);
+    strcpy(panel.id_info.part_number, device_id_limit);
+    check_selftest("i2c", 2);
+    id_error = -ETIMEDOUT;
+    check_selftest("i2c", id_error);
+    id_error = 0;
+    check_selftest("i2c", 2);
     owner.going = true;
     assert(!syna_tcm_lock_testing());
     assert(syna_tcm_get_panel_info(buf) == -ENODEV);
@@ -406,4 +527,4 @@ if __name__ == "__main__":
                         "-Wno-unused-parameter", "-x", "c", "-", "-o", str(exe)],
                        input=source, text=True, check=True)
         subprocess.run([str(exe)], check=True, timeout=10)
-    print("S3908P panel/module lifetime and Goodix GPIO/IRQ ownership host tests passed")
+    print("S3908P self-tests, panel/module lifetime and Goodix GPIO/IRQ ownership host tests passed")

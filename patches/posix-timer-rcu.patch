@@ -1,0 +1,34 @@
+--- a/kernel/time/posix-cpu-timers.c
++++ b/kernel/time/posix-cpu-timers.c
+@@ -603,10 +603,8 @@
+ 
+ 	rcu_read_lock();
+ 	p = cpu_timer_task_rcu(timer);
+-	if (!p) {
+-		rcu_read_unlock();
+-		return;
+-	}
++	if (!p)
++		goto out_unlock;
+ 
+ 	if (CPUCLOCK_PERTHREAD(timer->it_clock))
+ 		base = p->posix_cputimers.bases + clkidx;
+@@ -614,7 +612,7 @@
+ 		base = p->signal->posix_cputimers.bases + clkidx;
+ 
+ 	if (!cpu_timer_enqueue(&base->tqhead, ctmr))
+-		return;
++		goto out_unlock;
+ 
+ 	/*
+ 	 * We are the new earliest-expiring POSIX 1.b timer, hence
+@@ -629,6 +627,9 @@
+ 		tick_dep_set_task(p, TICK_DEP_BIT_POSIX_TIMER);
+ 	else
+ 		tick_dep_set_signal(p->signal, TICK_DEP_BIT_POSIX_TIMER);
++
++out_unlock:
++	rcu_read_unlock();
+ }
+ 
+ /*
