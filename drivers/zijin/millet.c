@@ -29,6 +29,7 @@ static struct sock *peers[MILLET_PKG + 1];
 static bool acknowledged[MILLET_PKG + 1];
 static bool handshake_pending;
 static u64 handshake_seq;
+static u64 registration_seq;
 static u64 watch_seq;
 static struct {
 	u32 uid;
@@ -246,35 +247,47 @@ static void millet_watch(const struct millet_request *req)
 static void millet_complete_loop(struct sock *registered, u32 role)
 {
 	struct millet_report out = {};
-	struct sock *receiver = NULL;
 	u64 sequence;
 	unsigned long flags;
+	bool retried = false;
 
-	spin_lock_irqsave(&millet_lock, flags);
-	if (registered && registered == peers[role])
-		acknowledged[role] = true;
-	if (handshake_pending && peer_live(MILLET_CONTROL) &&
-	    peer_live(MILLET_SIG) && peer_live(MILLET_BINDER) &&
-	    peer_live(MILLET_PKG)) {
-		receiver = peers[MILLET_SIG];
-		sock_hold(receiver);
-		handshake_pending = false;
-	}
-	sequence = handshake_seq;
-	spin_unlock_irqrestore(&millet_lock, flags);
-	if (!receiver)
-		return;
 	out.owner = MILLET_HANDSHAKE;
 	out.monitor = MILLET_SIG;
 	out.type = MILLET_EVENT;
-	if (millet_send(receiver, &out)) {
-		/* A later registration can retry this controller's request. */
-		spin_lock_irqsave(&millet_lock, flags);
-		if (handshake_seq == sequence && peer_live(MILLET_CONTROL))
-			handshake_pending = true;
-		spin_unlock_irqrestore(&millet_lock, flags);
+	spin_lock_irqsave(&millet_lock, flags);
+	if (registered && registered == peers[role]) {
+		acknowledged[role] = true;
+		registration_seq++;
 	}
-	sock_put(receiver);
+	sequence = handshake_seq;
+	while (handshake_pending && peer_live(MILLET_CONTROL) &&
+	       peer_live(MILLET_SIG) && peer_live(MILLET_BINDER) &&
+	       peer_live(MILLET_PKG)) {
+		struct sock *receiver = peers[MILLET_SIG];
+		u64 registrations = registration_seq;
+		int ret;
+
+		sock_hold(receiver);
+		handshake_pending = false;
+		spin_unlock_irqrestore(&millet_lock, flags);
+		ret = millet_send(receiver, &out);
+		sock_put(receiver);
+		if (!ret)
+			return;
+
+		/* A registration may have completed while the failed send
+		 * owned the request. Catch up once, without spinning on a
+		 * full queue or reviving an old controller's handshake.
+		 */
+		spin_lock_irqsave(&millet_lock, flags);
+		if (handshake_seq != sequence || !peer_live(MILLET_CONTROL))
+			break;
+		handshake_pending = true;
+		if (retried || registrations == registration_seq)
+			break;
+		retried = true;
+	}
+	spin_unlock_irqrestore(&millet_lock, flags);
 }
 
 static void millet_input(struct sk_buff *skb)

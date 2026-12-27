@@ -113,6 +113,7 @@ static void ktime_get_ts64(struct timespec64 *t) { *t = (struct timespec64){12, 
 
 /* Follow the 5.4 nonblocking attach contract. An error consumes both references. */
 static enum { OK, NOMEM, NOHDR, FILTER, TRUNCATE, FULL, ORPHAN } fault;
+static void (*on_full)(void);
 static struct sk_buff outgoing, *queued;
 static struct sk_buff *nlmsg_new(size_t n, int flags) {
     assert(!queued && n == 144 && flags == GFP_ATOMIC);
@@ -137,7 +138,11 @@ static void netlink_detachskb(struct sock *sk, struct sk_buff *s) {
 }
 static int netlink_attachskb(struct sock *sk, struct sk_buff *s, long *timeout, struct sock *from) {
     assert(!*timeout && from);
-    if (fault == FULL) { netlink_detachskb(sk, s); return -EAGAIN; }
+    if (fault == FULL) {
+        netlink_detachskb(sk, s);
+        if (on_full) on_full();
+        return -EAGAIN;
+    }
     if (fault == ORPHAN) sk->dead = true;
     return 0;
 }
@@ -161,7 +166,7 @@ static int netlink_sendskb(struct sock *sk, struct sk_buff *s) {
     assert(last.src == 0x12341234 && last.dst == 0xabcddcba);
     assert(!last.reserved && !last.pad && last.sec == 12 && last.nsec == 34);
     if (last.owner == 6) {
-        assert(last.type == 2 && last.monitor == 1 && sk == &sig.sk);
+        assert(last.type == 2 && last.monitor == 1 && sk == peers[1]);
         loops++;
     }
     recipient = sk;
@@ -351,6 +356,50 @@ static void failures(void) {
     finish();
 }
 
+/* Interleave a successful ACK with the original failed unicast. */
+static void replace_sig(void) {
+    assert(!millet_lock && !handshake_pending);
+    sig.sk.dead = true;
+    init_client(&replacement, sig.pid, true);
+    fault = OK;
+    request(&replacement, 1, 1, 0, 0);
+}
+static unsigned acks;
+static void renew_ack(void) {
+    assert(++acks <= 2 && !handshake_pending);
+    fault = OK;
+    request(&pkg, 5, 1, 0, 0);
+    fault = FULL;
+}
+static void supersede(void) {
+    fault = OK;
+    request(&pkg, 5, 1, 0, 0);
+    request(&ctl, 6, 3, 0, 0);
+}
+static void overlapping(void) {
+    void (*const actions[])(void) = {replace_sig, renew_ack, supersede};
+    for (unsigned i = 0; i < ARRAY_SIZE(actions); ++i) {
+        start();
+        request(&sig, 1, 1, 0, 0);
+        request(&binder, 2, 1, 0, 0);
+        request(&pkg, 5, 1, 0, 0);
+        on_full = actions[i];
+        fault = FULL;
+        request(&ctl, 6, 3, 0, 0);
+        on_full = NULL;
+        fault = OK;
+        if (actions[i] == replace_sig) {
+            assert(recipient == &replacement.sk && sig.sk.refs == 1);
+            retire(&replacement);
+        } else if (actions[i] == renew_ack) {
+            assert(acks == 2 && !loops && handshake_pending);
+            request(&binder, 2, 1, 0, 0);
+        }
+        assert(loops == 1 && !handshake_pending);
+        finish();
+    }
+}
+
 static void events(void) {
     start();
     struct task_struct task = {.pid=201, .tgid=200, .uid=KUIDT_INIT(10000)};
@@ -407,6 +456,7 @@ int main(void) {
     rejected();
     startup(0);
     failures();
+    overlapping();
     events();
     puts("Millet host checks passed: ABI, sender, 24 startup orders, ACK failures, "
          "socket replacement, Binder, signals and subscriptions");
