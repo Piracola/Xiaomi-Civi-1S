@@ -1,0 +1,498 @@
+diff --git a/arch/arm64/configs/vendor/zijin_QGKI.config b/arch/arm64/configs/vendor/zijin_QGKI.config
+--- a/arch/arm64/configs/vendor/zijin_QGKI.config
++++ b/arch/arm64/configs/vendor/zijin_QGKI.config
+@@ -13,6 +13,9 @@
+ 
+ # Fingerprint
+ CONFIG_FINGERPRINT_GOODIX_FOD=m
++
++# HyperOS dynamic VIP placement
++CONFIG_MIGT_VIP=y
+ 
+ # Haptics
+ # CONFIG_INPUT_QCOM_HV_HAPTICS is not set
+diff --git a/include/linux/sched/migt.h b/include/linux/sched/migt.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/sched/migt.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_SCHED_MIGT_H
++#define _LINUX_SCHED_MIGT_H
++
++#include <linux/types.h>
++
++struct task_struct;
++
++#ifdef CONFIG_MIGT_VIP
++bool migt_vip_active(struct task_struct *p);
++void migt_vip_exit(struct task_struct *p);
++#else
++static inline bool migt_vip_active(struct task_struct *p) { return false; }
++static inline void migt_vip_exit(struct task_struct *p) { }
++#endif
++
++#endif
+diff --git a/init/Kconfig b/init/Kconfig
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -490,6 +490,14 @@
+ 	based set of metrics for tasks and runqueues. These metrics can be
+ 	used to guide task placement as well as task frequency requirements
+ 	for cpufreq governors.
++
++config MIGT_VIP
++	bool "HyperOS temporary VIP placement hints"
++	depends on SCHED_WALT && ARM64 && HZ_250 && SYSFS && SECURITY_SELINUX
++	help
++	  Let the HyperOS system server request temporary placement hints
++	  for up to three threads per write to mi_viptask. The requests
++	  affect WALT idle preference and cluster search order only.
+ 
+ config BSD_PROCESS_ACCT
+ 	bool "BSD Process Accounting"
+diff --git a/kernel/exit.c b/kernel/exit.c
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -8,6 +8,7 @@
+ #include <linux/mm.h>
+ #include <linux/slab.h>
+ #include <linux/sched/autogroup.h>
++#include <linux/sched/migt.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/stat.h>
+ #include <linux/sched/task.h>
+@@ -822,6 +823,7 @@
+ 	}
+ 
+ 	exit_signals(tsk);  /* sets PF_EXITING */
++	migt_vip_exit(tsk);
+ 
+ 	/* sync mm's RSS info before statistics gathering */
+ 	if (tsk->mm)
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -21,6 +21,7 @@
+ obj-y += wait.o wait_bit.o swait.o completion.o
+ 
+ obj-$(CONFIG_SCHED_WALT) += walt/
++obj-$(CONFIG_MIGT_VIP) += migt.o
+ obj-$(CONFIG_SMP) += cpupri.o cpudeadline.o topology.o stop_task.o pelt.o
+ obj-$(CONFIG_SCHED_AUTOGROUP) += autogroup.o
+ obj-$(CONFIG_SCHEDSTATS) += stats.o
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -21,6 +21,7 @@
+  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
+  */
+ #include "sched.h"
++#include <linux/sched/migt.h>
+ 
+ #include <trace/events/sched.h>
+ #include <trace/hooks/sched.h>
+@@ -6623,8 +6624,17 @@
+ 		 (target_cpu == cpumask_first(&cpu_array[order_index][0])));
+ }
+ 
++static bool walt_vip_wakeup(struct task_struct *p, int sd_flag)
++{
++	if (!IS_ENABLED(CONFIG_MIGT_VIP) || sd_flag != SD_BALANCE_WAKE)
++		return false;
++
++	lockdep_assert_held(&p->pi_lock);
++	return READ_ONCE(p->state) == TASK_WAKING && migt_vip_active(p);
++}
++
+ static void walt_get_indicies(struct task_struct *p, int *order_index,
+-		int *end_index, int task_boost, bool boosted)
++		int *end_index, int task_boost, bool boosted, bool vip)
+ {
+ 	int i = 0;
+ 
+@@ -6650,6 +6660,11 @@
+ 	if (boosted || task_boost_policy(p) == SCHED_BOOST_ON_BIG ||
+ 		walt_task_skip_min_cpu(p))
+ 		*order_index = 1;
++
++	if (vip) {
++		*order_index = 1;
++		return;
++	}
+ 
+ 	for (i = *order_index ; i < num_sched_clusters - 1; i++) {
+ 		if (task_demand_fits(p, cpumask_first(&cpu_array[i][0])))
+@@ -7136,8 +7151,8 @@
+  */
+ #ifdef CONFIG_SCHED_WALT
+ static DEFINE_PER_CPU(cpumask_t, energy_cpus);
+-int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+-				     int sync, int sibling_count_hint)
++static int walt_energy_cpu(struct task_struct *p, int prev_cpu, int sync,
++			   int sibling_count_hint, int sd_flag)
+ {
+ 	unsigned long prev_delta = ULONG_MAX, best_delta = ULONG_MAX;
+ 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
+@@ -7148,6 +7163,7 @@
+ 	bool is_rtg, curr_is_rtg;
+ 	struct find_best_target_env fbt_env;
+ 	bool need_idle = wake_to_idle(p) || uclamp_latency_sensitive(p);
++	bool vip;
+ 	u64 start_t = 0;
+ 	int delta = 0;
+ 	int task_boost = per_task_boost(p);
+@@ -7162,7 +7178,9 @@
+ 	if (unlikely(!cpu_array))
+ 		goto eas_not_ready;
+ 
+-	walt_get_indicies(p, &order_index, &end_index, task_boost, boosted);
++	vip = walt_vip_wakeup(p, sd_flag);
++	need_idle |= vip;
++	walt_get_indicies(p, &order_index, &end_index, task_boost, boosted, vip);
+ 	start_cpu = cpumask_first(&cpu_array[order_index][0]);
+ 
+ 	is_rtg = task_in_related_thread_group(p);
+@@ -7281,6 +7299,13 @@
+ 
+ eas_not_ready:
+ 	return -EPERM;
++}
++
++/* Active migration lacks the wakeup path's pi_lock and affinity recheck. */
++int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
++			      int sync, int sibling_count_hint)
++{
++	return walt_energy_cpu(p, prev_cpu, sync, sibling_count_hint, 0);
+ }
+ #else
+ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+@@ -7449,8 +7474,8 @@
+ 	if (sched_energy_enabled()) {
+ 		rcu_read_lock();
+ #ifdef CONFIG_SCHED_WALT
+-		new_cpu = find_energy_efficient_cpu(p, prev_cpu, sync,
+-						    sibling_count_hint);
++		new_cpu = walt_energy_cpu(p, prev_cpu, sync,
++					  sibling_count_hint, sd_flag);
+ #else
+ 		new_cpu = find_energy_efficient_cpu(p, prev_cpu, sync, 1);
+ #endif
+@@ -7465,8 +7490,8 @@
+ 
+ 		if (sched_energy_enabled()) {
+ #ifdef CONFIG_SCHED_WALT
+-			new_cpu = find_energy_efficient_cpu(p, prev_cpu, sync,
+-							    sibling_count_hint);
++			new_cpu = walt_energy_cpu(p, prev_cpu, sync,
++						  sibling_count_hint, sd_flag);
+ #else
+ 			new_cpu = find_energy_efficient_cpu(p, prev_cpu, sync, 1);
+ #endif
+diff --git a/kernel/sched/migt.c b/kernel/sched/migt.c
+new file mode 100644
+--- /dev/null
++++ b/kernel/sched/migt.c
+@@ -0,0 +1,302 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* HyperOS V816.0.12.0.ULPCNXM TurboSchedManagerService dynamic hints. */
++#include <linux/cred.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/kobject.h>
++#include <linux/module.h>
++#include <linux/pid_namespace.h>
++#include <linux/sched/migt.h>
++#include <linux/sched/signal.h>
++#include <linux/security.h>
++#include <linux/seqlock.h>
++#include <linux/sysfs.h>
++#include <linux/threads.h>
++
++#define MIGT_TIDS	3
++#define MIGT_TASKS	32
++#define MIGT_DEFAULT	30U
++#define MIGT_MAX	15000U
++
++struct vip_request {
++	pid_t tids[MIGT_TIDS];
++	unsigned int nr;
++	unsigned int ticks;
++};
++
++struct vip_entry {
++	struct task_struct *task;
++	unsigned long expires;
++	pid_t tid;
++};
++
++/*
++ * Bound both storage and scheduler lookup cost. The exit hook removes the
++ * identity under this lock after PF_EXITING, before task storage can be
++ * reused. Readers compare pointers only and dereference their own live p.
++ */
++static DEFINE_SEQLOCK(vip_lock);
++static struct vip_entry vips[MIGT_TASKS];
++static unsigned int vip_count;
++static unsigned long vip_until;
++static pid_t vip_last[MIGT_TIDS];
++
++static bool vip_allowed(void)
++{
++	static const char context[] = "u:r:system_server:s0";
++	u32 caller, len;
++	char *label;
++	bool allowed;
++
++	/* init.target.rc chmods the parameter. Check even a passed fd. */
++	if (current_user_ns() != &init_user_ns ||
++	    task_active_pid_ns(current) != &init_pid_ns ||
++	    !uid_eq(current_uid(), KUIDT_INIT(1000)) ||
++	    !uid_eq(current_euid(), KUIDT_INIT(1000)))
++		return false;
++
++	security_cred_getsecid(current_cred(), &caller);
++	if (!caller || security_secid_to_secctx(caller, &label, &len))
++		return false;
++	allowed = label && len == sizeof(context) && !memcmp(label, context, len);
++	security_release_secctx(label, len);
++	return allowed;
++}
++
++static bool vip_live(struct task_struct *p, pid_t tid)
++{
++	return p && READ_ONCE(p->pid) == tid && READ_ONCE(p->mm) &&
++	       !(READ_ONCE(p->flags) & (PF_KTHREAD | PF_EXITING)) &&
++	       !(READ_ONCE(p->signal->flags) & SIGNAL_GROUP_EXIT) &&
++	       !READ_ONCE(p->signal->group_exit_task);
++}
++
++static unsigned int vip_find(struct task_struct *p, unsigned int nr)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr; i++)
++		if (READ_ONCE(vips[i].task) == p)
++			break;
++	return i;
++}
++
++bool migt_vip_active(struct task_struct *p)
++{
++	unsigned int seq, i, nr;
++	unsigned long expires = 0;
++	pid_t tid = 0;
++
++	/* vip_until is an upper bound even if a hint was shortened. */
++	if (!READ_ONCE(vip_count) || !time_before(jiffies, READ_ONCE(vip_until)))
++		return false;
++
++	do {
++		seq = read_seqbegin(&vip_lock);
++		nr = READ_ONCE(vip_count);
++		i = vip_find(p, nr);
++		if (i < nr) {
++			tid = READ_ONCE(vips[i].tid);
++			expires = READ_ONCE(vips[i].expires);
++		}
++	} while (read_seqretry(&vip_lock, seq));
++
++	return i < nr && time_before(jiffies, expires) && vip_live(p, tid);
++}
++
++static void vip_set(unsigned int i, struct task_struct *p, pid_t tid,
++		    unsigned long expires)
++{
++	WRITE_ONCE(vips[i].task, p);
++	WRITE_ONCE(vips[i].tid, tid);
++	WRITE_ONCE(vips[i].expires, expires);
++}
++
++static void vip_remove(unsigned int i)
++{
++	unsigned int j, last = vip_count - 1;
++
++	for (j = 0; j < MIGT_TIDS; j++)
++		if (vip_last[j] == vips[i].tid)
++			vip_last[j] = 0;
++	if (i != last)
++		vip_set(i, vips[last].task, vips[last].tid, vips[last].expires);
++	WRITE_ONCE(vips[last].task, NULL);
++	WRITE_ONCE(vip_count, last);
++}
++
++void migt_vip_exit(struct task_struct *p)
++{
++	unsigned long flags;
++	unsigned int i;
++
++	/* Serialize even with the first concurrent insertion. */
++	write_seqlock_irqsave(&vip_lock, flags);
++	i = vip_find(p, vip_count);
++	if (i < vip_count)
++		vip_remove(i);
++	write_sequnlock_irqrestore(&vip_lock, flags);
++}
++
++/* Lazy reclamation never extends a hint. WALT checks its exact deadline. */
++static void vip_prune(unsigned long now)
++{
++	unsigned int i = vip_count;
++
++	while (i--) {
++		struct vip_entry *v = &vips[i];
++
++		if (!time_before(now, v->expires) || !vip_live(v->task, v->tid))
++			vip_remove(i);
++	}
++}
++
++/* Positive decimal TIDs, one dash, unsigned ticks and an optional final LF. */
++static int vip_parse(const char *buf, size_t len, struct vip_request *req)
++{
++	unsigned int n;
++	bool duration = false;
++
++	if (len && buf[len - 1] == '\n')
++		len--;
++	while (len) {
++		if (*buf < '0' || *buf > '9' || (*buf == '0' && len > 1))
++			return -EINVAL;
++		n = 0;
++		do {
++			unsigned int digit = *buf++ - '0';
++
++			if (n > (UINT_MAX - digit) / 10)
++				return -ERANGE;
++			n = 10 * n + digit;
++			len--;
++		} while (len && *buf >= '0' && *buf <= '9');
++
++		if (duration) {
++			if (len)
++				return -EINVAL;
++			req->ticks = n ? min(n, MIGT_MAX) : MIGT_DEFAULT;
++			return 0;
++		}
++		if (!n || n >= PID_MAX_LIMIT || !len || req->nr == MIGT_TIDS ||
++		    (*buf != ':' && *buf != '-'))
++			return -EINVAL;
++		req->tids[req->nr++] = n;
++		duration = *buf++ == '-';
++		len--;
++	}
++	return -EINVAL;
++}
++
++static int vip_apply(const struct vip_request *req)
++{
++	struct task_struct *tasks[MIGT_TIDS];
++	unsigned int i, j, indices[MIGT_TIDS], nr, valid = 0;
++	unsigned long flags, now, expires;
++	int ret = 0;
++
++	rcu_read_lock();
++	for (i = 0; i < req->nr; i++)
++		tasks[i] = find_task_by_vpid(req->tids[i]);
++
++	write_seqlock_irqsave(&vip_lock, flags);
++	now = jiffies;
++	vip_prune(now);
++	nr = vip_count;
++	for (i = 0; i < req->nr; i++) {
++		if (!vip_live(tasks[i], req->tids[i])) {
++			tasks[i] = NULL;
++			continue;
++		}
++		for (j = 0; j < i; j++)
++			if (tasks[i] == tasks[j])
++				break;
++		if (j < i) {
++			indices[i] = indices[j];
++			continue;
++		}
++		indices[i] = vip_find(tasks[i], vip_count);
++		if (indices[i] == vip_count)
++			indices[i] = nr++;
++		valid++;
++	}
++	if (!valid || nr > MIGT_TASKS) {
++		ret = valid ? -ENOSPC : -ESRCH;
++		goto out;
++	}
++
++	expires = now + req->ticks;
++	if (!vip_count || time_after(expires, vip_until))
++		WRITE_ONCE(vip_until, expires);
++	memset(vip_last, 0, sizeof(vip_last));
++	for (i = 0; i < req->nr; i++) {
++		if (!tasks[i])
++			continue;
++		vip_set(indices[i], tasks[i], req->tids[i], expires);
++		vip_last[i] = req->tids[i];
++	}
++	WRITE_ONCE(vip_count, nr);
++out:
++	write_sequnlock_irqrestore(&vip_lock, flags);
++	rcu_read_unlock();
++	return ret;
++}
++
++static ssize_t mi_viptask_store(struct kobject *kobj, struct kobj_attribute *attr,
++			       const char *buf, size_t len)
++{
++	struct vip_request req = { };
++	int ret;
++
++	if (!vip_allowed())
++		return -EACCES;
++	ret = vip_parse(buf, len, &req);
++	if (!ret)
++		ret = vip_apply(&req);
++	if (ret)
++		return ret;
++	return len;
++}
++
++static ssize_t mi_viptask_show(struct kobject *kobj, struct kobj_attribute *attr,
++			      char *buf)
++{
++	pid_t tids[MIGT_TIDS];
++	unsigned int nr;
++	unsigned long flags;
++
++	if (!vip_allowed())
++		return -EACCES;
++	write_seqlock_irqsave(&vip_lock, flags);
++	vip_prune(jiffies);
++	memcpy(tids, vip_last, sizeof(tids));
++	nr = vip_count;
++	write_sequnlock_irqrestore(&vip_lock, flags);
++	return scnprintf(buf, PAGE_SIZE, "%u:%d %u:%d %u:%d \n",
++			 tids[0], nr, tids[1], nr, tids[2], nr);
++}
++
++/* Keep the byte count to reject embedded NULs in sysfs writes. */
++static struct kobj_attribute vip_attr = __ATTR_RW(mi_viptask);
++static struct attribute *vip_attrs[] = { &vip_attr.attr, NULL };
++static const struct attribute_group vip_group = {
++	.name = "parameters",
++	.attrs = vip_attrs,
++};
++
++static int __init migt_vip_init(void)
++{
++	struct kobject *kobj;
++	int ret;
++
++	if (!module_kset)
++		return -ENODEV;
++	kobj = kobject_create_and_add("migt", &module_kset->kobj);
++	if (!kobj)
++		return -ENOMEM;
++	ret = sysfs_create_group(kobj, &vip_group);
++	if (ret)
++		kobject_put(kobj);
++	return ret;
++}
++late_initcall(migt_vip_init);
