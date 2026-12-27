@@ -1,0 +1,46 @@
+diff --git a/include/linux/zijin_millet.h b/include/linux/zijin_millet.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/zijin_millet.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_ZIJIN_MILLET_H
++#define _LINUX_ZIJIN_MILLET_H
++
++#include <linux/types.h>
++
++struct sock;
++struct task_struct;
++
++void zijin_millet_query(u32 uid, struct sock *receiver);
++int zijin_millet_status(struct sock *receiver, u32 uid, int pid, int tid,
++			u32 reason);
++void zijin_millet_transaction(struct task_struct *dst, struct task_struct *src,
++			     int caller_tid, bool oneway, u32 code, u32 kind);
++void zijin_millet_signal(int sig, struct task_struct *dst);
++
++#endif
+diff --git a/kernel/signal.c b/kernel/signal.c
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -36,6 +36,9 @@
+ #include <linux/capability.h>
+ #include <linux/freezer.h>
+ #include <linux/pid_namespace.h>
++#ifdef CONFIG_ZIJIN_MILLET
++#include <linux/zijin_millet.h>
++#endif
+ #include <linux/nsproxy.h>
+ #include <linux/user_namespace.h>
+ #include <linux/uprobes.h>
+@@ -1291,6 +1294,10 @@ int do_send_sig_info(int sig, struct kernel_siginfo *info, struct task_struct *p,
+ 	if (lock_task_sighand(p, &flags)) {
+ 		ret = send_signal(sig, info, p, type);
+ 		unlock_task_sighand(p, &flags);
++#ifdef CONFIG_ZIJIN_MILLET
++		if (!ret)
++			zijin_millet_signal(sig, p);
++#endif
+ 	}
+ 
+ 	return ret;

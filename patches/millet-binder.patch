@@ -1,0 +1,355 @@
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -66,6 +66,9 @@
+ #include <linux/syscalls.h>
+ #include <linux/task_work.h>
+ #include <linux/android_vendor.h>
++#ifdef CONFIG_ZIJIN_MILLET
++#include <linux/zijin_millet.h>
++#endif
+ 
+ #include <uapi/linux/sched/types.h>
+ #include <uapi/linux/android/binder.h>
+@@ -3007,6 +3010,73 @@
+ 	return target_node;
+ }
+ 
++#ifdef CONFIG_ZIJIN_MILLET
++enum binder_millet_kind {
++	MILLET_BUFFER_WARN = 0,
++	MILLET_REPLY = 1,
++	MILLET_TRANSACTION = 2,
++	MILLET_WAIT = 3,
++};
++
++static bool binder_group_alive(struct task_struct *task);
++
++/*
++ * A transaction holds both binder_procs until the caller drops tmp_ref.
++ * For a wait the caller pins the remote task before dropping the locks.
++ * Neither path may retain the transaction after handing it to the peer.
++ */
++static void binder_millet_event(struct binder_thread *thread,
++				struct task_struct *dst, bool oneway,
++				u32 code, enum binder_millet_kind kind)
++{
++	struct task_struct *src = thread->proc->tsk;
++
++	if (thread->task != current || src != current->group_leader ||
++	    dst == src || !binder_group_alive(dst))
++		return;
++
++	/* The OEM buffer warning identifies the allocating thread itself. */
++	if (kind == MILLET_BUFFER_WARN)
++		src = current;
++	else if ((kind == MILLET_TRANSACTION) !=
++		 uid_gt(task_uid(dst), KUIDT_INIT(10000)))
++		return;
++
++	zijin_millet_transaction(dst, src, thread->pid, oneway, code, kind);
++}
++
++/*
++ * Sample only an outgoing call that has reached a blocking read. Report
++ * before prepare_to_wait(), then recheck work in the normal wait loop.
++ */
++static void binder_millet_wait_ilocked(struct binder_thread *thread)
++{
++	struct binder_proc *proc = thread->proc;
++	struct binder_transaction *t = thread->transaction_stack;
++	struct task_struct *dst = NULL;
++	u32 code;
++
++	if (!t || thread->is_dead || binder_has_work_ilocked(thread, false))
++		return;
++
++	spin_lock(&t->lock);
++	if (t->from == thread && t->to_proc && !(t->flags & TF_ONE_WAY) &&
++	    !READ_ONCE(t->to_proc->is_dead)) {
++		dst = t->to_proc->tsk;
++		get_task_struct(dst);
++		code = t->code;
++	}
++	spin_unlock(&t->lock);
++	if (!dst)
++		return;
++
++	binder_inner_proc_unlock(proc);
++	binder_millet_event(thread, dst, false, code, MILLET_WAIT);
++	put_task_struct(dst);
++	binder_inner_proc_lock(proc);
++}
++#endif
++
+ static void binder_transaction(struct binder_proc *proc,
+ 			       struct binder_thread *thread,
+ 			       struct binder_transaction_data *tr, int reply,
+@@ -3036,6 +3106,7 @@
+ 	char *secctx = NULL;
+ 	u32 secctx_sz = 0;
+ 	bool is_nested = false;
++	bool low_async = false;
+ 	struct list_head sgc_head;
+ 	struct list_head pf_head;
+ 	const void __user *user_buffer = (const void __user *)
+@@ -3340,12 +3411,18 @@
+ 
+ 	t->buffer = binder_alloc_new_buf(&target_proc->alloc, tr->data_size,
+ 		tr->offsets_size, extra_buffers_size,
+-		!reply && (t->flags & TF_ONE_WAY), current->tgid);
++		!reply && (t->flags & TF_ONE_WAY), current->tgid,
++		IS_ENABLED(CONFIG_ZIJIN_MILLET) ? &low_async : NULL);
+ 	if (IS_ERR(t->buffer)) {
+ 		/*
+ 		 * -ESRCH indicates VMA cleared. The target is dying.
+ 		 */
+ 		return_error_param = PTR_ERR(t->buffer);
++#ifdef CONFIG_ZIJIN_MILLET
++		if (low_async && (int)return_error_param == -ENOSPC)
++			binder_millet_event(thread, target_proc->tsk, false, 0,
++					    MILLET_BUFFER_WARN);
++#endif
+ 		return_error = return_error_param == -ESRCH ?
+ 			BR_DEAD_REPLY : BR_FAILED_REPLY;
+ 		return_error_line = __LINE__;
+@@ -3733,6 +3810,11 @@
+ 			binder_inner_proc_lock(proc);
+ 			binder_pop_transaction_ilocked(thread, t);
+ 			binder_inner_proc_unlock(proc);
++#ifdef CONFIG_ZIJIN_MILLET
++			if (return_error == BR_FROZEN_REPLY)
++				binder_millet_event(thread, target_proc->tsk, false,
++						    tr->code, MILLET_TRANSACTION);
++#endif
+ 			goto err_dead_proc_or_thread;
+ 		}
+ 	} else {
+@@ -3743,6 +3825,14 @@
+ 		if (return_error)
+ 			goto err_dead_proc_or_thread;
+ 	}
++#ifdef CONFIG_ZIJIN_MILLET
++	/* Authorization, object translation and enqueue have succeeded. */
++	binder_millet_event(thread, target_proc->tsk, tr->flags & TF_ONE_WAY,
++			    tr->code, reply ? MILLET_REPLY : MILLET_TRANSACTION);
++	if (low_async)
++		binder_millet_event(thread, target_proc->tsk, false, 0,
++				    MILLET_BUFFER_WARN);
++#endif
+ 	if (target_thread)
+ 		binder_thread_dec_tmpref(target_thread);
+ 	binder_proc_dec_tmpref(target_proc);
+@@ -4555,6 +4645,10 @@
+ 
+ 	freezer_do_not_count();
+ 	binder_inner_proc_lock(proc);
++#ifdef CONFIG_ZIJIN_MILLET
++	if (!do_proc_work)
++		binder_millet_wait_ilocked(thread);
++#endif
+ 	for (;;) {
+ 		prepare_to_wait(&thread->wait, &wait, TASK_INTERRUPTIBLE);
+ 		if (binder_has_work_ilocked(thread, do_proc_work))
+@@ -6018,6 +6112,110 @@
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_ZIJIN_MILLET
++enum binder_millet_reason {
++	MILLET_IDLE = 0,
++	MILLET_BUSY = 1,
++	MILLET_THREAD_BUSY = 2,
++	MILLET_PROC_BUSY = 3,
++	MILLET_IN_TRANSACTION = 4,
++};
++
++struct binder_millet_detail {
++	struct list_head entry;
++	int pid;
++	int tid;
++	enum binder_millet_reason reason;
++};
++
++/* One reason per Binder context, in the order used by the OEM service. */
++static enum binder_millet_reason
++binder_millet_reason_ilocked(struct binder_proc *proc, int *tid)
++{
++	struct rb_node *n;
++
++	if (proc->is_dead || !binder_group_alive(proc->tsk))
++		return MILLET_IDLE;
++	if (!binder_worklist_empty_ilocked(&proc->todo)) {
++		*tid = proc->pid;
++		return MILLET_PROC_BUSY;
++	}
++
++	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
++		struct binder_thread *thread;
++		struct binder_transaction *t;
++		bool incoming;
++
++		thread = rb_entry(n, struct binder_thread, rb_node);
++		if (!thread->task || thread->is_dead || !pid_alive(thread->task) ||
++		    READ_ONCE(thread->task->exit_state) ||
++		    task_tgid_nr(thread->task) != proc->pid)
++			continue;
++		*tid = thread->pid;
++		if (!binder_worklist_empty_ilocked(&thread->todo))
++			return MILLET_THREAD_BUSY;
++
++		t = thread->transaction_stack;
++		if (!t)
++			continue;
++		spin_lock(&t->lock);
++		incoming = t->to_thread == thread;
++		spin_unlock(&t->lock);
++		if (incoming)
++			return MILLET_IN_TRANSACTION;
++	}
++	return MILLET_IDLE;
++}
++
++void zijin_millet_query(u32 uid, struct sock *receiver)
++{
++	struct binder_millet_detail *detail, *next;
++	struct binder_proc *proc;
++	LIST_HEAD(details);
++	int ret = 0;
++	bool busy;
++
++	/* Copy only numbers. Teardown can proceed while the receiver runs. */
++	mutex_lock(&binder_procs_lock);
++	hlist_for_each_entry(proc, &binder_procs, proc_node) {
++		enum binder_millet_reason reason;
++		int tid = 0;
++
++		if (!uid_eq(task_uid(proc->tsk), KUIDT_INIT(uid)))
++			continue;
++		binder_inner_proc_lock(proc);
++		reason = binder_millet_reason_ilocked(proc, &tid);
++		binder_inner_proc_unlock(proc);
++		if (reason == MILLET_IDLE)
++			continue;
++
++		detail = kmalloc(sizeof(*detail), GFP_NOWAIT);
++		if (!detail) {
++			ret = -ENOMEM;
++			break;
++		}
++		detail->pid = proc->pid;
++		detail->tid = tid;
++		detail->reason = reason;
++		list_add_tail(&detail->entry, &details);
++	}
++	mutex_unlock(&binder_procs_lock);
++
++	/* An incomplete snapshot or failed delivery must not yield idle. */
++	busy = !list_empty(&details);
++	list_for_each_entry_safe(detail, next, &details, entry) {
++		if (!ret)
++			ret = zijin_millet_status(receiver, uid, detail->pid,
++						  detail->tid, detail->reason);
++		list_del(&detail->entry);
++		kfree(detail);
++	}
++	if (!ret)
++		zijin_millet_status(receiver, uid, current->pid, 0,
++				    busy ? MILLET_BUSY : MILLET_IDLE);
++}
++#endif
++
+ static void binder_vma_open(struct vm_area_struct *vma)
+ {
+ 	struct binder_proc *proc = vma->vm_private_data;
+diff --git a/drivers/android/binder_alloc.c b/drivers/android/binder_alloc.c
+--- a/drivers/android/binder_alloc.c
++++ b/drivers/android/binder_alloc.c
+@@ -382,13 +382,25 @@
+ 	return false;
+ }
+ 
++#ifdef CONFIG_ZIJIN_MILLET
++/*
++ * OEM warning before charging the aligned request. Compare without
++ * overflowing three times the requested bytes plus buffer metadata.
++ */
++static bool binder_millet_low_space(size_t available, size_t size)
++{
++	return available < SZ_128K || size > available / 3 ||
++		available / 3 - size < sizeof(struct binder_buffer);
++}
++#endif
++
+ static struct binder_buffer *binder_alloc_new_buf_locked(
+ 				struct binder_alloc *alloc,
+ 				size_t data_size,
+ 				size_t offsets_size,
+ 				size_t extra_buffers_size,
+ 				int is_async,
+-				int pid)
++				int pid, bool *low_async)
+ {
+ 	struct rb_node *n = alloc->free_buffers.rb_node;
+ 	struct binder_buffer *buffer;
+@@ -426,6 +438,10 @@
+ 	/* Pad 0-size buffers so they get assigned unique addresses */
+ 	size = max(size, sizeof(void *));
+ 
++#ifdef CONFIG_ZIJIN_MILLET
++	if (is_async && low_async)
++		*low_async = binder_millet_low_space(alloc->free_async_space, size);
++#endif
+ 	if (is_async && alloc->free_async_space < size) {
+ 		binder_alloc_debug(BINDER_DEBUG_BUFFER_ALLOC,
+ 			     "%d: binder_alloc_buf size %zd failed, no async space left\n",
+@@ -566,6 +582,7 @@
+  * @extra_buffers_size: size of extra space for meta-data (eg, security context)
+  * @is_async:           buffer for async transaction
+  * @pid:				pid to attribute allocation to (used for debugging)
++ * @low_async:          optional output for the pre-charge async space warning
+  *
+  * Allocate a new buffer given the requested sizes. Returns
+  * the kernel version of the buffer pointer. The size allocated
+@@ -579,13 +596,14 @@
+ 					   size_t offsets_size,
+ 					   size_t extra_buffers_size,
+ 					   int is_async,
+-					   int pid)
++					   int pid, bool *low_async)
+ {
+ 	struct binder_buffer *buffer;
+ 
+ 	mutex_lock(&alloc->mutex);
+ 	buffer = binder_alloc_new_buf_locked(alloc, data_size, offsets_size,
+-					     extra_buffers_size, is_async, pid);
++					     extra_buffers_size, is_async, pid,
++					     low_async);
+ 	mutex_unlock(&alloc->mutex);
+ 	return buffer;
+ }
+diff --git a/drivers/android/binder_alloc.h b/drivers/android/binder_alloc.h
+--- a/drivers/android/binder_alloc.h
++++ b/drivers/android/binder_alloc.h
+@@ -128,7 +128,7 @@
+ 						  size_t offsets_size,
+ 						  size_t extra_buffers_size,
+ 						  int is_async,
+-						  int pid);
++						  int pid, bool *low_async);
+ extern void binder_alloc_init(struct binder_alloc *alloc);
+ extern int binder_alloc_shrinker_init(void);
+ extern void binder_alloc_shrinker_exit(void);
+diff --git a/drivers/android/binder_alloc_selftest.c b/drivers/android/binder_alloc_selftest.c
+--- a/drivers/android/binder_alloc_selftest.c
++++ b/drivers/android/binder_alloc_selftest.c
+@@ -119,7 +119,8 @@
+ 	int i;
+ 
+ 	for (i = 0; i < BUFFER_NUM; i++) {
+-		buffers[i] = binder_alloc_new_buf(alloc, sizes[i], 0, 0, 0, 0);
++		buffers[i] = binder_alloc_new_buf(alloc, sizes[i], 0, 0, 0, 0,
++						  NULL);
+ 		if (IS_ERR(buffers[i]) ||
+ 		    !check_buffer_pages_allocated(alloc, buffers[i],
+ 						  sizes[i])) {

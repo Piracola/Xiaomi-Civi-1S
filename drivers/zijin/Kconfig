@@ -12,3 +12,12 @@ config AKSYS_QRD_FF
 config USB_F_DTP
 	tristate "Xiaomi DTP host and gadget drivers"
 	depends on USB && USB_CONFIGFS
+
+config ZIJIN_MILLET
+	bool "Civi 1S HyperOS frozen app notifications"
+	depends on ARM64 && ANDROID_BINDER_IPC=y && SECURITY_SELINUX
+	depends on CGROUP_FREEZER && NETFILTER && INET && IPV6=y
+	help
+	  Report selected events to the stock 64-bit Millet monitors.
+	  Requires protocol 29 and the matching Android SELinux policy.
+	  This driver does not freeze, thaw or reprioritize tasks.

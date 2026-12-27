@@ -68,8 +68,9 @@ jobs:
           set -euo pipefail
           for change in posix-timer-rcu forced-poweroff display-thermal thermal-notify embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 touch-supply \
-                        panel panel-esd panel-alpha display-feature panel-icon panel-aod fod-session fod-contact fod-cancel \
-                        charger charger-display charger-auth hyperos-io media reclaim-pages camera-reclaim mi-reclaim binder-freeze zram-idle; do
+                        panel panel-esd panel-alpha display-feature panel-icon panel-aod fod-session fod-contact fod-cancel panel-rgb \
+                        charger charger-display charger-auth hyperos-io media reclaim-pages camera-reclaim mi-reclaim binder-freeze \
+                        zram-idle psi-cgroup migt-vip millet-hooks millet-binder; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 -B tests/posix_timer.py kernel
@@ -79,7 +80,10 @@ jobs:
           python3 -B tests/camera_reclaim.py kernel
           python3 -B tests/mi_reclaim.py kernel
           python3 -B tests/binder_freeze.py kernel
+          python3 -B tests/millet_binder.py kernel
           python3 -B tests/zram_idle.py kernel
+          python3 -B tests/psi_cgroup.py kernel
+          python3 -B tests/migt_vip.py kernel
           python3 tests/display_thermal.py kernel
           python3 -B tests/touch_lifecycle.py kernel
           python3 -B tests/touch_modes.py kernel
@@ -89,6 +93,7 @@ jobs:
           python3 -B tests/media_route.py kernel
           test ! -e kernel/drivers/zijin
           cp -R drivers/zijin kernel/drivers/
+          python3 -B tests/millet.py kernel
           python3 -B tests/charge_display.py kernel
           printf '\nobj-y += zijin/\n' >> kernel/drivers/Makefile
           printf '\nsource "drivers/zijin/Kconfig"\n' >> kernel/drivers/Kconfig
@@ -166,7 +171,7 @@ jobs:
             (cd "$out" && "$src/scripts/kconfig/merge_config.sh" -m -O "$out" .config "$src/arch/arm64/configs/vendor/$frag.config")
             make -C "$src" O="$out" olddefconfig
           done
-          "$src/scripts/config" --file "$out/.config" -m HID_AKSYS_QRD -e AKSYS_QRD_FF -m USB_F_DTP
+          "$src/scripts/config" --file "$out/.config" -m HID_AKSYS_QRD -e AKSYS_QRD_FF -m USB_F_DTP -e ZIJIN_MILLET
           # A separate build for the other vendor radio. Never mix Module.symvers.
           if [[ $RADIO == 6490 ]]; then
             "$src/scripts/config" --file "$out/.config" -d CNSS_QCA6750 -e CNSS_QCA6490
@@ -182,7 +187,8 @@ jobs:
                      SCSI_UFSHCD_QTI PROC_FS OF TREE_SRCU ZIJIN_K8_CHARGER BQ_FG_1S BQ_FUEL_GAUGE \
                      BQ_CLOUD_AUTHENTICATION BLK_WBT BLK_WBT_MQ ZRAM ZRAM_WRITEBACK TASK_DELAY_ACCT \
                      NETFILTER_XT_MATCH_CONNBYTES COMPACTION SYSCTL CAM_RECLAIM MI_RECLAIM POWER_SUPPLY \
-                     ARM64_4K_PAGES MEMCG ANDROID_BINDER_IPC ANDROID_BINDERFS; do
+                     ARM64_4K_PAGES MEMCG ANDROID_BINDER_IPC ANDROID_BINDERFS \
+                     PSI MIGT_VIP SCHED_WALT HZ_250 SECURITY_SELINUX ZIJIN_MILLET; do
             grep -Fx "CONFIG_$opt=y" out/.config
           done
           grep -Fx 'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' out/.config
@@ -215,6 +221,13 @@ jobs:
           fi
           llvm-nm --defined-only out/drivers/android/binder.o > "$RUNNER_TEMP/binder-defined"
           grep -E ' [DdBb] binder_freeze_lock([$][[:xdigit:]]+)?$' "$RUNNER_TEMP/binder-defined"
+          llvm-nm --defined-only out/drivers/zijin/millet.o out/drivers/android/binder.o \
+            out/kernel/sched/migt.o > "$RUNNER_TEMP/hyperos-defined"
+          for sym in zijin_millet_query zijin_millet_status zijin_millet_signal \
+                     zijin_millet_transaction migt_vip_active migt_vip_exit; do
+            grep -E " [Tt] ${sym}$" "$RUNNER_TEMP/hyperos-defined"
+          done
+          if grep -E '(millet|migt|binder(_alloc)?|psi|zram_drv)\.c:.*warning:' report/candidates.log report/build.log; then exit 1; fi
           test -s out/block/blk-wbt.o
           test -s out/kernel/delayacct.o
           test -s out/net/netfilter/xt_connbytes.o
