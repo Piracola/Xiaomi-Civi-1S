@@ -92,11 +92,13 @@ def check_hardware(out, profile, builtin):
 def check_power(cfg, builtin):
     for flag in ("THERMAL", "THERMAL_OF", "THERMAL_GOV_STEP_WISE", "QTI_THERMAL",
                  "ARM_PSCI_FW", "ARM_GIC_V3", "QCOM_PDC", "SPMI",
-                 "SPMI_MSM_PMIC_ARB", "MFD_SPMI_PMIC", "QCOM_SPMI_ADC5",
+                 "STATIC_USERMODEHELPER", "SPMI_MSM_PMIC_ARB", "MFD_SPMI_PMIC", "QCOM_SPMI_ADC5",
                  "QCOM_SPMI_TEMP_ALARM", "INPUT_QPNP_POWER_ON"):
         require("CONFIG_" + flag + "=y" in cfg, flag)
     require("CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS=10000" in cfg,
             "thermal shutdown fallback delay")
+    require('CONFIG_STATIC_USERMODEHELPER_PATH=""' in cfg,
+            "unexpected static usermode helper path")
     for path in ("drivers/irqchip/qcom-pdc.ko", "drivers/spmi/spmi-pmic-arb.ko",
                  "drivers/mfd/qcom-spmi-pmic.ko",
                  "drivers/iio/adc/qcom-spmi-adc5.ko", "drivers/input/misc/qpnp-power-on.ko",
