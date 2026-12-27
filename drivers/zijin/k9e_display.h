@@ -6,6 +6,7 @@
 
 struct dsi_display;
 struct dsi_panel;
+struct drm_device;
 
 static inline bool k9e_aod_lock(struct mutex *lock, bool nonblock)
 {
@@ -16,6 +17,9 @@ static inline bool k9e_aod_lock(struct mutex *lock, bool nonblock)
 }
 
 int k9e_aod_apply(struct dsi_display *display, u32 value, u32 session, u64 expires);
+int k9e_fod_off_apply(struct dsi_display *display, u64 session, u64 expires);
+void k9e_queue_fod_off(struct dsi_panel *panel);
+void k9e_stop_fod_off(struct drm_device *dev);
 void k9e_display_bind(struct dsi_display *display);
 void k9e_display_unbind(struct dsi_display *display);
 void k9e_backlight_event(struct dsi_display *display, u32 value);

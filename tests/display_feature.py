@@ -45,6 +45,7 @@ typedef unsigned int __poll_t;
 #define O_NONBLOCK 1
 #define BIT(n) (1UL << (n))
 #define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
 #define WRITE_ONCE(x, val) ((x)=(val))
 #define atomic_read(x) (*(x))
 #define xchg(p,v) __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST)
@@ -166,7 +167,7 @@ struct mipi_dsi_device { struct mock_host *host; unsigned long mode_flags; };
 struct sde_vm { struct mutex vm_res_lock; };
 struct sde_kms { bool suspend_state, suspend_block, catalog, secure; struct sde_vm *vm; };
 struct msm_drm_private {
-    bool pending_crtcs, pending_planes, shutdown_in_progress;
+    bool pending_crtcs, pending_planes, shutdown_in_progress, registered;
     struct sde_kms *kms;
     struct { struct mutex lock; } pending_crtcs_event;
 };
@@ -331,7 +332,7 @@ int main(void) {
 
     struct sde_vm vm = {};
     struct sde_kms kms = {.catalog=true, .vm=&vm};
-    struct msm_drm_private priv = {.kms=&kms};
+    struct msm_drm_private priv = {.kms=&kms, .registered=true};
     struct drm_device drm = {.dev_private=&priv};
     struct mock_ops host_ops = {.transfer=1};
     d.drm_dev=&drm; d.dev=&node; d.ctrl_count=1; d.ctrl[0].ctrl=1;
@@ -357,6 +358,7 @@ int main(void) {
     reject(kms.suspend_block,true);
     reject(kms.suspend_state,true);
     reject(kms.secure,true);
+    reject(priv.registered,false);
     reject(priv.pending_planes,true);
     reject(priv.pending_crtcs,true);
     reject(priv.shutdown_in_progress,true);
@@ -606,7 +608,9 @@ def check(root):
                     r"^static inline bool k9e_fod_released\(.*?^\}")
     code += text[text.index("#define K9E_MAX_CLONE"):text.index("static __poll_t feature_poll")]
     aod = (folder / "k9e_aod.c").read_text()
-    code += aod[aod.index("static int k9e_aod_tx"):]
+    code += extract(aod, r"^struct k9e_panel_write \{.*?^\};")
+    for name in ("aod_tx", "panel_apply", "aod_apply"):
+        code += extract(aod, rf"^(?:static )?int k9e_{name}\(.*?^\}}")
     code += text[text.index("static ssize_t feature_read"):text.index("static const struct file_operations")]
     for function in ("brightness_clone_store", "clone_max", "clone_get", "clone_set"):
         code += extract(text, rf"^static (?:int|ssize_t) {function}\(.*?^\}}")
