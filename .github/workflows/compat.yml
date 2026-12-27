@@ -67,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           for change in posix-timer-rcu forced-poweroff display-thermal thermal-notify embms-linkage infrared wlan ufs-health \
-                        touch-fod touch-modes touch-input gt9916 \
+                        touch-fod touch-modes touch-input gt9916 touch-supply \
                         panel panel-esd panel-alpha display-feature panel-icon panel-aod fod-session fod-contact fod-cancel \
                         charger charger-display charger-auth hyperos-io media reclaim-pages camera-reclaim mi-reclaim binder-freeze zram-idle; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
@@ -84,6 +84,7 @@ jobs:
           python3 -B tests/touch_lifecycle.py kernel
           python3 -B tests/touch_modes.py kernel
           python3 -B tests/touch_input.py kernel
+          python3 -B tests/touch_supply.py kernel
           python3 -B tests/gt9916.py kernel
           python3 -B tests/media_route.py kernel
           test ! -e kernel/drivers/zijin
@@ -180,7 +181,7 @@ jobs:
           for opt in ARCH_KEEP_MEMBLOCK QCOM_SMEM MODVERSIONS NETFILTER POWER_RESET_MSM AKSYS_QRD_FF INPUT_FF_MEMLESS \
                      SCSI_UFSHCD_QTI PROC_FS OF TREE_SRCU ZIJIN_K8_CHARGER BQ_FG_1S BQ_FUEL_GAUGE \
                      BQ_CLOUD_AUTHENTICATION BLK_WBT BLK_WBT_MQ ZRAM ZRAM_WRITEBACK TASK_DELAY_ACCT \
-                     NETFILTER_XT_MATCH_CONNBYTES COMPACTION SYSCTL CAM_RECLAIM MI_RECLAIM \
+                     NETFILTER_XT_MATCH_CONNBYTES COMPACTION SYSCTL CAM_RECLAIM MI_RECLAIM POWER_SUPPLY \
                      ARM64_4K_PAGES MEMCG ANDROID_BINDER_IPC ANDROID_BINDERFS; do
             grep -Fx "CONFIG_$opt=y" out/.config
           done
@@ -208,6 +209,10 @@ jobs:
             grep -E " [Tt] ${sym}$" "$RUNNER_TEMP/zijin-defined"
           done
           grep -E ' [Tt] mi_reclaim_worker([$][[:xdigit:]]+)?$' "$RUNNER_TEMP/zijin-defined"
+          if [[ $PROFILE == modular ]]; then
+            llvm-nm -u out/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core_module.ko > "$RUNNER_TEMP/syna-imports"
+            grep -w power_supply_is_system_supplied "$RUNNER_TEMP/syna-imports"
+          fi
           llvm-nm --defined-only out/drivers/android/binder.o > "$RUNNER_TEMP/binder-defined"
           grep -E ' [DdBb] binder_freeze_lock([$][[:xdigit:]]+)?$' "$RUNNER_TEMP/binder-defined"
           test -s out/block/blk-wbt.o
