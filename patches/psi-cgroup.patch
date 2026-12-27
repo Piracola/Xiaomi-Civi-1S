@@ -1,0 +1,104 @@
+From e2ad8ab04c5cdfc8dc2f382c45d248ab01dee991 Mon Sep 17 00:00:00 2001
+From: Chengming Zhou <zhouchengming@bytedance.com>
+Date: Fri, 26 Aug 2022 00:41:04 +0800
+Subject: [PATCH] sched/psi: Save percpu memory when !psi_cgroups_enabled
+
+Skip per-CPU accounting and task migration work for disabled cgroup
+pressure tracking. Keep the embedded psi_group used by this 5.4 tree.
+
+Link: https://github.com/torvalds/linux/commit/e2ad8ab04c5cdfc8dc2f382c45d248ab01dee991
+Signed-off-by: Chengming Zhou <zhouchengming@bytedance.com>
+Signed-off-by: Peter Zijlstra (Intel) <peterz@infradead.org>
+Acked-by: Johannes Weiner <hannes@cmpxchg.org>
+Link: https://lore.kernel.org/r/20220825164111.29534-4-zhouchengming@bytedance.com
+---
+ kernel/sched/psi.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c
+index bf8bc1b..ff76d5e 100644
+--- a/kernel/sched/psi.c
++++ b/kernel/sched/psi.c
+@@ -210,6 +210,7 @@ void __init psi_init(void)
+ {
+ 	if (!psi_enable) {
+ 		static_branch_enable(&psi_disabled);
++		static_branch_disable(&psi_cgroups_enabled);
+ 		return;
+ 	}
+ 
+@@ -911,7 +912,7 @@ void psi_memstall_leave(unsigned long *flags)
+ #ifdef CONFIG_CGROUPS
+ int psi_cgroup_alloc(struct cgroup *cgroup)
+ {
+-	if (static_branch_likely(&psi_disabled))
++	if (!static_branch_likely(&psi_cgroups_enabled))
+ 		return 0;
+ 
+ 	cgroup->psi.pcpu = alloc_percpu(struct psi_group_cpu);
+@@ -923,7 +924,7 @@ int psi_cgroup_alloc(struct cgroup *cgroup)
+ 
+ void psi_cgroup_free(struct cgroup *cgroup)
+ {
+-	if (static_branch_likely(&psi_disabled))
++	if (!static_branch_likely(&psi_cgroups_enabled))
+ 		return;
+ 
+ 	cancel_delayed_work_sync(&cgroup->psi.avgs_work);
+@@ -950,7 +951,7 @@ void cgroup_move_task(struct task_struct *task, struct css_set *to)
+ 	struct rq_flags rf;
+ 	struct rq *rq;
+ 
+-	if (static_branch_likely(&psi_disabled)) {
++	if (!static_branch_likely(&psi_cgroups_enabled)) {
+ 		/*
+ 		 * Lame to do this here, but the scheduler cannot be locked
+ 		 * from the outside, so we move cgroups from inside sched/.
+
+From 190ecb190a9cd8c0599d8499b901e3c32e87966a Mon Sep 17 00:00:00 2001
+From: Qian Cai <cai@lca.pw>
+Date: Sun, 23 Feb 2020 22:00:07 -0500
+Subject: [PATCH] cgroup: fix psi_show() crash on 32bit ino archs
+
+In this tree kernfs includes a generation in the upper 32 bits of
+cgroup IDs even on arm64. Match the root by inode as the pressure
+trigger path does. Only descendants have their own initialized PSI.
+
+Link: https://github.com/torvalds/linux/commit/190ecb190a9cd8c0599d8499b901e3c32e87966a
+Fixes: 743210386c03 ("cgroup: use cgrp->kn->id as the cgroup ID")
+Signed-off-by: Qian Cai <cai@lca.pw>
+Acked-by: Johannes Weiner <hannes@cmpxchg.org>
+Signed-off-by: Tejun Heo <tj@kernel.org>
+---
+ kernel/cgroup/cgroup.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/cgroup/cgroup.c b/kernel/cgroup/cgroup.c
+index d47db86..6910bc8 100644
+--- a/kernel/cgroup/cgroup.c
++++ b/kernel/cgroup/cgroup.c
+@@ -3765,21 +3765,21 @@ static int cpu_stat_show(struct seq_file *seq, void *v)
+ static int cgroup_io_pressure_show(struct seq_file *seq, void *v)
+ {
+ 	struct cgroup *cgrp = seq_css(seq)->cgroup;
+-	struct psi_group *psi = cgroup_id(cgrp) == 1 ? &psi_system : &cgrp->psi;
++	struct psi_group *psi = cgroup_ino(cgrp) == 1 ? &psi_system : &cgrp->psi;
+ 
+ 	return psi_show(seq, psi, PSI_IO);
+ }
+ static int cgroup_memory_pressure_show(struct seq_file *seq, void *v)
+ {
+ 	struct cgroup *cgrp = seq_css(seq)->cgroup;
+-	struct psi_group *psi = cgroup_id(cgrp) == 1 ? &psi_system : &cgrp->psi;
++	struct psi_group *psi = cgroup_ino(cgrp) == 1 ? &psi_system : &cgrp->psi;
+ 
+ 	return psi_show(seq, psi, PSI_MEM);
+ }
+ static int cgroup_cpu_pressure_show(struct seq_file *seq, void *v)
+ {
+ 	struct cgroup *cgrp = seq_css(seq)->cgroup;
+-	struct psi_group *psi = cgroup_id(cgrp) == 1 ? &psi_system : &cgrp->psi;
++	struct psi_group *psi = cgroup_ino(cgrp) == 1 ? &psi_system : &cgrp->psi;
+ 
+ 	return psi_show(seq, psi, PSI_CPU);
+ }
