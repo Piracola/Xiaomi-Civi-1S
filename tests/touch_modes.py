@@ -46,6 +46,12 @@ def build_test(kernel):
     ordered(function(xiaomi, "xiaomi_touch_publish"),
             "mutex_lock(&xiaomi_touch_dev.mutex)", "mutex_lock(&touch_sensor_lock)",
             "smp_store_release(", "synchronize_rcu()")
+    ordered(function(xiaomi, "palm_sensor_show"), "mutex_lock(&touch_sensor_lock)",
+            "value = pdata->palm_value", "pdata->palm_changed = false",
+            "mutex_unlock(&touch_sensor_lock)")
+    ordered(function(syna, "syna_tcm_early_suspend_work"), "mutex_lock(&syna_tcm_pm_mutex)",
+            "syna_tcm_palm_area_change_setting(1)", "syna_tcm_early_suspend(",
+            "mutex_unlock(&syna_tcm_pm_mutex)")
 
     types = xhdr[xhdr.index("#define VALUE_TYPE_SIZE"):xhdr.index("struct xiaomi_touch {")]
     limits = "\n".join(re.findall(r"(?m)^#define GRIP_(?:RECT|PARAMETER)_NUM .*", shdr))
@@ -65,14 +71,15 @@ def build_test(kernel):
             "xiaomi_touch_publish", "xiaomitouch_register_modedata",
             "xiaomitouch_unregister_modedata", "xiaomi_touch_put_data",
             "xiaomi_touch_dev_open", "xiaomi_touch_dispatch", "xiaomi_touch_dev_ioctl",
-            "xiaomi_touch_dev_mmap", "xiaomi_touch_dev_release")),
+            "xiaomi_touch_dev_mmap", "xiaomi_touch_dev_release",
+            "update_palm_sensor_value", "palm_sensor_show", "palm_sensor_store")),
         show,
         *(function(syna, f"syna_tcm_{name}") for name in (
             "has_mode_config", "get_mode_value", "get_mode_all", "reset_mode", "set_mode_long_value",
             "set_grip_rect", "deadzone_rejection", "edge_rejection", "corner_rejection",
             "pack_grip_zone", "update_grip_mode", "confirm_grip_mode", "get_grip_mode", "read_touchmode_data",
             "reinit_mode", "apply_grip_mode", "update_touchmode_data", "cmd_update_work",
-            "grip_mode_work", "set_cur_value", "pm_resume", "pm_suspend", "early_suspend",
+            "grip_mode_work", "set_cur_value", "palm_sensor_write", "pm_resume", "pm_suspend", "early_suspend",
             "resume_work", "suspend_work", "early_suspend_work")),
         TESTS,
     ])
@@ -103,11 +110,13 @@ typedef unsigned char u8;
 #define smp_store_release(p, v) (*(p) = (v))
 #define synchronize_rcu() ((void)0)
 #define _IOC_NR(n) ((n) & 0xff)
+#define _IO(type,nr) (((type) << 8) | (nr))
 #define MINOR(n) (n)
 #define LOGI(...) ((void)tcm_hcd)
 #define LOGE(...) ((void)tcm_hcd)
 #define LOGD(...) ((void)tcm_hcd)
 #define LOGN(...) ((void)tcm_hcd)
+#define pr_info(...) ((void)0)
 #define le2_to_uint(p) ((unsigned int)(p)[0] | ((unsigned int)(p)[1] << 8))
 #define kzalloc(n, flags) calloc(1, n)
 #define DEFINE_MUTEX(name) pthread_mutex_t name = PTHREAD_MUTEX_INITIALIZER
@@ -132,13 +141,16 @@ struct vm_area_struct {
 };
 struct xiaomi_touch_pdata {
     struct kref refs;
+    struct xiaomi_touch *device;
+    int palm_value;
+    bool palm_changed;
     struct xiaomi_touch_interface *touch_data[2];
     unsigned long phy_base;
     void *raw_data;
 };
 static struct xiaomi_touch_pdata *touch_pdata;
 static struct device dev;
-static struct {
+static struct xiaomi_touch {
     pthread_mutex_t mutex;
     struct device *dev;
 } xiaomi_touch_dev = { PTHREAD_MUTEX_INITIALIZER, &dev };
@@ -188,15 +200,37 @@ static struct { pthread_mutex_t mutex; } mod_pool = { PTHREAD_MUTEX_INITIALIZER 
 #define IS_NOT_FW_MODE(mode) false
 #define APP_STATUS_OK 0
 #define WAKEUP_GESTURE 1
-#define dev_get_drvdata(d) ((d) == &pdev.dev ? &panel : NULL)
+#define dev_get_drvdata(d) ((d) == &pdev.dev ? (void *)&panel : (void *)touch_pdata)
 #define syna_tcm_wait_hdl(h) (abort(), -EINVAL)
-#define update_palm_sensor_value(v) abort()
+static int kstrtouint(const char *s, int base, unsigned int *value)
+{
+    assert(base == 10);
+    return sscanf(s, "%u", value) == 1 ? 0 : -EINVAL;
+}
 static int resumes, suspends, early_suspends, releases, charger_resends;
 #define touch_resume(h) (++resumes)
 #define touch_suspend(h) (++suspends)
 #define touch_early_suspend(h) (++early_suspends)
 #define touch_free_objects(h) (++releases)
-#define syna_tcm_palm_area_change_setting(v) assert((v) == 1)
+static int palm_activations, palm_deactivations;
+static int syna_tcm_palm_area_change_setting(int v)
+{
+    assert(pthread_mutex_trylock(&syna_tcm_pm_mutex) == EBUSY);
+    assert(!panel.in_suspend && !panel.in_suspending && !panel.in_sleep);
+    if (v) {
+        ++palm_activations;
+        return 0;
+    }
+    ++palm_deactivations;
+    return -EIO;
+}
+static int touch_set_palm_mode(struct syna_tcm_hcd *h, bool enable)
+{
+    assert(h == &panel && pthread_mutex_trylock(&xiaomi_touch_dev.mutex) == EBUSY);
+    assert(pthread_mutex_trylock(&syna_tcm_pm_mutex) == EBUSY);
+    h->palm_sensor_enable = enable;
+    return 0;
+}
 /* touch_supply.py runs the real nested pause and resampling paths. */
 #define syna_tcm_pause_supply(h) assert((h) == &panel)
 #define syna_tcm_resume_supply(h) assert((h) == &panel)
@@ -300,7 +334,7 @@ static int transport(struct syna_tcm_hcd *h, int cmd, unsigned char *tx, unsigne
     }
     return 0;
 }
-static int notifications, grip_requests, game_requests, frees, copies_fail;
+static int notifications, grip_requests, game_requests, frees, copies_fail, copy_out_fail;
 static size_t copied_in, copied_out;
 #define xiaomi_touch_dev_get(n) ((n) == 7)
 #define kref_get(r) assert((r)->count++ > 0)
@@ -314,7 +348,7 @@ static void kref_put(struct kref *r, void (*release)(struct kref *))
 #define sysfs_notify(...) (++notifications)
 #define queue_work(...) (++game_requests)
 #define schedule_work(...) (++grip_requests)
-#define copy_to_user(d, s, n) (copied_out = (n), memcpy(d, s, n), 0)
+#define copy_to_user(d, s, n) (copy_out_fail ? 1 : (copied_out = (n), memcpy(d, s, n), 0))
 #define copy_from_user(d, s, n) (copies_fail ? 1 : (copied_in = (n), memcpy(d, s, n), 0))
 #define remap_pfn_range(v, start, pfn, size, prot) ((pfn) == 11 && (prot) == 1 ? 0 : -EINVAL)
 """
@@ -323,6 +357,24 @@ TESTS = r"""
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static bool entered, attempted, resume_read;
+static void check_palm_sensor(void)
+{
+    char out[PAGE_SIZE];
+    const int before = notifications;
+    assert(palm_sensor_store(&dev, NULL, "1", 1) == -EOPNOTSUPP);
+    provider.palm_sensor_write = syna_tcm_palm_sensor_write;
+    assert(palm_sensor_store(&dev, NULL, "1", 1) == 1);
+    assert(!update_palm_sensor_value(1) && touch_pdata->palm_changed);
+    assert(!update_palm_sensor_value(1) && notifications == before + 1);
+    assert(palm_sensor_show(&dev, NULL, out) == 2 && !strcmp(out, "1\n"));
+    assert(!touch_pdata->palm_changed);
+    assert(palm_sensor_store(&dev, NULL, "0", 1) == -EIO);
+    assert(!panel.palm_sensor_enable && palm_deactivations == 1);
+    assert(!update_palm_sensor_value(0) && notifications == before + 2);
+    assert(palm_sensor_show(&dev, NULL, out) == 2 && !strcmp(out, "0\n"));
+    provider.palm_sensor_write = NULL;
+}
+
 static void check_modes(void)
 {
     int (*m)[VALUE_TYPE_SIZE] = provider.touch_mode;
@@ -589,8 +641,11 @@ static void check_pm_transitions(struct file *f)
     assert(!syna_tcm_set_cur_value(Touch_Nonui_Mode, 0));
     syna_tcm_early_suspend_work(&panel.early_suspend_work);
     assert(panel.in_suspending && panel.wakeup_gesture_enabled && !panel.in_sleep);
+    assert(palm_activations == 1);
     syna_tcm_suspend_work(&panel.suspend_work);
     assert(panel.in_suspend && !panel.in_suspending && irq_on);
+    syna_tcm_early_suspend_work(&panel.early_suspend_work);
+    assert(palm_activations == 1);
     assert(early_suspends == 1 && suspends == 1 && releases == 1);
     pause_stop = true;
     assert(!pthread_create(&setter, NULL, nonui_deep_sleep, NULL));
@@ -602,6 +657,13 @@ static void check_pm_transitions(struct file *f)
     /* The other dispatch path cannot block behind PM or publish success. */
     assert(!xiaomi_touch_dev_ioctl(f, SET_CUR_VALUE, (uintptr_t)scalar));
     assert(scalar[0] == -EBUSY && notifications == before);
+    scalar[0] = 0;
+    assert(xiaomi_touch_dev_ioctl(f, 0x5400, (uintptr_t)scalar) == -EBUSY);
+    assert(scalar[0] == -EBUSY && notifications == before);
+    provider.palm_sensor_write = syna_tcm_palm_sensor_write;
+    assert(palm_sensor_store(&dev, NULL, "0", 1) == -EBUSY);
+    assert(!palm_deactivations);
+    provider.palm_sensor_write = NULL;
     syna_tcm_resume_work(&panel.resume_work);
     assert(!pthread_join(setter, NULL));
     pause_stop = false;
@@ -616,6 +678,8 @@ static void check_pm_transitions(struct file *f)
     assert(!syna_tcm_set_cur_value(Touch_Nonui_Mode, 2));
     syna_tcm_early_suspend_work(&panel.early_suspend_work);
     assert(panel.in_suspending && !panel.in_suspend && panel.in_sleep);
+    syna_tcm_early_suspend_work(&panel.early_suspend_work);
+    assert(palm_activations == 2);
     assert(syna_tcm_set_cur_value(Touch_Nonui_Mode, 0) == -EBUSY);
     assert(panel.nonui_status == 2 && panel.in_sleep);
     irq_error = -ENODEV;
@@ -666,6 +730,7 @@ static struct xiaomi_touch_pdata *bind_touch(void)
     struct xiaomi_touch_pdata *p = calloc(1, sizeof(*p));
     assert(p);
     p->refs.count = 1;
+    p->device = &xiaomi_touch_dev;
     p->touch_data[0] = p->touch_data[1] = &channel;
     xiaomi_touch_publish(p);
     return p;
@@ -724,6 +789,29 @@ int main(void)
     buf[2] = -2;
     assert(!xiaomi_touch_dev_ioctl(&f, SET_CUR_VALUE, arg));
     assert(buf[0] == -EINVAL && notifications == 1);
+    /* The stock TouchFeature HAL uses the ioctl return value for 0x5400.
+     * Existing tools still receive the same first word. */
+    buf[0] = 0;
+    assert(xiaomi_touch_dev_ioctl(&f, 0x5400, arg) == -EINVAL);
+    assert(buf[0] == -EINVAL && notifications == 1 && panel.doubletap_enable);
+    buf[0] = 0;
+    buf[1] = Touch_Active_MODE;
+    buf[2] = 1;
+    copy_out_fail = 1;
+    assert(xiaomi_touch_dev_ioctl(&f, 0x5400, arg) == -EFAULT && !buf[0]);
+    copy_out_fail = 0;
+    assert(xiaomi_touch_dev_ioctl(&f, 0x5400, arg) == -EOPNOTSUPP);
+    assert(buf[0] == -EOPNOTSUPP && !game_requests && notifications == 1);
+    buf[0] = 0;
+    buf[1] = Touch_Aim_Sensitivity;
+    assert(xiaomi_touch_dev_ioctl(&f, 0x5400, arg) == -EOPNOTSUPP);
+    assert(buf[0] == -EOPNOTSUPP && !game_requests && notifications == 1);
+    buf[0] = 0;
+    assert(!xiaomi_touch_dev_ioctl(&f, 0x5401, arg));
+    assert(buf[0] == -EOPNOTSUPP && copied_out == sizeof(int));
+    buf[0] = 0;
+    assert(!xiaomi_touch_dev_ioctl(&f, 0x5406, arg));
+    assert(buf[0] == -EOPNOTSUPP && notifications == 1);
     buf[0] = 0;
     buf[1] = -1;
     assert(xiaomi_touch_dev_ioctl(&f, GET_CUR_VALUE, arg) == -EINVAL);
@@ -764,6 +852,7 @@ int main(void)
     assert(provider.long_mode_value[0] == EDGE_ZONE);
     check_modes();
     check_pm_transitions(&f);
+    check_palm_sensor();
     buf[1] = THP_LOCK_SCAN_MODE;
     buf[2] = MAX_BUF_SIZE - 4;
     grip[buf[2] - 1] = 77;
@@ -775,9 +864,12 @@ int main(void)
     assert(xiaomi_touch_dev_ioctl(&f, SET_LONG_VALUE, arg) == -EINVAL);
 
     xiaomi_touch_publish(NULL);
+    assert(update_palm_sensor_value(1) == -ENODEV);
     kref_put(&p->refs, xiaomi_touch_put_data);
     assert(!frees);
     p = bind_touch();
+    assert(!p->palm_value && !update_palm_sensor_value(1));
+    assert(palm_sensor_show(&dev, NULL, out) == 2 && !strcmp(out, "1\n"));
     assert(xiaomi_touch_dev_ioctl(&f, GET_MODE_VALUE, arg) == -ENODEV);
     assert(xiaomi_touch_dev_mmap(&f, &map) == -ENODEV);
     assert(!xiaomi_touch_dev_release(&node, &f) && frees == 1);
@@ -824,4 +916,4 @@ if __name__ == "__main__":
                         "-Wno-unused-but-set-variable",
                         "-x", "c", "-", "-o", str(exe)], input=source, text=True, check=True)
         subprocess.run([str(exe)], check=True, timeout=10)
-    print("K9E mode dispatch, firmware errors, bounds, concurrent unregister and rebind tests passed")
+    print("K9E mode dispatch, HAL errors, palm sensor, bounds, unregister and rebind tests passed")

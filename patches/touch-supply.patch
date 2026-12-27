@@ -1,5 +1,5 @@
 diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
-index aa4dede..9b58568 100644
+index 410c4da..39b1e8c 100644
 --- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
 +++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c
 @@ -1196,7 +1196,10 @@ static void syna_tcm_dispatch_report(struct syna_tcm_hcd *tcm_hcd)
@@ -185,7 +185,7 @@ index aa4dede..9b58568 100644
  
  	return;
  }
-@@ -3981,15 +4014,15 @@ static void syna_tcm_resume_work(struct work_struct *work)
+@@ -3976,15 +4009,15 @@ static void syna_tcm_resume_work(struct work_struct *work)
  
  	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
  
@@ -207,19 +207,21 @@ index aa4dede..9b58568 100644
  
  	LOGN(tcm_hcd->pdev->dev.parent, "-----exit-----%s\n", __func__);
  
-@@ -4005,9 +4038,11 @@ static void syna_tcm_early_suspend_work(struct work_struct *work)
- 	syna_tcm_palm_area_change_setting(1);
+@@ -3999,11 +4032,13 @@ static void syna_tcm_early_suspend_work(struct work_struct *work)
+ 
  	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
  
 +	syna_tcm_pause_supply(tcm_hcd);
  	mutex_lock(&syna_tcm_pm_mutex);
+ 	if (!tcm_hcd->in_suspending && !tcm_hcd->in_sleep && !tcm_hcd->in_suspend)
+ 		syna_tcm_palm_area_change_setting(1);
  	retval = syna_tcm_early_suspend(&tcm_hcd->pdev->dev);
  	mutex_unlock(&syna_tcm_pm_mutex);
 +	syna_tcm_resume_supply(tcm_hcd);
  
  	LOGN(tcm_hcd->pdev->dev.parent, "-----exit-----%s\n", __func__);
  
-@@ -4022,9 +4057,11 @@ static void syna_tcm_suspend_work(struct work_struct *work)
+@@ -4018,9 +4053,11 @@ static void syna_tcm_suspend_work(struct work_struct *work)
  
  	LOGN(tcm_hcd->pdev->dev.parent, "-----enter-----%s\n", __func__);
  
@@ -231,7 +233,7 @@ index aa4dede..9b58568 100644
  	tcm_hcd->fb_ready = 0;
  
  	LOGN(tcm_hcd->pdev->dev.parent, "-----exit-----%s\n", __func__);
-@@ -5698,18 +5735,19 @@ static const struct file_operations tpdbg_operations = {
+@@ -5696,18 +5733,19 @@ static const struct file_operations tpdbg_operations = {
  #endif
  
  #ifdef SYNAPTICS_POWERSUPPLY_CB
@@ -261,7 +263,7 @@ index aa4dede..9b58568 100644
  }
  
  static void syna_tcm_power_supply_work(struct work_struct *work)
-@@ -5717,20 +5755,40 @@ static void syna_tcm_power_supply_work(struct work_struct *work)
+@@ -5715,20 +5753,40 @@ static void syna_tcm_power_supply_work(struct work_struct *work)
  	struct syna_tcm_hcd *tcm_hcd =
  		container_of(to_delayed_work(work), struct syna_tcm_hcd,
  			     power_supply_work);
@@ -313,7 +315,7 @@ index aa4dede..9b58568 100644
  }
  
  static int syna_tcm_power_supply_event(struct notifier_block *nb, unsigned long event, void *ptr)
-@@ -5738,7 +5796,8 @@ static int syna_tcm_power_supply_event(struct notifier_block *nb, unsigned long
+@@ -5736,7 +5794,8 @@ static int syna_tcm_power_supply_event(struct notifier_block *nb, unsigned long
  	struct syna_tcm_hcd *tcm_hcd =
  		container_of(nb, struct syna_tcm_hcd, power_supply_notifier);
  
@@ -323,7 +325,7 @@ index aa4dede..9b58568 100644
  	return 0;
  }
  #endif
-@@ -6075,6 +6134,8 @@ static int syna_tcm_probe(struct platform_device *pdev)
+@@ -6073,6 +6132,8 @@ static int syna_tcm_probe(struct platform_device *pdev)
  	tcm_hcd->irq = irq;
  
  	mutex_init(&tcm_hcd->extif_mutex);
@@ -332,7 +334,7 @@ index aa4dede..9b58568 100644
  	mutex_init(&tcm_hcd->reset_mutex);
  	mutex_init(&tcm_hcd->irq_en_mutex);
  	mutex_init(&tcm_hcd->io_ctrl_mutex);
-@@ -6427,6 +6488,16 @@ prepare_modules:
+@@ -6425,6 +6486,16 @@ prepare_modules:
  		if (retval)
  			dev_warn(&pdev->dev, "touch debug attribute failed: %d\n", retval);
  	}
@@ -349,7 +351,7 @@ index aa4dede..9b58568 100644
  #endif
  	return 0;
  
-@@ -6529,11 +6600,13 @@ static int syna_tcm_remove(struct platform_device *pdev)
+@@ -6527,11 +6598,13 @@ static int syna_tcm_remove(struct platform_device *pdev)
  	sysfs_remove_file(tcm_hcd->sysfs_dir, &kobj_attr_cb_debug.attr);
  	xiaomitouch_unregister_modedata(0, p_xiaomi_touch_interfaces);
  #endif
@@ -367,7 +369,7 @@ index aa4dede..9b58568 100644
  	cancel_delayed_work_sync(&tcm_hcd->power_supply_work);
  #endif
 diff --git a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
-index 5673398..7d6449d 100644
+index 569b7e1..072069b 100644
 --- a/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
 +++ b/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.h
 @@ -53,6 +53,7 @@

@@ -43,6 +43,14 @@ def build_test(kernel):
     ordered(function(src, "touch_report"), "mutex_lock(&touch_hcd->report_mutex)",
             "touch_parse_report()", "touch_update_fod_slot()", "ABS_MT_POSITION_Y",
             "touch_report_fod_width(idx)", "mutex_unlock(&touch_hcd->report_mutex)")
+    ordered(function(src, "touch_early_suspend"), "touch_free_objects(tcm_hcd)")
+    ordered(function(core, "syna_tcm_early_suspend"), "touch_early_suspend(tcm_hcd)")
+    ordered(function(src, "touch_set_palm_mode"), "mutex_lock(&touch_hcd->report_mutex)",
+            "touch_update_palm_locked(false)", "palm_sensor_enable = enabled",
+            "mutex_unlock(&touch_hcd->report_mutex)")
+    ordered(function(core, "syna_tcm_palm_sensor_write"), "mutex_trylock(&syna_tcm_pm_mutex)",
+            "touch_set_palm_mode(", "syna_tcm_palm_area_change_setting(0)",
+            "mutex_unlock(&syna_tcm_pm_mutex)")
     ordered(function(src, "touch_set_input_reporting"),
             "WRITE_ONCE(touch_hcd->init_touch_ok, false)", "touch_free_objects(",
             "mutex_lock(&touch_hcd->report_mutex)", "touch_check_input_params()",
@@ -50,12 +58,14 @@ def build_test(kernel):
             "mutex_unlock(&touch_hcd->report_mutex)")
     types = src[src.index("#define TYPE_B_PROTOCOL"):src.index("#define CENTER_X_MONA")]
     functions = ("touch_clear_fod_width", "touch_fod_down_event", "touch_fod_up_event",
-                 "touch_release_slots_locked", "touch_set_fod_mode", "touch_free_objects",
+                 "touch_update_palm_locked", "touch_set_palm_mode", "touch_release_slots_locked",
+                 "touch_set_fod_mode", "touch_free_objects", "touch_early_suspend",
                  "touch_get_report_data", "touch_parse_report", "touch_update_fod_slot",
                  "touch_report_fod_width", "touch_has_fod_report",
                  "touch_report", "touch_set_input_params", "touch_check_input_params",
                  "touch_flush_slots", "touch_remove")
-    return MOCKS + types + "".join(function(src, name) for name in functions) + REPLAY
+    return (MOCKS + types + "".join(function(src, name) for name in functions)
+            + function(core, "syna_tcm_palm_sensor_write") + REPLAY)
 
 
 MOCKS = r"""
@@ -90,13 +100,14 @@ struct syna_tcm_hcd {
     void (*report_touch)(void);
     struct syna_tcm_buffer in, config;
     struct { unsigned int id; struct syna_tcm_buffer buffer; } report;
-    bool in_suspend, in_suspending, wakeup_gesture_enabled;
+    bool in_suspend, in_suspending, in_sleep, wakeup_gesture_enabled;
     bool fod_display_enabled, fod_enabled, fod_finger;
     int finger_unlock_status;
     int palm_sensor_enable, palm_enable_status;
 } control = { .hw_if = &hw };
 struct input_dev { int slot; } dev;
 struct mutex { bool held; };
+static struct mutex syna_tcm_pm_mutex;
 enum { ABS_MT_WIDTH_MAJOR=0x32, ABS_MT_WIDTH_MINOR, ABS_MT_POSITION_X=0x35,
        ABS_MT_POSITION_Y, BTN_INFO=0x152, BTN_TOUCH, BTN_TOOL_FINGER,
        KEY_GOTO, KEY_WAKEUP, INPUT_MT_DIRECT, MT_TOOL_FINGER };
@@ -129,7 +140,37 @@ static void mutex_lock(struct mutex *m)
     m->held = true;
 }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
-static void update_palm_sensor_value(int v) { assert(0); }
+static bool mutex_trylock(struct mutex *m)
+{
+    if (m->held) return false;
+    m->held = true;
+    return true;
+}
+static int palm_events, palm_state, palm_commands, palm_error;
+static bool palm_service = true;
+static int missed_palm;
+#define gloab_tcm_hcd (&control)
+static int update_palm_sensor_value(int v)
+{
+    assert(control.palm_sensor_enable && report_lock->held);
+    assert(v == control.palm_enable_status);
+    /* touch_modes.py exercises the actual service and its notification gate. */
+    if (!palm_service) {
+        ++missed_palm;
+        return -ENODEV;
+    }
+    if (v == palm_state) return 0;
+    ++palm_events;
+    palm_state = v;
+    return 0;
+}
+static int syna_tcm_palm_area_change_setting(int v)
+{
+    assert(!v && !control.in_suspend && !report_lock->held && !control.palm_sensor_enable);
+    assert(syna_tcm_pm_mutex.held && !control.in_sleep && !control.in_suspending);
+    ++palm_commands;
+    return palm_error;
+}
 static int input_mt_init_slots(struct input_dev *d, int count, int flags)
 {
     assert(count == 3 && flags == INPUT_MT_DIRECT);
@@ -225,6 +266,108 @@ static void replay(void)
     control.report_touch();
 }
 
+static void early_blank(void)
+{
+    before_lock = NULL;
+    control.in_suspending = true;
+    assert(!touch_free_objects(&control));
+}
+static void stop_touch(void)
+{
+    before_lock = NULL;
+    touch_hcd->suspend_touch = true;
+    assert(!touch_free_objects(&control));
+}
+static void finish_blank(void)
+{
+    before_lock = NULL;
+    control.in_suspend = true;
+    assert(!touch_free_objects(&control));
+}
+
+static void check_palm_frames(struct object_data *objects)
+{
+    assert(!control.palm_sensor_enable && !palm_events);
+    objects[1].status = PALM;
+    replay();
+    assert(!state[1].active && state[0].active && state[2].active && !palm_events);
+    objects[1].status = GLOVED_FINGER;
+    replay();
+    assert(state[1].active && !palm_events);
+    assert(!syna_tcm_palm_sensor_write(1) && !palm_commands);
+
+    /* A finger lifted in a higher slot cannot clear a live palm. */
+    objects[0].status = PALM;
+    objects[2].status = LIFT;
+    replay();
+    assert(palm_state == 1 && palm_events == 1 && !state[0].active && !state[2].active);
+    assert(touching && tool && state[1].active);
+    objects[1].status = PALM;
+    replay();
+    assert(!state[1].active && !touching && !tool && palm_events == 1);
+    /* Reverse the slot ordering. No transient clear or duplicate event. */
+    objects[0].status = LIFT;
+    replay();
+    assert(palm_events == 1 && palm_state == 1);
+    objects[1].status = GLOVED_FINGER;
+    replay();
+    assert(palm_events == 2 && !palm_state && state[1].active);
+    objects[1].status = PALM;
+    replay();
+    assert(palm_events == 3 && !state[1].active);
+    config[3] = 40;
+    replay();
+    config[3] = 48;
+    assert(palm_events == 3 && palm_state == 1);
+    assert(!touch_early_suspend(&control));
+    assert(!palm_state && palm_events == 4 && !palm_commands);
+    touch_hcd->suspend_touch = false;
+    replay();
+    assert(palm_state && palm_events == 5);
+    control.in_suspend = true;
+    assert(!syna_tcm_palm_sensor_write(0));
+    assert(!palm_state && palm_events == 6 && !palm_commands && !control.palm_sensor_enable);
+    control.in_suspend = false;
+    replay();
+    assert(!palm_state && palm_events == 6);
+    assert(!syna_tcm_palm_sensor_write(1));
+    replay();
+    palm_error = -EIO;
+    assert(syna_tcm_palm_sensor_write(0) == -EIO);
+    assert(!palm_state && palm_events == 8 && palm_commands == 1);
+    palm_error = 0;
+    assert(!syna_tcm_palm_sensor_write(0) && palm_commands == 2 && palm_events == 8);
+    assert(!syna_tcm_palm_sensor_write(1));
+    palm_service = false;
+    replay();
+    assert(missed_palm == 1 && !palm_state && control.palm_enable_status);
+    palm_service = true;
+    replay(); replay(); /* The new service has no cached state. */
+    assert(palm_state && palm_events == 9);
+    palm_state = 0; /* A second rebind with no subsequent controller frame. */
+    assert(!syna_tcm_palm_sensor_write(1) && palm_state && palm_events == 10);
+    assert(!syna_tcm_palm_sensor_write(1) && palm_events == 10);
+    before_lock = early_blank;
+    replay();
+    assert(!palm_state && palm_events == 11 && !touching && !tool);
+    assert(!syna_tcm_palm_sensor_write(0) && palm_commands == 2);
+    control.in_suspending = false;
+    control.in_sleep = true;
+    assert(!syna_tcm_palm_sensor_write(0) && palm_commands == 2);
+    control.in_sleep = false;
+    assert(!syna_tcm_palm_sensor_write(1));
+    before_lock = stop_touch;
+    replay();
+    assert(!palm_state && palm_events == 11 && !touching && !tool);
+    touch_hcd->suspend_touch = false;
+    assert(!syna_tcm_palm_sensor_write(0) && palm_commands == 3);
+    objects[0].status = objects[2].status = FINGER;
+    objects[1].status = GLOVED_FINGER;
+    replay();
+    assert(state[0].active && state[1].active && state[2].active);
+    assert(!key && !contact && !downs && !ups && !info_events);
+}
+
 int main(void)
 {
     struct object_data parsed[3] = {0};
@@ -256,6 +399,7 @@ int main(void)
     assert(touching && !key && !writes[0] && !writes[1] && !writes[2]);
     assert(state[0].x == 20 && state[1].y == 384 && state[2].x == 44);
     assert(!contact && !downs && !ups);
+    check_palm_frames(contacts);
     assert(!touch_set_fod_mode(&control, 1, true, &requested));
     board.x_flip = true;
     replay();
@@ -322,7 +466,14 @@ int main(void)
     assert(!touch_free_objects(&control));
     assert(!key && !touching && !state[1].active && !state[2].active);
     assert(!touch_free_objects(&control) && !contact && ups == 4 && downs == 4);
-    control.in_suspend = control.wakeup_gesture_enabled = true;
+    assert(!syna_tcm_palm_sensor_write(1));
+    const int before_blank = palm_events;
+    control.wakeup_gesture_enabled = true;
+    contacts[0].status = PALM;
+    before_lock = finish_blank;
+    replay(); /* A pre-blank DOWN queued behind slot release must stay cancelled. */
+    assert(control.in_suspend && !key && !contact && !touching && downs == 4);
+    assert(!palm_state && palm_events == before_blank);
     for (int disable = 0; disable <= 1; disable++) {
         contacts[1].status = FINGER;
         contacts[2].status = LIFT;
@@ -330,6 +481,10 @@ int main(void)
         data->gesture_id = GESTURE_TOUCH_AND_HOLD_DOWN_EVENT;
         replay();
         assert(key && tool && touching && state[1].active);
+        assert(!palm_state && palm_events == before_blank && !state[0].active);
+        data->gesture_id = GESTURE_TOUCH_AND_HOLD_MOVE_EVENT;
+        replay();
+        assert(key && state[1].active && !palm_state && palm_events == before_blank);
         if (disable) {
             assert(!touch_set_fod_mode(&control, -1, false, &requested));
             assert(!contact && !key && !touching && !tool && !state[1].active);
@@ -341,6 +496,8 @@ int main(void)
         assert(!state[1].active && !state[1].major && !state[1].minor);
         assert(ctx.prev_status[1] == LIFT && !ctx.report_mutex.held);
     }
+    assert(!syna_tcm_palm_sensor_write(0) && !palm_state && palm_events == before_blank);
+    contacts[0].status = LIFT;
     control.in_suspend = false;
     unsigned int previous = downs;
     assert(previous == ups && !contact);
@@ -499,6 +656,7 @@ int main(void)
     assert(info_events == before + 1 && unregistered == 1 && ups == downs);
     assert(!touch_remove(&control) && unregistered == 1 && ups == downs);
     assert(touch_set_fod_mode(&control, 1, true, &requested) == -ENODEV);
+    assert(syna_tcm_palm_sensor_write(1) == -ENODEV);
     return 0;
 }
 """
@@ -513,4 +671,4 @@ if __name__ == "__main__":
                         "-Wno-unused-parameter", "-x", "c", "-", "-o", str(exe)],
                        input=source, text=True, check=True)
         subprocess.run([str(exe)], check=True, timeout=10)
-    print("K9E frame parser, FOD contact edges, cancellation, removal and slot tests passed")
+    print("K9E frames, palm transitions, FOD contact edges, cancellation, removal and slot tests passed")
