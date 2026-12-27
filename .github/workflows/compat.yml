@@ -74,6 +74,7 @@ jobs:
           done
           python3 -B tests/posix_timer.py kernel
           python3 -B tests/forced_poweroff.py kernel
+          python3 -B tests/ufs_lifecycle.py kernel
           python3 tests/display_thermal.py kernel
           python3 -B tests/touch_lifecycle.py kernel
           python3 -B tests/touch_modes.py kernel
