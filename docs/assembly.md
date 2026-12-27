@@ -2,7 +2,24 @@
 
 **暂不可刷。** 只在电脑上验证了文件间的匹配关系。原厂包和两套签名链已核对，SELinux 严格编译未通过。手机的当前状态、启动策略、选屏和独立恢复能力仍需确认。主线保留原厂 OS1.0.12.0.ULPCNXM 的用户空间和固件。
 
-**本页的历史配套镜像为 `5.4.302-qgki-modular-aac5cf9557-6750-local`。** [修复温控通知](https://github.com/Piracola/Xiaomi-Civi-1S/commit/aac5cf9557958334a42cfe92d9b44ffc5b3f501ece0bfa200c33cbc53f151e86)之后在电脑上重新编译和装配。目标是 WCN6750 模块版。其余配置验证内置与独立模块的差异以及另一套无线驱动。[后续主线](runtime.md)已经修订关机、充电、触控和息屏显示。本页的历史镜像未包含这些修复，不同批次或配置的模块不可混用。
+## 6bd4be1 配套复验
+
+本批只装配[普通内核 WCN6750 模块版](backport-builds.csv) `5.4.302-qgki-modular-6bd4be13d2-6750-local`。首次写入时主机磁盘耗尽，已丢弃中断的签名产物。停机备份与恢复后的容器分别核对 20 项启动输入和 25 项 vendor 输入，全部匹配后重新装配。四个分区必须来自同一批次。
+
+| 核对项 | 本批结果及边界 |
+| --- | --- |
+| 分区内容 | 11 个镜像中仅 boot、vendor_boot、vendor、vbmeta 改动。DTBO 仍为原厂，vendor_boot 只替换索引 7 的基础树。vendor 回读 5,370 个路径，含 106 个模块，保留的 5,367 项元数据一致 |
+| 签名与反例 | 顶层按本次离线测试公钥验证，系统子链按原厂公钥验证，AVB 标志为 0。libavb 的 10 个原厂场景和 16 个候选及交叉场景符合预期。互换公钥、提高回滚门槛、缺少请求的分区或混入另一批启动镜像均被拒绝。测试私钥已销毁，设备是否接受该签名未知 |
+| vendor 完整性 | 两个方向单独混用 vendor 时，启动分区的元数据检查均可通过，完整校验树和 verity 均拒绝。正常组合验证成功，独立重算的 13,385,728 字节 FEC 校验数据一致。把数据区最后一个零字节改成 1 后，验证在偏移 1,679,265,792 的块失败 |
+| 系统接口 | 从最终 boot 中回读 Image、内嵌配置和版本。用同版系统与重新提取的 vendor 运行 checkvintf，实际 5.4.302 和边界对照 5.4.61 通过，5.4.60 被拒绝。vendor 的 56 份 VINTF 和 11 份 SELinux 文件与原厂逐项一致 |
+| **严格策略未通过** | 10 份 CIL 输入按三种顺序、策略版本 30 和 33 分别编译。每次均退出 255，有 202 条 neverallow 诊断，其中平台文件 145 条，厂商目录的版本化公共文件 57 条，共引用 538 条 allow 记录。各组与原厂对应日志逐字相同。未放宽检查，实际启动加载的策略及服务权限仍待确认 |
+| 电脑恢复演练 | 将同版线刷包的 super 展开成临时文件，先按 OTA 摘要核对 6 个逻辑分区。替换四件后，其余 5 个逻辑分区保持不变。只还原 vbmeta 不匹配任何一套。全量还原后四项摘要及整个 9,126,805,504 字节 super 的 SHA-256 均与初始值一致。未操作手机、切槽或执行线刷脚本 |
+
+本地留存的装配审计包 SHA-256 为 `560271f69c086cc37f441c0bd082b614eb7694628f597484df75a67735872952`，恢复前后的 super 为 `e567c3bb12cb81515cc17bc5d5957daef2ca9ac43c42c02a5d6fea5883e0b3ee`。硬件与恢复条件见[实机准入](#恢复与实机准入)，未决项见[回移清单](backports.md)。
+
+## aac5cf9557 历史批次
+
+**以下历史记录对应 `5.4.302-qgki-modular-aac5cf9557-6750-local`。** [修复温控通知](https://github.com/Piracola/Xiaomi-Civi-1S/commit/aac5cf9557958334a42cfe92d9b44ffc5b3f501ece0bfa200c33cbc53f151e86)之后在电脑上重新编译和装配。目标是 WCN6750 模块版。其余配置验证内置与独立模块的差异以及另一套无线驱动。[后续主线](runtime.md)已经修订关机、充电、触控和息屏显示。这批历史镜像未包含这些修复，不同批次或配置的模块不可混用。
 
 [分批记录](assembly.csv)共 22 行，包含五轮各四个 CI 作业和两次独立本地构建。沿用 [5.4.302 qGKI](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa) 基线。前两轮验证[模块目录](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51936209411)和[充电与存储](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51939362824)，后续三轮依次增加 [PMIC 温控检查](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51970308485)、[两种设备树合并方式](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51971121409)和[温控模块修复](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51972729431)。这三轮 12 个作业全部成功，已逐一核对报告压缩包摘要。各组检查 392 个原厂位置，覆盖其中 390 个，两种无线配置合计覆盖 392 个。后三轮的 `module_layout` 均为 `0xef2c4a24`，各组编译日志仍有两条 Binder 函数未使用的警告。CI 仅上传诊断文件。
 

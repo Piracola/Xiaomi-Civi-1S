@@ -8,6 +8,7 @@
 | [51916861070](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51916861070) 隔离目录依赖模拟 | [驱动验收](compatibility.md) · [装载计划](load-plan.csv) |
 | [51928385623](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51928385623) 分目录测量，提交 [4e3e770242](https://github.com/Piracola/Xiaomi-Civi-1S/commit/4e3e770242e6eba215df4958646e9eb0f44311759e83835b3dc24e6434b73c9c) | [集成摘要](integration-summary.csv) · [WCN6750 安装文件](integration-layout.csv) |
 | `aac5cf9557` 本地配套镜像 | [适配后的启动脚本](assembly.md#启动时分别加载什么) · [分区验收](assembly.md#本地镜像的验收范围) · [恢复条件](assembly.md#恢复与实机准入) |
+| `6bd4be13d2` 本地 WCN6750 模块版 | [同批分区与交叉验证](assembly.md#6bd4be1-配套复验) · [构建摘要](backport-builds.csv) |
 
 ## 启动阶段与文件位置
 
