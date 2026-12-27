@@ -25,7 +25,7 @@
 --- a/drivers/power/supply/qti_battery_charger.c
 +++ b/drivers/power/supply/qti_battery_charger.c
 @@ -175,6 +175,10 @@
- 		return id == BATT_CHG_CTRL_LIM;
+ 		return id == BATT_CHG_CTRL_LIM || id == BATT_CONSTANT_CURRENT;
  	if (opcode != BC_XM_STATUS_GET && opcode != BC_XM_STATUS_SET)
  		return false;
 +#ifdef CONFIG_BQ_CLOUD_AUTHENTICATION
@@ -44,8 +44,8 @@
 +	k8->sn_uncertain = false;
 +#endif
  	if (k8->opcode) {
- 		k8->opcode = 0;
- 		k8->status = error;
+ 		if (k8->sending && error == -ENOTCONN)
+ 			k8->interrupted_opcode = k8->opcode;
 @@ -230,6 +238,15 @@
  		spin_unlock_irqrestore(&k8->lock, flags);
  		goto out;

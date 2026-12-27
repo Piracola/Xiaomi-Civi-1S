@@ -69,12 +69,13 @@ def host_check(kernel, opts):
     values = {"XM_PROP_" + k: v for k, v in IDS.items()}
     values.update(XM_PROP_UVDM_STATE=60, XM_PROP_MAX=100,
                   BATTERY_RESISTANCE=0, BATT_RESISTANCE=22, BATT_CHG_CTRL_LIM=10,
-                  BATT_CAPACITY=4)
+                  BATT_CONSTANT_CURRENT=12, BATT_CAPACITY=4)
     checks = [f'_Static_assert({name} == {v}, "{name}");' for name, v in values.items()]
     body = source[source.index("int battery_chg_write("):
                   source.index("static int get_property_id(")]
     for name in ("battery_chg_state_cb", "fb_notifier_callback",
-                 "battery_psy_set_charge_current", "power_supply_read_temp"):
+                 "get_property_id", "battery_psy_set_fcc", "battery_psy_set_charge_current",
+                 "battery_psy_set_prop", "power_supply_read_temp"):
         body += re.search(r"^static (?:int|void) " + name + r"\(.*?^\}",
                           source, re.MULTILINE | re.DOTALL)[0] + "\n"
     vendor = (path / "qti_battery_charger_xiaomi.c").read_text()
@@ -237,10 +238,16 @@ enum pmic_glink_state { PMIC_GLINK_STATE_DOWN, PMIC_GLINK_STATE_UP };
 #define spin_unlock_irqrestore(p,f) do { assert(f); mutex_unlock(p); } while (0)
 #define reinit_completion(p) ((p)->done = 0)
 #define complete(p) ((p)->done = 1)
-#define wait_for_completion_timeout(p,t) ((p)->done)
+static int finish_wait(struct completion *p);
+#define wait_for_completion_timeout(p,t) finish_wait(p)
 """
 
 TRANSPORT = r"""
+#include <limits.h>
+enum power_supply_property {
+    POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT=1, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT
+};
+union power_supply_propval { int intval; };
 struct notifier_block { int dummy; };
 struct mi_disp_notifier { void *data; };
 struct power_supply { void *priv; };
@@ -252,6 +259,7 @@ static ktime_t now_ms = 10;
 #define power_supply_get_drvdata(p) ((p)->priv)
 struct psy_state {
     u32 prop[XM_PROP_MAX], prop_count, opcode_get, opcode_set;
+    enum power_supply_property map[BATT_PROP_MAX];
     void *psy;
 };
 struct battery_chg_dev {
@@ -273,17 +281,40 @@ static int pmic_glink_write(struct battery_chg_dev *, void *, int);
 SCENARIOS = r"""
 enum { SUCCESS, SILENT, TRANSPORT_ERROR, DENIED, WRONG_ID, WRONG_OP, TRUNCATED,
        WRONG_OWNER, WRONG_TYPE, LINK_DROP, QUIESCE, SERIAL, PARTIAL, RESET_DURING_SN,
-       RESET_BEFORE_TX };
+       RESET_BEFORE_TX, RESET_WITHOUT_REPLY, EDGE_ACK, EDGE_REJECT, EDGE_ABORT,
+       EDGE_RESET, TX_TIMEOUT, RESET_TX_FAILED, UP_AFTER_RETURN, ACK_WHILE_DOWN };
 static unsigned int serial_words;
 static unsigned int scenario, calls;
 static struct battery_charger_resp_msg reply;
+static struct battery_chg_dev *waiting;
+static int finish_wait(struct completion *p)
+{
+    struct battery_chg_dev *d = waiting;
+    if (!d)
+        return p->done;
+    waiting = NULL;
+    assert(p == &d->k8.done && !p->done && !d->k8.lock && d->rw_lock);
+    /* The timer expired, but the receiver acquires k8.lock before the caller. */
+    if (scenario == EDGE_RESET) {
+        battery_chg_state_cb(d, PMIC_GLINK_STATE_DOWN);
+        battery_chg_state_cb(d, PMIC_GLINK_STATE_UP);
+    } else if (scenario == EDGE_ABORT) {
+        k8_abort(d, -ESHUTDOWN);
+    } else {
+        reply.ret_code = scenario == EDGE_REJECT;
+        assert(k8_handle_reply(d, &reply, sizeof(reply)));
+    }
+    assert(p->done);
+    return 0;
+}
 static int pmic_glink_write(struct battery_chg_dev *dev, void *data, int len)
 {
     struct battery_charger_req_msg *req = data;
     assert(dev->rw_lock && len == sizeof(*req));
     if (req->hdr.opcode == BC_XM_STATUS_SET && req->property_id == XM_PROP_FB_BLANK_STATE)
         assert(req->value == dev->blank_state);
-    if (scenario == RESET_BEFORE_TX) {
+    if (scenario == RESET_BEFORE_TX || scenario == RESET_WITHOUT_REPLY ||
+        scenario == RESET_TX_FAILED) {
         /* The link can cycle after request setup and before the wire send. */
         battery_chg_state_cb(dev, PMIC_GLINK_STATE_DOWN);
         battery_chg_state_cb(dev, PMIC_GLINK_STATE_UP);
@@ -293,7 +324,20 @@ static int pmic_glink_write(struct battery_chg_dev *dev, void *data, int len)
         .hdr = req->hdr, .property_id = req->property_id, .value = 459
     };
     switch (scenario) {
+    case RESET_WITHOUT_REPLY:
     case SILENT: return 0;
+    case TX_TIMEOUT: return -ETIMEDOUT;
+    case RESET_TX_FAILED: return -EIO;
+    case UP_AFTER_RETURN:
+    case ACK_WHILE_DOWN:
+        battery_chg_state_cb(dev, PMIC_GLINK_STATE_DOWN);
+        if (scenario == ACK_WHILE_DOWN)
+            assert(k8_handle_reply(dev, &reply, sizeof(reply)));
+        return 0;
+    case EDGE_ACK: case EDGE_REJECT: case EDGE_ABORT: case EDGE_RESET:
+        assert(!waiting);
+        waiting = dev;
+        return 0;
     case TRANSPORT_ERROR: return -EIO;
     case DENIED: reply.ret_code = 1; break;
     case WRONG_ID: reply.property_id = XM_PROP_CELL2_VOLT; break;
@@ -345,6 +389,48 @@ int main(void)
     assert(read_property_id(&d, xm, XM_PROP_MAX) == -EINVAL);
     assert(calls == 2);
     assert(!k8_scalar_id(BC_BATTERY_STATUS_GET, BATT_CAPACITY));
+    xm->prop[id] = 71;
+    scenario = EDGE_ACK;
+    assert(!read_property_id(&d, xm, id) && xm->prop[id] == 459 && !waiting);
+    xm->prop[id] = 71;
+    scenario = EDGE_REJECT;
+    assert(read_property_id(&d, xm, id) == -EREMOTEIO && xm->prop[id] == 71);
+    scenario = EDGE_ABORT;
+    assert(read_property_id(&d, xm, id) == -ESHUTDOWN);
+    scenario = EDGE_RESET;
+    assert(read_property_id(&d, xm, id) == -ENOTCONN);
+    scenario = SUCCESS;
+    assert(!read_property_id(&d, xm, id));
+    scenario = TX_TIMEOUT;
+    assert(read_property_id(&d, xm, id) == -ETIMEDOUT);
+    unsigned int sent = calls;
+    scenario = SUCCESS;
+    assert(!read_property_id(&d, xm, id) && calls == sent + 1);
+    scenario = RESET_TX_FAILED;
+    assert(read_property_id(&d, xm, id) == -EIO);
+    scenario = SUCCESS;
+    assert(!read_property_id(&d, xm, id));
+    scenario = ACK_WHILE_DOWN;
+    assert(read_property_id(&d, xm, id) == -ENOTCONN);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    scenario = SUCCESS;
+    assert(!read_property_id(&d, xm, id));
+    scenario = UP_AFTER_RETURN;
+    assert(write_property_id(&d, bat, BATT_CHG_CTRL_LIM, 100) == -ENOTCONN);
+    sent = calls;
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    assert(write_property_id(&d, bat, BATT_CHG_CTRL_LIM, 101) == -EAGAIN && calls == sent);
+    assert(k8_handle_reply(&d, &reply, sizeof(reply)) && !d.k8.level_valid);
+    scenario = RESET_WITHOUT_REPLY;
+    assert(write_property_id(&d, bat, BATT_CHG_CTRL_LIM, 100) == -ENOTCONN);
+    sent = calls;
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    assert(write_property_id(&d, bat, BATT_CHG_CTRL_LIM, 101) == -EAGAIN && calls == sent);
+    assert(k8_handle_reply(&d, &reply, sizeof(reply)) && !d.k8.level_valid);
+    scenario = RESET_BEFORE_TX;
+    assert(write_property_id(&d, bat, BATT_CHG_CTRL_LIM, 102) == -ENOTCONN);
+    scenario = SUCCESS;
+    assert(!write_property_id(&d, bat, BATT_CHG_CTRL_LIM, 103));
     scenario = TRANSPORT_ERROR;
     assert(read_property_id(&d, xm, id) == -EIO);
     scenario = DENIED;
@@ -401,9 +487,34 @@ int main(void)
     assert(!battery_psy_set_charge_current(&d, 1) && calls == before + 3);
     assert(battery_psy_set_charge_current(&d, 4) == -EINVAL);
     assert(battery_psy_set_charge_current(&d, -1) == -EINVAL);
+    scenario = UP_AFTER_RETURN;
+    assert(battery_psy_set_charge_current(&d, 2) == -ENOTCONN);
+    battery_chg_state_cb(&d, PMIC_GLINK_STATE_UP);
+    before = calls;
+    assert(battery_psy_set_charge_current(&d, 2) == -EAGAIN && calls == before);
+    assert(k8_handle_reply(&d, &reply, sizeof(reply)));
+    assert(!d.k8.level_valid && d.curr_thermal_level == 1);
+    scenario = EDGE_ACK;
+    assert(!battery_psy_set_charge_current(&d, 2) && calls == before + 1);
+    assert(d.k8.level_valid && d.curr_thermal_level == 2);
+    before = calls;
+    assert(!battery_psy_set_charge_current(&d, 2) && calls == before);
+    scenario = SUCCESS;
     unsigned int blank = MI_DISP_DPMS_ON;
     struct mi_disp_notifier notify = { .data = &blank };
     struct power_supply psy = { .priv = &d };
+    const union power_supply_propval current = { .intval = 100000 };
+    const enum power_supply_property fcc = POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT;
+    bat->map[BATT_CONSTANT_CURRENT] = fcc;
+    scenario = TRANSPORT_ERROR;
+    assert(battery_psy_set_prop(&psy, fcc, &current) == -EIO);
+    scenario = DENIED;
+    assert(battery_psy_set_prop(&psy, fcc, &current) == -EREMOTEIO);
+    assert(d.k8.level_valid && d.curr_thermal_level == 2);
+    scenario = SUCCESS;
+    assert(!battery_psy_set_prop(&psy, fcc, &current));
+    assert(reply.property_id == BATT_CONSTANT_CURRENT && d.k8.level_valid &&
+           d.curr_thermal_level == 2);
     struct thermal_zone_device tzd = { .devdata = &psy };
     int temp = 1;
     const unsigned int sleep_modes[] = { MI_DISP_DPMS_POWERDOWN, MI_DISP_DPMS_LP1,

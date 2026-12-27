@@ -64,7 +64,7 @@
  	XM_PROP_SHIPMODE_COUNT_RESET,
  	XM_PROP_SPORT_MODE,
  	XM_PROP_CELL1_VOLT,
-@@ -458,12 +467,28 @@
+@@ -458,12 +467,30 @@
  	u32			opcode_set;
  };
  
@@ -73,6 +73,8 @@
 +	spinlock_t lock;
 +	struct completion done;
 +	u32 opcode;
++	u32 interrupted_opcode;
++	bool sending;
 +	u32 property_id;
 +	int status;
 +	int requested_level;
@@ -93,7 +95,7 @@
  	struct completion		fw_buf_ack;
  	struct completion		fw_update_ack;
  	struct psy_state		psy_list[PSY_TYPE_MAX];
-@@ -505,4 +530,7 @@
+@@ -505,4 +532,7 @@
  	struct delayed_work		charger_debug_info_print_work;
  	/* To track the driver initialization status */
  	bool				initialized;
@@ -248,7 +250,7 @@
  	if (!rc) {
  		rc = wait_for_completion_timeout(&bcdev->fw_buf_ack,
  					msecs_to_jiffies(WLS_FW_WAIT_TIME_MS));
-@@ -135,26 +143,182 @@
+@@ -135,26 +143,216 @@
  
  	mutex_lock(&bcdev->rw_lock);
  	reinit_completion(&bcdev->ack);
@@ -292,7 +294,7 @@
 +	if (opcode == BC_BATTERY_STATUS_GET)
 +		return id == BATT_RESISTANCE;
 +	if (opcode == BC_BATTERY_STATUS_SET)
-+		return id == BATT_CHG_CTRL_LIM;
++		return id == BATT_CHG_CTRL_LIM || id == BATT_CONSTANT_CURRENT;
 +	if (opcode != BC_XM_STATUS_GET && opcode != BC_XM_STATUS_SET)
 +		return false;
 +	return (id >= XM_PROP_FASTCHGMODE && id <= XM_PROP_FG1_TFULLQ) ||
@@ -316,11 +318,27 @@
 +	spin_lock_irqsave(&k8->lock, flags);
 +	k8->level_valid = false;
 +	if (k8->opcode) {
++		if (k8->sending && error == -ENOTCONN)
++			k8->interrupted_opcode = k8->opcode;
 +		k8->opcode = 0;
 +		k8->status = error;
 +		complete(&k8->done);
 +	}
 +	spin_unlock_irqrestore(&k8->lock, flags);
++}
++
++/*
++ * The new endpoint can accept a write before its UP notification.
++ * Wait for both events before quarantining an interrupted send. rw_lock
++ * prevents any new request until the sender has finished.
++ */
++static void k8_drain_interrupted(struct k8_pending_reply *k8)
++{
++	if (!k8->sending && k8->interrupted_opcode) {
++		__set_bit(k8_key(k8->interrupted_opcode, k8->property_id),
++			  k8->stale);
++		k8->interrupted_opcode = 0;
++	}
 +}
 +
 +static int k8_transfer(struct battery_chg_dev *bcdev,
@@ -369,21 +387,37 @@
 +	k8->requested_level = level ? (int)req->value : -1;
 +	reinit_completion(&k8->done);
 +	k8->opcode = req->hdr.opcode;
++	k8->sending = true;
 +	k8->property_id = req->property_id;
 +	k8->status = -ETIMEDOUT;
 +	spin_unlock_irqrestore(&k8->lock, flags);
 +
 +	rc = pmic_glink_write(bcdev->client, req, sizeof(*req));
-+	if (!rc && !wait_for_completion_timeout(&k8->done,
-+					msecs_to_jiffies(BC_WAIT_TIME_MS)))
-+		rc = -ETIMEDOUT;
-+
 +	spin_lock_irqsave(&k8->lock, flags);
++	k8->sending = false;
++	if (rc) {
++		/* The scalar was not sent. No reply can arrive for it. */
++		k8->interrupted_opcode = 0;
++		k8->opcode = 0;
++		spin_unlock_irqrestore(&k8->lock, flags);
++		goto out;
++	}
++	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_UP)
++		k8_drain_interrupted(k8);
++	if (k8->opcode) {
++		spin_unlock_irqrestore(&k8->lock, flags);
++		wait_for_completion_timeout(&k8->done,
++					    msecs_to_jiffies(BC_WAIT_TIME_MS));
++		spin_lock_irqsave(&k8->lock, flags);
++	}
++	/*
++	 * A reply or abort can win the lock just after the wait expires.
++	 * The status stays -ETIMEDOUT until a receiver claims the request.
++	 */
++	rc = k8->status;
 +	if (rc == -ETIMEDOUT && k8->opcode)
 +		__set_bit(k8_key(k8->opcode, k8->property_id), k8->stale);
 +	k8->opcode = 0;
-+	if (!rc)
-+		rc = k8->status;
 +	spin_unlock_irqrestore(&k8->lock, flags);
 +out:
 +	mutex_unlock(&bcdev->rw_lock);
@@ -413,6 +447,8 @@
 +	spin_lock_irqsave(&k8->lock, flags);
 +	if (test_bit(k8_key(opcode, id), k8->stale)) {
 +		__clear_bit(k8_key(opcode, id), k8->stale);
++	} else if (opcode == k8->interrupted_opcode && id == k8->property_id) {
++		k8->interrupted_opcode = 0;
 +	} else if (opcode == k8->opcode && id == k8->property_id) {
 +		if (id >= pst->prop_count || msg->ret_code)
 +			k8->status = -EREMOTEIO;
@@ -442,7 +478,7 @@
  
  	req_msg.property_id = prop_id;
  	req_msg.battery_id = 0;
-@@ -163,6 +327,15 @@
+@@ -163,6 +361,15 @@
  	req_msg.hdr.type = MSG_TYPE_REQ_RESP;
  	req_msg.hdr.opcode = pst->opcode_set;
  
@@ -458,7 +494,7 @@
  	if (pst->psy)
  		pr_debug("psy: %s prop_id: %u val: %u\n", pst->psy->desc->name,
  			req_msg.property_id, val);
-@@ -170,10 +343,16 @@
+@@ -170,10 +377,16 @@
  	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
  }
  
@@ -476,7 +512,7 @@
  
  	req_msg.property_id = prop_id;
  	req_msg.battery_id = 0;
-@@ -182,6 +361,12 @@
+@@ -182,6 +395,12 @@
  	req_msg.hdr.type = MSG_TYPE_REQ_RESP;
  	req_msg.hdr.opcode = pst->opcode_get;
  
@@ -489,7 +525,7 @@
  	if (pst->psy)
  		pr_debug("psy: %s prop_id: %u\n", pst->psy->desc->name,
  			req_msg.property_id);
-@@ -224,10 +409,30 @@
+@@ -224,10 +443,32 @@
  {
  	struct battery_chg_dev *bcdev = priv;
  
@@ -510,8 +546,10 @@
 +	}
 +#ifdef CONFIG_ZIJIN_K8_CHARGER
 +	spin_lock_irqsave(&k8->lock, flags);
-+	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN)
++	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
 +		bitmap_zero(k8->stale, 4 * XM_PROP_MAX);
++		k8_drain_interrupted(k8);
++	}
  	atomic_set(&bcdev->state, state);
 -	if (state == PMIC_GLINK_STATE_UP)
 +	spin_unlock_irqrestore(&k8->lock, flags);
@@ -522,7 +560,7 @@
  		schedule_work(&bcdev->subsys_up_work);
  }
  
-@@ -248,7 +453,7 @@
+@@ -248,7 +489,7 @@
  	struct psy_state *pst;
  	int rc = 0;
  
@@ -531,7 +569,7 @@
  		return -EINVAL;
  
  	if (strcmp(name, "battery") && strcmp(name, "usb") &&
-@@ -260,22 +465,17 @@
+@@ -260,22 +501,17 @@
  		return -ENODEV;
  
  	bcdev = power_supply_get_drvdata(psy);
@@ -564,7 +602,7 @@
  	return rc;
  }
  EXPORT_SYMBOL(qti_battery_charger_get_prop);
-@@ -324,6 +524,10 @@
+@@ -324,6 +560,10 @@
  	struct psy_state *pst;
  	bool ack_set = false;
  
@@ -575,7 +613,7 @@
  	switch (resp_msg->hdr.opcode) {
  	case BC_BATTERY_STATUS_GET:
  		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
-@@ -589,19 +793,25 @@
+@@ -589,19 +829,25 @@
  	struct pmic_glink_hdr *hdr = data;
  	struct battery_chg_dev *bcdev = priv;
  
@@ -605,7 +643,7 @@
  
  	return 0;
  }
-@@ -975,8 +1185,10 @@
+@@ -975,8 +1221,10 @@
  	int rc;
  	//u32 fcc_ua, prev_fcc_ua;
  
@@ -618,7 +656,7 @@
  	pr_err("set thermal-level: %d num_thermal_levels: %d \n", val, bcdev->num_thermal_levels);
  
  	if (!bcdev->num_thermal_levels)
-@@ -990,12 +1202,16 @@
+@@ -990,12 +1238,16 @@
  	if (val < 0 || val >= bcdev->num_thermal_levels)
  		return -EINVAL;
  
@@ -640,7 +678,7 @@
  
  #if 0
  	fcc_ua = bcdev->thermal_levels[val];
-@@ -1051,7 +1267,7 @@
+@@ -1051,7 +1303,7 @@
  		pval->intval = DIV_ROUND_CLOSEST((int)pst->prop[prop_id], 10);
  		break;
  	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
@@ -649,7 +687,16 @@
  		break;
  	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
  		pval->intval = bcdev->num_thermal_levels;
-@@ -1162,9 +1378,7 @@
+@@ -1097,7 +1349,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	return 0;
++	return rc;
+ }
+ 
+ static int battery_psy_prop_is_writeable(struct power_supply *psy,
+@@ -1162,9 +1414,7 @@
  	struct battery_chg_dev *bcdev = NULL;
  	struct psy_state *pst = NULL;
  	int rc = 0, batt_temp;
@@ -660,7 +707,7 @@
  	s64 delta;
  
  	WARN_ON(tzd == NULL);
-@@ -1173,19 +1387,22 @@
+@@ -1173,19 +1423,22 @@
  	pst = &bcdev->psy_list[PSY_TYPE_XM];
  
  	time_now = ktime_get();
@@ -688,7 +735,7 @@
  		bcdev->curr_thermal_level, pst->prop[XM_PROP_FASTCHGMODE], pst->prop[XM_PROP_PD_VERIFED]);
  	return 0;
  }
-@@ -1199,7 +1416,10 @@
+@@ -1199,7 +1452,10 @@
  {
  	struct power_supply_config psy_cfg = {};
  	int rc;
@@ -699,7 +746,7 @@
  
  	psy_cfg.drv_data = bcdev;
  	psy_cfg.of_node = bcdev->dev->of_node;
-@@ -1211,10 +1431,13 @@
+@@ -1211,10 +1467,13 @@
  		pr_err("Failed to register battery power supply, rc=%d\n", rc);
  		return rc;
  	}
@@ -716,7 +763,7 @@
  #endif
  
  	bcdev->psy_list[PSY_TYPE_USB].psy =
-@@ -2055,13 +2278,39 @@
+@@ -2055,13 +2314,39 @@
  		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
  				XM_PROP_FB_BLANK_STATE, bcdev->blank_state);
  		if (rc < 0)
@@ -757,7 +804,7 @@
  
  static int battery_chg_probe(struct platform_device *pdev)
  {
-@@ -2120,11 +2369,21 @@
+@@ -2120,11 +2405,21 @@
  
  	mutex_init(&bcdev->rw_lock);
  	init_completion(&bcdev->ack);
@@ -779,7 +826,7 @@
  
  	atomic_set(&bcdev->state, PMIC_GLINK_STATE_UP);
  	bcdev->dev = dev;
-@@ -2144,15 +2403,19 @@
+@@ -2144,15 +2439,19 @@
  		return rc;
  	}
  
@@ -802,7 +849,7 @@
  
  	bcdev->fb_notifier.notifier_call = fb_notifier_callback;
  #if !defined(CONFIG_RENOIR_FOR_BUILD)
-@@ -2162,7 +2425,7 @@
+@@ -2162,7 +2461,7 @@
  #endif
  	if (rc < 0) {
  		dev_err(dev, "Failed to register disp notifier rc=%d\n", rc);
@@ -811,7 +858,7 @@
  	}
  
  	rc = battery_chg_parse_dt(bcdev);
-@@ -2187,12 +2450,11 @@
+@@ -2187,12 +2486,11 @@
  	}
  
  	battery_chg_add_debugfs(bcdev);
@@ -825,7 +872,7 @@
  	schedule_delayed_work(&bcdev->charger_debug_info_print_work, 5 * HZ);
  
  	bcdev->slave_fg_verify_flag = false;
-@@ -2207,13 +2469,16 @@
+@@ -2207,13 +2505,16 @@
  	dev_err(dev, "battery_chg_probe done\n");
  	return 0;
  error:
@@ -845,7 +892,7 @@
  	return rc;
  }
  
-@@ -2222,14 +2487,16 @@
+@@ -2222,14 +2523,16 @@
  	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
  	int rc;
  
