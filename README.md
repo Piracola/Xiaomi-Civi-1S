@@ -6,7 +6,7 @@
 
 [回移清单与未决问题](docs/backports.md)跟踪原厂兼容性、可选优化、暂缓原因和逐项验收。可查[分批构建](docs/backport-builds.csv)和 [ARM64 测试](docs/backport-vm.csv)的输入、结果及反例。
 
-**暂不可刷。** [13dbf9d](https://github.com/Piracola/Xiaomi-Civi-1S/commit/13dbf9d4e7a7cd31f6d712553e814d8a28de69334640aa13a331231c903d85fc) 已接入[四种指纹结束通知](docs/display.md#原厂指纹结束通知)。[主线四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52145918229)和本地两种 WCN6750 配置通过，合计覆盖 392 个原厂位置。[同批模块版镜像](docs/assembly.md#13dbf9d-配套复验)通过电脑恢复演练。额外的严格 SELinux 编译仍失败。还需确认手机是否接受签名、能否独立恢复、系统服务是否具备权限，以及指纹区域能否按需点亮并在超时后关断。
+**暂不可刷。** [257a036](https://github.com/Piracola/Xiaomi-Civi-1S/commit/257a03614ce4fed188ba788fff435d6a993e3b59bdbf7c9011a310969050c5b8) 修复了[原厂监控丢失首次回执后一直等待](docs/millet.md#原厂监控只登记一次)的问题。[四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52154896541)和本地两个 WCN6750 版本均通过，四种配置合计覆盖 392 个原厂位置。[同批配套镜像](docs/assembly.md#257a036-配套复验)通过电脑恢复演练。额外的严格 SELinux 编译仍失败。还需确认本机是否接受签名、能否独立恢复、Greeze 是否完成冻解，以及[指纹局部高亮](docs/display.md#原厂指纹结束通知)能否可靠开关。
 
 原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。本轮 WCN6750 模块版的 boot、vendor_boot、vendor 和 vbmeta 必须成套使用。离线测试公钥与原厂公钥互换时会被拒绝。只混用 vendor 也可能通过启动元数据检查，完整校验树会检出错配。仓库不分发原厂二进制、手机备份或刷机镜像。
 

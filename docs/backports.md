@@ -6,18 +6,18 @@
 
 ## 本轮证据
 
-最新普通内核 [13dbf9d](https://github.com/Piracola/Xiaomi-Civi-1S/commit/13dbf9d4e7a7cd31f6d712553e814d8a28de69334640aa13a331231c903d85fc) 已合入主线。[首批构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52132878146)、[回执与 K8 修复](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52134696932)和[指纹结束通知](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52145918229)均通过四组构建。最近一批逐一核实每组的 18 个步骤和下载报告摘要。[分批记录](backport-builds.csv)按提交和配置分开。云端的 `report_sha256` 对应诊断压缩包，本地对应 `build.sha256` 文件。
+最新普通内核 [257a036](https://github.com/Piracola/Xiaomi-Civi-1S/commit/257a03614ce4fed188ba788fff435d6a993e3b59bdbf7c9011a310969050c5b8) 已合入主线。[首批构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52132878146)、[回执与 K8 修复](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52134696932)、[指纹结束通知](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52145918229)和[原厂登记回执恢复](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52154896541)均通过四组构建。最近一批逐一核实每组的 18 个步骤和下载报告摘要。[分批记录](backport-builds.csv)按提交和配置分开。云端的 `report_sha256` 对应诊断压缩包，本地对应 `build.sha256` 文件。
 
-本地 WCN6750 模块版和内置版分别生成 110 和 105 个模块，正常目录放置 106 和 101 个，另有 6 个恢复模块。模块版的早期目录还需同一份显示模块。两种布局合计逐一读回 220 个安装位置的 12,761 条版本记录。相对 `6bd4be1`，同配置的 14,467 行内核导出表、装载顺序和本地各安装位置的版本记录均未改变。本地与云端同配置的配置文件和合并设备树摘要一致，导出表按完整行排序后逐字节相同。版本串随批次和构建来源变化，文件必须成套使用。
+本地 WCN6750 模块版和内置版分别生成 110 和 105 个模块，正常目录放置 106 和 101 个，另有 6 个恢复模块。模块版的早期目录还需同一份显示模块。两种布局合计逐一读回 220 个安装位置的 12,761 条版本记录。相对 `13dbf9d`，同配置的 14,467 条内核导出记录、装载顺序和本地各安装位置的版本记录均未改变。本地与云端同配置的配置文件和合并设备树摘要一致，导出表按完整行排序后一致。版本串随批次和构建来源变化，文件必须成套使用。
 
-[ARM64 证据索引](backport-vm.csv)收录此前的 50 次 QEMU 启动和两项主机交错测试。45 次来宾运行符合测试预期，其余保留 ZRAM 后端占用复现、两次根组 PSI 崩溃及两次早期 Millet 用例失败。原始失败和修复后记录必须结合阅读。最终 Millet 测试内核另跑了三种 PSI 启动方式和一轮 ZRAM 并发读写，均通过。来宾不包含完整手机硬件。对照与修订版均有个别启动早期的定时器软中断警告，另做的 8 次同配置对照未复现。本批的[指纹退出回调与反例](display.md#原厂指纹结束通知)使用 ARM64 用户态模拟，未计入上述 50 次启动。
+[ARM64 证据索引](backport-vm.csv)收录此前的 50 次 QEMU 启动、两项主机交错测试及本轮四项回执测试。45 次来宾运行符合测试预期，其余保留 ZRAM 后端占用复现、两次根组 PSI 崩溃及两次早期 Millet 用例失败。原始失败和修复后记录必须结合阅读。最终 Millet 测试内核另跑了三种 PSI 启动方式和一轮 ZRAM 并发读写，均通过。来宾不包含完整手机硬件。对照与修订版均有个别启动早期的定时器软中断警告，另做的 8 次同配置对照未复现。[上一批的指纹退出回调](display.md#原厂指纹结束通知)及[本轮的回执测试](millet.md#原厂监控只登记一次)没有启动内核，均不计入这 50 次。
 
 ## 原厂兼容与缺陷修复
 
 | 编号 | 当前证据和差异 | 处理与通过条件 |
 | --- | --- | --- |
 | F1 后台冻结 | [Binder 与进程组](framework.md#arm64-运行证据)有 9 次冻解和 6 次拒绝记录。已接通 [Millet 事件](millet.md)和冻结状态 | 需确认真实 Greeze 登记与决策、超时回滚、音频播放、锁屏推送及前后台切换 |
-| F2 Millet 通信 | 已按[同代接口](https://github.com/drawmenn/android_kernel_xiaomi_sm8350_star/blob/4297757f1dc33fca6165cd4498f177048f51cf22/drivers/mihw/uapi/millet.h)与[原厂进程](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/system_ext/etc/init/init.milletmonitor.rc#L27-L50)接入协议 29。24 种启动顺序与回执重叠、连接替换和失败重试通过[主机测试](../tests/millet.py) | 需要实机进程域及控制端生命周期证据。未授权共享域应用，未接 32 位协议 |
+| F2 Millet 通信 | 已按[同代接口](https://github.com/drawmenn/android_kernel_xiaomi_sm8350_star/blob/4297757f1dc33fca6165cd4498f177048f51cf22/drivers/mihw/uapi/millet.h)与[原厂进程](https://github.com/gm-stuffs/xiaomi_zijin_dump/blob/46e85ebfda2745999995caa6fbf67489b56eb6a3/system_ext/etc/init/init.milletmonitor.rc#L27-L50)接入协议 29。[修复回执丢失](millet.md#原厂监控只登记一次)。原厂 ARM64 代码回放了 24 种启动顺序、7 种握手补发和 8 种延迟补发 | 需要实机进程域及控制端生命周期证据。未授权共享域应用，未接 32 位协议 |
 | F3 Millet 事件 | [同代 Binder](https://github.com/drawmenn/android_kernel_xiaomi_sm8350_star/blob/4297757f1dc33fca6165cd4498f177048f51cf22/drivers/android/binder.c#L5780-L5866)有进程待办、线程待办、事务中三种明细和空闲、忙碌两种汇总。[回调](https://github.com/drawmenn/android_kernel_xiaomi_sm8350_star/blob/4297757f1dc33fca6165cd4498f177048f51cf22/drivers/mihw/millet_binder.c#L135-L239)有实际发送路径 | [v4 七次启动](backport-vm.csv)通过 Binder 五态、信号、TCP 及重绑测试。保留启动警告，待测实际延迟、耗电与通知时机 |
 | M1 MI 回收与相机 | [原厂 30、50、100 MiB 请求、相机保护](framework.md#原厂调用与移植边界)已用合成内存组离线验证 | 验证真实压力、交换余量与前台延迟。[MIMD 启动回收和 RTMM](reclaim.md)的接口与单位已分清，前者最多出现六个 1 GiB 请求窗口，后者原厂关闭。暂缓新增策略 |
 | M2 ZRAM | 参考 [Linux 6f16377](https://github.com/torvalds/linux/commit/6f1637795f2827d36aec9e0246487f5852e8abf7)串行化重置，修复只绑后端时无法释放和晚到打开。[生命周期测试](../tests/zram_idle.py)覆盖错误及并发 | [ARM64 复现并修复](backport-vm.csv)后，在同一测试内核另核对 384 页。待测真机读写延迟、磨损和后台写回量 |
@@ -29,8 +29,8 @@
 | H2 无线及外设 | [WCN6750、QCA6490](wlan.md)、[红外](infrared.md)和[其他模块](compatibility.md#按硬件复核) | 核对统计、SLA、蓝牙、NFC、手柄、DTP、启动原因和休眠恢复。区分本机实际器件与备选配置。fragmentize 只做构建核验 |
 | H3 媒体 | [摄像头、手电、声卡和日志](media.md)有离线检查 | 核对 DSP 和探测顺序、并发日志、录像与手电互斥、通话录音、耳机和双扬声器。验证冻结后恢复 |
 | H4 其他接口 | [逐项运行要求](driver-progress.csv)覆盖 USB、传感器、子系统通信、网络链路和安全服务等。重复位置按原厂目录保留 | 依实际装载情况验证枚举、固件启动、通信、休眠唤醒和错误恢复，单独登记缺失和未使用项 |
-| B1 启动与装载 | [392 个原厂位置](driver-progress.csv)涵盖 boot、vendor_boot、vendor、vendor_gki 和 GKI。每组覆盖 390 个，另外两个位置属于另一种无线配置。四组合计覆盖 392 个 | 复核[装载顺序](loading.md)、导出校验值、启动加载器选屏、保留内存与故障日志。完整手机配置在通用虚拟机停于高通固件调用，仍需设备证据 |
-| B2 策略与签名 | [13dbf9d 四个分区已重建复验](assembly.md#13dbf9d-配套复验)。VINTF、各自公钥下的 AVB、校验树、纠错数据、混装反例及电脑恢复演练符合预期 | 额外严格编译仍失败。六组对照均与原厂有相同的 202 条诊断。待确认系统实际策略、设备认可的签名及独立恢复，禁止据此刷写 |
+| B1 启动与装载 | [392 个原厂位置](driver-progress.csv)涵盖 boot、vendor_boot、vendor、vendor_gki 和 GKI。每组覆盖 390 个，按报告的 `evidence` 核对，两种无线配置跳过的文件互补，四组合计覆盖 392 个。`coverage` 是原厂清单的固定分类 | 复核[装载顺序](loading.md)、导出校验值、启动加载器选屏、保留内存与故障日志。完整手机配置在通用虚拟机停于高通固件调用，仍需设备证据 |
+| B2 策略与签名 | [257a036 四个分区已重建复验](assembly.md#257a036-配套复验)。VINTF、各自公钥下的 AVB、校验树、纠错数据、混装反例及电脑恢复演练符合预期 | 额外严格编译仍失败。六组对照均与原厂有相同的 202 条诊断。待确认系统实际策略、设备认可的签名及独立恢复，禁止据此刷写 |
 
 ## 性能候选和暂缓项
 
