@@ -1,0 +1,457 @@
+diff --git a/arch/arm64/configs/vendor/zijin_QGKI.config b/arch/arm64/configs/vendor/zijin_QGKI.config
+index c4e181c..1296379 100644
+--- a/arch/arm64/configs/vendor/zijin_QGKI.config
++++ b/arch/arm64/configs/vendor/zijin_QGKI.config
+@@ -12,6 +12,9 @@ CONFIG_FINGERPRINT_GOODIX_FOD=m
+ # CONFIG_LEDS_QPNP_VIBRATOR_LDO is not set
+ CONFIG_INPUT_AW862XX_HAPTIC=y
+ 
++# Camera
++CONFIG_CAM_RECLAIM=y
++
+ # Pinctrl
+ CONFIG_PINCTRL_SM7325=y
+ 
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 9f2aa4b..8892035 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -859,3 +859,13 @@ config MULTIPLE_KSWAPD
+ 	 (echo <num> > /proc/sys/vm/kswapd_threads)
+ 
+ 	 Values not in the range of 1..16 are ignored.
++
++config CAM_RECLAIM
++	bool "Xiaomi zijin camera reclaim"
++	depends on QGKI && ARM64_4K_PAGES && !NUMA
++	depends on COMPACTION && SYSCTL && SYSFS && SWAP
++	help
++	  Enable bounded asynchronous reclaim for the video recording and
++	  camera boost requests from HyperOS init on the Xiaomi Civi 1S.
++	  Only the two factory presets are accepted. Low watermarks, memory
++	  protection and competing reclaim requests can end the work early.
+diff --git a/mm/Makefile b/mm/Makefile
+index 7d852be..941efc3 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -108,3 +108,4 @@ obj-$(CONFIG_PERCPU_STATS) += percpu-stats.o
+ obj-$(CONFIG_ZONE_DEVICE) += memremap.o
+ obj-$(CONFIG_HMM_MIRROR) += hmm.o
+ obj-$(CONFIG_MEMFD_CREATE) += memfd.o
++obj-$(CONFIG_CAM_RECLAIM) += camera_reclaim.o
+diff --git a/mm/camera_reclaim.c b/mm/camera_reclaim.c
+new file mode 100644
+index 0000000..4c56ad5
+--- /dev/null
++++ b/mm/camera_reclaim.c
+@@ -0,0 +1,306 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Xiaomi zijin camera reclaim. The two init.target.rc recipes, phases
++ * and reserve levels follow MiCode 0091b8a2fe66, drivers/staging/cam-reclaim.
++ */
++#include <linux/freezer.h>
++#include <linux/init.h>
++#include <linux/kobject.h>
++#include <linux/mutex.h>
++#include <linux/swap.h>
++#include <linux/sysfs.h>
++#include <linux/timekeeping.h>
++#include <linux/vmstat.h>
++#include <linux/workqueue.h>
++#include "internal.h"
++
++#define CAM_TIMEOUT_NS		12000000000ULL
++#define CAM_BATCH		4096UL
++#define CAM_MIN_FILE		(104800UL / (PAGE_SIZE >> 10))
++#define CAM_MIN_ANON		(206000UL / (PAGE_SIZE >> 10))
++/* Also allow for one per-CPU swap slot cache refill. */
++#define CAM_MIN_SWAP		(51200UL + SWAP_BATCH)
++
++enum cam_mode {
++	CAM_IDLE,
++	CAM_VIDEO = 1,
++	CAM_BOOST = 3,
++};
++
++static DEFINE_MUTEX(cam_lock);
++static struct workqueue_struct *cam_wq;
++static enum cam_mode cam_mode;
++static bool enabled = true;
++static bool armed, busy;
++static bool cancelled;
++static u64 started, total_pages, total_phases, total_ns;
++
++static unsigned long phase_pages(enum cam_mode mode)
++{
++	return mode == CAM_VIDEO ? 200000UL : 400000UL;
++}
++
++/* Only init's two complete requests are supported. Never truncate the ns. */
++static enum cam_mode parse_request(const char *buf, size_t len)
++{
++	if (!len || memchr(buf, '\0', len))
++		return CAM_IDLE;
++	if (sysfs_streq(buf, "0 1 1 200000 200000 0 0 12000000000"))
++		return CAM_VIDEO;
++	if (sysfs_streq(buf, "0 1 3 400000 400000 0 0 12000000000"))
++		return CAM_BOOST;
++	return CAM_IDLE;
++}
++
++static unsigned long batch_size(bool swap, unsigned long remaining)
++{
++	unsigned long limit = min(remaining, CAM_BATCH);
++	unsigned long file, anon, other;
++	struct sysinfo info;
++
++	si_meminfo(&info);
++	file = global_node_page_state(NR_FILE_PAGES);
++	other = total_swapcache_pages() + info.bufferram;
++	/* Mixed reclaim may select the file LRU too. Keep both reserves. */
++	if (file <= other)
++		return 0;
++	file = min(file - other, global_node_page_state(NR_ACTIVE_FILE) +
++		   global_node_page_state(NR_INACTIVE_FILE));
++	if (file <= CAM_MIN_FILE)
++		return 0;
++	limit = min(limit, file - CAM_MIN_FILE);
++	if (!swap)
++		return limit;
++
++	si_swapinfo(&info);
++	anon = global_node_page_state(NR_ACTIVE_ANON) +
++	       global_node_page_state(NR_INACTIVE_ANON);
++	if (!info.totalswap || info.freeswap <= CAM_MIN_SWAP ||
++	    anon <= CAM_MIN_ANON)
++		return 0;
++	limit = min(limit, info.freeswap - CAM_MIN_SWAP);
++	return min(limit, anon - CAM_MIN_ANON);
++}
++
++/* Single worker. Neither field is reset until that worker has finished. */
++bool camera_reclaim_stopped(unsigned long swap_pages)
++{
++#ifdef CONFIG_FREEZER
++	if (READ_ONCE(pm_freezing))
++		return true;
++#endif
++	if (swap_pages && get_nr_swap_pages() < (long)(CAM_MIN_SWAP + swap_pages))
++		return true;
++	return READ_ONCE(cancelled) ||
++	       ktime_get_boottime_ns() - started >= CAM_TIMEOUT_NS;
++}
++
++static unsigned long run_phase(bool swap, unsigned long target)
++{
++	unsigned long done = 0, budget = 2 * target;
++
++	/* Limit scan requests even if only a single page is freed per pass. */
++	while (done < target && budget && !camera_reclaim_stopped(0)) {
++		unsigned long pages = batch_size(swap, min(target - done, budget));
++
++		if (!pages)
++			break;
++		pages = camera_reclaim_batch(pages, swap, &budget);
++		if (!pages)
++			break;
++		done += pages;
++		cond_resched();
++	}
++	return done;
++}
++
++static void cam_worker(struct work_struct *work)
++{
++	unsigned long pages = 0, phases = 0;
++	unsigned long target = phase_pages(cam_mode);
++	u64 begin = ktime_get_boottime_ns();
++
++	/* Video requests one file pass, then the same mixed pass as boost. */
++	if (cam_mode == CAM_VIDEO && !camera_reclaim_stopped(0)) {
++		pages = run_phase(false, target);
++		phases++;
++	}
++	if (!camera_reclaim_stopped(0)) {
++		pages += run_phase(true, target);
++		phases++;
++	}
++
++	mutex_lock(&cam_lock);
++	total_pages += pages;
++	total_phases += phases;
++	total_ns += ktime_get_boottime_ns() - begin;
++	busy = false;
++	mutex_unlock(&cam_lock);
++}
++static DECLARE_WORK(cam_work, cam_worker);
++
++static ssize_t config_store(struct kobject *kobj, struct kobj_attribute *attr,
++			    const char *buf, size_t len)
++{
++	enum cam_mode mode = parse_request(buf, len);
++	ssize_t ret = len;
++
++	mutex_lock(&cam_lock);
++	if (busy) {
++		ret = -EBUSY;
++	} else {
++		/* A rejected write must not leave an old recipe armed. */
++		cam_mode = mode;
++		armed = mode != CAM_IDLE;
++		if (mode == CAM_IDLE)
++			ret = -EINVAL;
++	}
++	mutex_unlock(&cam_lock);
++	return ret;
++}
++
++static ssize_t config_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	enum cam_mode mode;
++	unsigned long pages;
++
++	mutex_lock(&cam_lock);
++	mode = cam_mode;
++	mutex_unlock(&cam_lock);
++	if (mode == CAM_IDLE)
++		return -ENODATA;
++	pages = phase_pages(mode);
++	return scnprintf(buf, PAGE_SIZE,
++			 "swappiness 0\nanonprivate 1\nreclaim_type %u\n"
++			 "nr_reclaim %lu\nper_reclaim %lu\nanon_up 0\n"
++			 "file_up 0\nonce_reclaim_time_up %llu\ntotalram %lu\n",
++			 mode, pages, pages, CAM_TIMEOUT_NS, totalram_pages());
++}
++
++static int parse_flag(const char *buf, size_t len)
++{
++	if (!len || memchr(buf, '\0', len))
++		return -EINVAL;
++	if (sysfs_streq(buf, "1"))
++		return 1;
++	return sysfs_streq(buf, "0") ? 0 : -EINVAL;
++}
++
++static ssize_t event_store(struct kobject *kobj, struct kobj_attribute *attr,
++			   const char *buf, size_t len)
++{
++	int flag = parse_flag(buf, len);
++	ssize_t ret = len;
++
++	if (flag < 0)
++		return flag;
++	mutex_lock(&cam_lock);
++	if (!flag) {
++		armed = false;
++		WRITE_ONCE(cancelled, true);
++	} else if (!enabled) {
++		ret = -EACCES;
++	} else if (busy) {
++		ret = -EBUSY;
++	} else if (!armed) {
++		ret = -EINVAL;
++	} else {
++		armed = false;
++		WRITE_ONCE(cancelled, false);
++		started = ktime_get_boottime_ns();
++		busy = true;
++		if (!queue_work(cam_wq, &cam_work)) {
++			busy = false;
++			ret = -EBUSY;
++		}
++	}
++	mutex_unlock(&cam_lock);
++	return ret;
++}
++
++static ssize_t event_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	bool active;
++
++	mutex_lock(&cam_lock);
++	active = busy && !cancelled;
++	mutex_unlock(&cam_lock);
++	return scnprintf(buf, PAGE_SIZE, "%u\n", active);
++}
++
++static ssize_t enable_store(struct kobject *kobj, struct kobj_attribute *attr,
++			    const char *buf, size_t len)
++{
++	int flag = parse_flag(buf, len);
++
++	if (flag < 0)
++		return flag;
++	mutex_lock(&cam_lock);
++	enabled = flag;
++	if (!enabled) {
++		armed = false;
++		WRITE_ONCE(cancelled, true);
++	}
++	mutex_unlock(&cam_lock);
++	return len;
++}
++
++static ssize_t enable_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	bool value;
++
++	mutex_lock(&cam_lock);
++	value = enabled;
++	mutex_unlock(&cam_lock);
++	return scnprintf(buf, PAGE_SIZE, "%u\n", value);
++}
++
++static ssize_t stat_show(struct kobject *kobj, struct kobj_attribute *attr,
++			 char *buf)
++{
++	ssize_t len;
++
++	mutex_lock(&cam_lock);
++	len = scnprintf(buf, PAGE_SIZE,
++			"total_reclaim_pages: %llu\ntotal_reclaim_times: %llu\n"
++			"total_spent_time: %llu\n",
++			total_pages, total_phases, total_ns);
++	mutex_unlock(&cam_lock);
++	return len;
++}
++
++static struct kobj_attribute cam_config =
++	__ATTR(config, 0600, config_show, config_store);
++static struct kobj_attribute cam_event =
++	__ATTR(event, 0600, event_show, event_store);
++static struct kobj_attribute cam_enable =
++	__ATTR(enable, 0600, enable_show, enable_store);
++static struct kobj_attribute cam_stat =
++	__ATTR(stat, 0400, stat_show, NULL);
++
++static struct attribute *cam_attrs[] = {
++	&cam_config.attr, &cam_event.attr, &cam_enable.attr, &cam_stat.attr,
++	NULL,
++};
++
++static const struct attribute_group cam_group = {
++	.name = "cam_reclaim",
++	.attrs = cam_attrs,
++};
++
++static int __init cam_reclaim_init(void)
++{
++	int ret;
++
++	cam_wq = alloc_workqueue("cam_reclaim", WQ_UNBOUND | WQ_FREEZABLE, 1);
++	if (!cam_wq)
++		return -ENOMEM;
++	ret = sysfs_create_group(kernel_kobj, &cam_group);
++	if (ret)
++		destroy_workqueue(cam_wq);
++	return ret;
++}
++late_initcall(cam_reclaim_init);
+diff --git a/mm/internal.h b/mm/internal.h
+index 6987133..b5034b7 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -595,6 +595,12 @@ static inline bool is_migrate_highatomic_page(struct page *page)
+ 	return get_pageblock_migratetype(page) == MIGRATE_HIGHATOMIC;
+ }
+ 
++#ifdef CONFIG_CAM_RECLAIM
++bool camera_reclaim_stopped(unsigned long swap_pages);
++unsigned long camera_reclaim_batch(unsigned long pages, bool swap,
++				   unsigned long *budget);
++#endif
++
+ void setup_zone_pageset(struct zone *zone);
+ extern struct page *alloc_new_node_page(struct page *page, unsigned long node);
+ #endif	/* __MM_INTERNAL_H */
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index d5e76cc..996b991 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -4673,3 +4673,82 @@ void check_move_unevictable_pages(struct pagevec *pvec)
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(check_move_unevictable_pages);
++
++#ifdef CONFIG_CAM_RECLAIM
++/*
++ * One bounded LRU pass on this UMA device. Use the same scan weights and
++ * memory protections as direct reclaim. Do not generate allocation pressure,
++ * shrink unrelated slabs or go back through protected cgroups on failure.
++ */
++unsigned long camera_reclaim_batch(unsigned long pages, bool swap,
++				   unsigned long *budget)
++{
++	struct scan_control sc = {
++		.nr_to_reclaim = pages,
++		.gfp_mask = GFP_HIGHUSER_MOVABLE & ~__GFP_FS,
++		.reclaim_idx = MAX_NR_ZONES - 1,
++		.priority = DEF_PRIORITY - 3,
++		.may_unmap = 1,
++		.may_swap = swap,
++		/* A non-kswapd worker can page out swap, not dirty files. */
++		.may_writepage = swap && !laptop_mode,
++	};
++	pg_data_t *pgdat = NODE_DATA(numa_node_id());
++	struct mem_cgroup *memcg;
++	unsigned int noreclaim_flag;
++	struct blk_plug plug;
++
++	if (!cpuset_node_allowed(pgdat->node_id, GFP_KERNEL | __GFP_HARDWALL) ||
++	    current->reclaim_state || (current->flags & PF_MEMALLOC) ||
++	    !mutex_trylock(&vendor_reclaim_lock))
++		return 0;
++
++	fs_reclaim_acquire(sc.gfp_mask);
++	noreclaim_flag = memalloc_noreclaim_save();
++	set_task_reclaim_state(current, &sc.reclaim_state);
++	blk_start_plug(&plug);
++	memcg = mem_cgroup_iter(NULL, NULL, NULL);
++	do {
++		unsigned long nr[NR_LRU_LISTS], lru_pages;
++		struct lruvec *lruvec;
++		enum lru_list lru;
++
++		cond_resched();
++		if (camera_reclaim_stopped(0))
++			goto stop;
++		if (mem_cgroup_protected(NULL, memcg) != MEMCG_PROT_NONE)
++			continue;
++		lruvec = mem_cgroup_lruvec(pgdat, memcg);
++		get_scan_count(lruvec, memcg, &sc, nr, &lru_pages);
++		for_each_evictable_lru(lru) {
++			while (nr[lru]) {
++				unsigned long count;
++
++				count = min(nr[lru], SWAP_CLUSTER_MAX);
++				count = min(count, pages);
++				/* Leave emergency reserves to demand reclaim. */
++				if (camera_reclaim_stopped(swap ? count : 0) ||
++				    !pgdat_balanced(pgdat, 0, ZONE_NORMAL))
++					goto stop;
++				sc.nr_reclaimed += shrink_list(lru, count,
++							       lruvec, &sc);
++				nr[lru] -= count;
++				pages -= count;
++				*budget -= count;
++				if (!pages || sc.nr_reclaimed >= sc.nr_to_reclaim)
++					goto stop;
++				cond_resched();
++			}
++		}
++	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
++stop:
++	if (memcg)
++		mem_cgroup_iter_break(NULL, memcg);
++	blk_finish_plug(&plug);
++	set_task_reclaim_state(current, NULL);
++	memalloc_noreclaim_restore(noreclaim_flag);
++	fs_reclaim_release(sc.gfp_mask);
++	mutex_unlock(&vendor_reclaim_lock);
++	return sc.nr_reclaimed;
++}
++#endif
