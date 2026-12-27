@@ -78,9 +78,13 @@
 
 同版 vendor 的 `ueventd.rc` 第 33 至 38 行指定显示设备目录，`vendor_file_contexts` 第 951 行标记 `vendor_displayfeature_device`。原厂 `vendor_sepolicy.cil` 第 9187、9808 行分别向指纹守护进程和 `surfaceflinger_30_0` 授予打开、读写和 ioctl 权限。系统映射 `30.0.cil` 第 1973 行包含 `surfaceflinger`。这些是静态策略条目，实际设备标签、加载策略和调用结果仍要实测。
 
+对原厂 system、system_ext、product、mi_ext、odm、vendor 中共 281 份 `.prop`、`.sysprop` 和 `.rc` 常规文件，以及 boot 和 vendor_boot 的两个内存文件系统逐项搜索，均未发现 `ro.vendor.display.platform_8250`。还要读取运行时属性，才能判断本机走哪条显示接口。
+
 [驱动](../drivers/zijin/k9e_display.c)只接收这四种撤销，许可字节可以省略，存在时必须为 0 或 1，不保留为后续点亮依据。原厂模块在 `0x122ec8` 和 `0x122f18` 先检查长度。零长度时忽略对应指针，不读取也不写入。开始状态、未知值及目标亮度均不能借此点亮。两次用户复制期间切换会话或注销句柄会取消此次操作。参数不含跨进程会话编号，进入驱动前已经延迟的撤销无法与当前会话区分。
 
 `ro.vendor.mi_sf.global_fod_delay_ms` 只在指纹采集通知前延迟发送。两条事件循环在 `0x5d2f4`、`0x5d40c` 都可以无限等待，无法作为独立关断计时器。
+
+[显示接口测试](../tests/display_feature.py)覆盖 4 个结束值、2 个请求标志和 4 种载荷组合，共 32 种有效组合。[面板测试](../tests/panel.py)覆盖没有下一帧时的退出和重复撤销。两组回调在主机 ASan、UBSan 联合检查和 QEMU ARM64 用户态的普通版、UBSan 版中均通过。主机 13 个故意改错的版本均被断言截获。ARM64 另测漏掉锁屏取消、跳过会话复核和放行非法许可值，三项均被对应断言截获。回调使用模拟依赖，未启动手机内核或驱动真实面板。
 
 ### 没有后续帧时的高亮退出
 

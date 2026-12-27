@@ -6,7 +6,7 @@
 
 [回移清单与未决问题](docs/backports.md)跟踪原厂兼容性、可选优化、暂缓原因和逐项验收。可查[分批构建](docs/backport-builds.csv)和 [ARM64 测试](docs/backport-vm.csv)的输入、结果及反例。
 
-**暂不可刷。** 本轮已接入[四种指纹结束通知](docs/display.md#原厂指纹结束通知)，仍缺主动点亮和独立超时关断。下述四组构建和配套镜像对应此前的 [6bd4be1](https://github.com/Piracola/Xiaomi-Civi-1S/commit/6bd4be13d264279f190e78c252fd2722c987bdc7474ffec9c483be71855e3414)，包含 [Millet 通知](docs/millet.md)、[动态 VIP 唤醒提示](docs/scheduling.md)和 [K9E 局部高亮校准](docs/display.md)，修正 ZRAM、PSI、[手掌上报](docs/touch.md)和 [K8 温控档位](docs/charger.md)。[主线四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52134696932)及本地两种 WCN6750 配置通过，四组覆盖 392 个原厂位置。[同批镜像](docs/assembly.md#6bd4be1-配套复验)已重建，电脑恢复演练通过，SELinux 额外严格编译仍未通过。尚未证实原厂服务实际获权、屏下指纹全链路、启动签名接受与实机恢复。
+**暂不可刷。** [13dbf9d](https://github.com/Piracola/Xiaomi-Civi-1S/commit/13dbf9d4e7a7cd31f6d712553e814d8a28de69334640aa13a331231c903d85fc) 已接入[四种指纹结束通知](docs/display.md#原厂指纹结束通知)。[主线四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52145918229)和本地两种 WCN6750 配置通过，合计覆盖 392 个原厂位置。[同批模块版镜像](docs/assembly.md#13dbf9d-配套复验)通过电脑恢复演练。额外的严格 SELinux 编译仍失败。还需确认手机是否接受签名、能否独立恢复、系统服务是否具备权限，以及指纹区域能否按需点亮并在超时后关断。
 
 原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。本轮 WCN6750 模块版的 boot、vendor_boot、vendor 和 vbmeta 必须成套使用。离线测试公钥与原厂公钥互换时会被拒绝。只混用 vendor 也可能通过启动元数据检查，完整校验树会检出错配。仓库不分发原厂二进制、手机备份或刷机镜像。
 
@@ -14,7 +14,8 @@
 
 | 要核对的内容 | 说明与数据 |
 | --- | --- |
-| 最新修复和验收 | [系统服务、触控和显示](docs/framework.md) · [两批构建与校验值](docs/framework-builds.csv) · [ARM64 运行对照](docs/framework-vm.csv) |
+| 本轮回移和验收 | [问题清单](docs/backports.md) · [Millet 通知](docs/millet.md) · [VIP 唤醒提示](docs/scheduling.md) · [高亮校准与撤销](docs/display.md) · [构建校验值](docs/backport-builds.csv) |
+| 早期回移 | [系统服务、触控和显示](docs/framework.md) · [两批构建与校验值](docs/framework-builds.csv) · [ARM64 运行对照](docs/framework-vm.csv) |
 | 前一轮移植 | [HyperOS 兼容性](docs/hyperos.md) · [四批构建与校验值](docs/hyperos-builds.csv) · [虚拟机对照](docs/hyperos-vm.csv) |
 | 历史修复 | [强制关机、温度缓存和息屏显示](docs/runtime.md) · [此前的构建](docs/runtime-builds.csv) · [CPU 定时器与触控自检](docs/stability.md) |
 | 镜像、签名和恢复条件 | [配套验收](docs/assembly.md) · [分批记录](docs/assembly.csv) · [实机准入](docs/assembly.md#恢复与实机准入) |

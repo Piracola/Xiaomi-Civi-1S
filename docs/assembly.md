@@ -2,6 +2,20 @@
 
 **暂不可刷。** 只在电脑上验证了文件间的匹配关系。原厂包和两套签名链已核对，SELinux 严格编译未通过。手机的当前状态、启动策略、选屏和独立恢复能力仍需确认。主线保留原厂 OS1.0.12.0.ULPCNXM 的用户空间和固件。
 
+## 13dbf9d 配套复验
+
+[四种指纹结束通知](display.md#原厂指纹结束通知)合入后，按本地模块版 `5.4.302-qgki-modular-13dbf9d4e7-6750-local` 重新装配。使用[该批构建清单](backport-builds.csv)中的 Image、模块和索引。[装配记录](assembly.csv)末两行分别为本地 `6bd4be1` 和 `13dbf9d` 的模块版，`installed_ko_bytes` 统计正常目录的模块字节数。在 Windows 上独立读回签名镜像，三个数据区摘要均与签名前相同。11 个分区中只有 boot、vendor_boot、vendor、vbmeta 变化。
+
+| 核对项 | 本批结果 |
+| --- | --- |
+| 启动与装载 | boot 含 6 个恢复模块和修订后的恢复脚本。vendor_boot 删除 50 个旧 GKI 路径，早期显示模块与正常目录逐字节相同。10 棵基础树只改索引 7，保留原厂启动参数和 DTBO，原厂第 8 号覆盖层通过两种合并器 |
+| vendor | 原厂 5,611 个路径先与原始镜像逐项比对。新镜像含 106 个模块和 4 份索引，解包核对 5,370 个路径的内容与元数据，包括全部 SELinux 标签及 10 处文件能力。原有的 5,367 个路径保留对应权限、属主、时间和扩展属性 |
+| 签名与完整性 | 原厂整链用原厂公钥复核。离线样本的顶层用一次性测试公钥，系统子链保留原厂公钥，AVB 标志均为 0。10 个原厂、16 个候选及交叉场景符合预期。互换顶层公钥被拒。单独混用 vendor 时，两个方向均能通过启动元数据检查，均被完整校验树和 verity 拒绝。重算的 13,385,728 字节 FEC 数据完全相同，改动最后一个数据字节也被检出 |
+| 系统兼容与策略 | 从 boot 回读内核版本与配置。实际 5.4.302 和边界对照 5.4.61 通过 VINTF，5.4.60 被拒。vendor 中 56 份 VINTF 和 11 份 SELinux 文件与原厂相同。**严格策略编译仍失败**，六组各退出 255，均有 202 条诊断、538 处 allow 引用，日志与原厂各对应组逐字相同 |
+| 电脑恢复演练 | 在临时文件内验证四项替换和其余五个逻辑分区不变。只还原 vbmeta 会造成混装。全部还原后四项摘要、六个逻辑分区及整个 9,126,805,504 字节 super 的摘要都与初始值一致 |
+
+装配审计包 SHA-256 为 `d8db1972862f3d306e51eb7050bcc15a2808231cb487d7dbf237f275b9596508`。恢复前后 super 的 SHA-256 为 `e567c3bb12cb81515cc17bc5d5957daef2ca9ac43c42c02a5d6fea5883e0b3ee`。测试私钥已销毁。尚无手机接受测试签名、启动或恢复的证据，仍需核实[实机准入](#恢复与实机准入)。
+
 ## 6bd4be1 配套复验
 
 本批只装配[普通内核 WCN6750 模块版](backport-builds.csv) `5.4.302-qgki-modular-6bd4be13d2-6750-local`。首次写入时主机磁盘耗尽，已丢弃中断的签名产物。停机备份与恢复后的容器分别核对 20 项启动输入和 25 项 vendor 输入，全部匹配后重新装配。四个分区必须来自同一批次。
@@ -21,7 +35,7 @@
 
 **以下历史记录对应 `5.4.302-qgki-modular-aac5cf9557-6750-local`。** [修复温控通知](https://github.com/Piracola/Xiaomi-Civi-1S/commit/aac5cf9557958334a42cfe92d9b44ffc5b3f501ece0bfa200c33cbc53f151e86)之后在电脑上重新编译和装配。目标是 WCN6750 模块版。其余配置验证内置与独立模块的差异以及另一套无线驱动。[后续主线](runtime.md)已经修订关机、充电、触控和息屏显示。这批历史镜像未包含这些修复，不同批次或配置的模块不可混用。
 
-[分批记录](assembly.csv)共 22 行，包含五轮各四个 CI 作业和两次独立本地构建。沿用 [5.4.302 qGKI](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa) 基线。前两轮验证[模块目录](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51936209411)和[充电与存储](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51939362824)，后续三轮依次增加 [PMIC 温控检查](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51970308485)、[两种设备树合并方式](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51971121409)和[温控模块修复](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51972729431)。这三轮 12 个作业全部成功，已逐一核对报告压缩包摘要。各组检查 392 个原厂位置，覆盖其中 390 个，两种无线配置合计覆盖 392 个。后三轮的 `module_layout` 均为 `0xef2c4a24`，各组编译日志仍有两条 Binder 函数未使用的警告。CI 仅上传诊断文件。
+[分批记录](assembly.csv)的前 22 行包含五轮各四个 CI 作业和两次独立本地构建。沿用 [5.4.302 qGKI](https://github.com/Piracola/android_kernel_xiaomi_sm8350/tree/3ef794938be970de06b7d8f80e2cc12df53c57fa) 基线。前两轮验证[模块目录](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51936209411)和[充电与存储](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51939362824)，后续三轮依次增加 [PMIC 温控检查](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51970308485)、[两种设备树合并方式](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51971121409)和[温控模块修复](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51972729431)。这三轮 12 个作业全部成功，已逐一核对报告压缩包摘要。各组检查 392 个原厂位置，覆盖其中 390 个，两种无线配置合计覆盖 392 个。后三轮的 `module_layout` 均为 `0xef2c4a24`，各组编译日志仍有两条 Binder 函数未使用的警告。CI 仅上传诊断文件。
 
 ## 启动时分别加载什么
 
@@ -91,7 +105,7 @@
 
 同版 OTA 清单声明快照支持，6 个逻辑分区的目标大小合计 7,158,583,296 字节。这个数字不能推断当前 super 的余量或快照状态。按 [Virtual A/B 的更新流程](https://source.android.com/docs/core/ota/virtual_ab)，旧槽和共享动态分区不能被当作两台独立系统。官方更新包也不含这台机器的现场备份和个人数据。
 
-**更新未完成时禁止试验。** 原厂 care_map.pb 要求[系统更新验证程序](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-14.0.0_r1/update_verifier/update_verifier.cpp)读取 vendor 的前 409,978 个 4 KiB 块。旧批次 0433615840 的受校验数据区短 7,850 块。本批文件系统有 402,127 块，另有 7,851 块全零尾区，共 409,978 块。原厂清单的读取范围已落在本批受校验数据区内。这只解决长度问题，不能证明能进行原厂 OTA、已有更新完成或快照合并安全。
+**更新未完成时禁止试验。** 原厂 care_map.pb 要求[系统更新验证程序](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-14.0.0_r1/update_verifier/update_verifier.cpp)读取 vendor 的前 409,978 个 4 KiB 块。旧批次 0433615840 的受校验数据区短 7,850 块。历史批次 `aac5cf9557` 的文件系统和全零尾区分别占 402,127、7,851 块。`13dbf9d` 从镜像读回 402,158 块文件系统，逐字节核对另有 7,820 块全零尾区。两批均有 409,978 个受校验数据块，覆盖原厂清单的读取范围。这只解决长度问题，不能证明能进行原厂 OTA、已有更新完成或快照合并安全。
 
 **恢复脚本风险**　[同版本线刷包](stock-sources.md#同版本线刷包复核)可作为原厂镜像来源。包内 B 槽逻辑分区没有数据，不能据此保证切槽回退。只读核对 3 组批处理和 shell 脚本，未运行。三组均涉及双槽 boot、写入 super 和指定 A 槽。flash_all 和 flash_all_lock 还会擦写 userdata 和 metadata，后者还会请求重新上锁。名称含 except_storage 的脚本同样会改写启动和系统分区，不能保证数据可恢复。
 
@@ -101,6 +115,6 @@
 
 **仅查启动签名会漏项。** 刻意留下候选 vendor、恢复另外三项时，libavb 对两层清单和请求的三个启动分区仍返回成功，独立的 vendor 内容摘要立即报错。另用 veritysetup 对 7 份镜像逐块验证，均与各自的校验树相符。新旧 vendor 交叉使用校验树两次均失败，改动补零区最后一个字节也被定位到最后一个数据块。恢复后必须复核动态分区内容。
 
-**先决条件**　当前无法证明设备的实时版本、活动槽和两个槽的可用性、更新合并状态、分区映射、回滚下限和接受清单的策略。还需要确认同批工作状态备份、独立的数据备份，以及不依赖 Android 正常启动的恢复路径。回到原厂和回到试验前状态是两个不同目标。尚未确认能在不写入分区的条件下试跑整套候选。未获单独授权前不连接或操作手机。
+**先决条件**　当前无法证明设备的实时版本、活动槽和两个槽的可用性、更新合并状态、分区映射、回滚下限和接受清单的策略。要先明确回退目标。恢复原厂需要同版材料和独立于 Android 正常启动的恢复路径。若需回到试验前的改动状态，还要有相应分区副本。原厂包无法恢复个人数据，试验前应备份需要保留的内容。尚未确认能在不写入分区的条件下试跑整套候选。未获单独授权前不连接或操作手机。
 
 **首次验证**　获准且具备回退条件后，先凭实际内核版本和日志确认运行批次，再核对存储和挂载、主屏选型、触控、充电温控、无线及休眠，之后按[硬件验收表](compatibility.md#按硬件复核)逐项检查，记录提交、配置、触发动作和原始错误。遇到存储错误、黑屏、高亮不退出、保护状态不可读、温度或电量异常、重启循环，应停止试验，按已验证的恢复路径恢复成套匹配的版本，再复查启动、存储和基本功能。
