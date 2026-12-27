@@ -38,7 +38,7 @@ K9E 在控制器复位后重新确认三项动态配置和 96 字节握持区域
 
 同机型 [Miku 设备配置](https://github.com/Diva-Room/Miku_device_xiaomi_zijin/blob/9792a5e25e4cd2aabfe0d968521f9728922c7895/miku.dependencies)引用的[共享实现](https://github.com/Diva-Room/Miku_device_xiaomi_mojin/blob/a0e06734ebe01be36c7004302810da39cc3bd038/platform/fingerprint/BiometricsFingerprint.cpp#L402-L415)通过 `/dev/xiaomi-touch` 设置模式，另写 `disp_param`。[其 5.4.292 内核](https://github.com/Diva-Room/Miku_kernel_xiaomi_modina/blob/8096b7f67029e88ebab416cbd882416090c475bc/techpack/display/msm/mi_disp/mi_dsi_panel.c#L3379-L3462)保留小米完整显示队列。另一个 [LineageOS 方案](https://github.com/LineageOS/android_device_xiaomi_sm8350-common/blob/778db2d3f47287814165ef7518b7be05fd9b7cf7/udfps/UdfpsHandler.cpp#L68-L104)由用户态写 `fod_hbm` 并轮询 `fod_ui`。其[双击唤醒请求](https://github.com/LineageOS/android_device_xiaomi_sm8350-common/blob/778db2d3f47287814165ef7518b7be05fd9b7cf7/power/power-mode.cpp#L40-L44)仅传三个整数，补丁按命令的实际字数拷贝，兼容两种缓冲区。
 
-[接触通知](../patches/fod-contact.patch)只接受 K9E 设备树匹配的 S3908P 物理报告。真实按下记录接触，配对抬起、禁用和移除只撤销原请求，不影响已重开的会话。重复报告、孤立 MOVE 和诊断缓冲区不会创建新接触。通过 `k9e_fod_contact` 传递边沿，触控中断不等待面板锁。[显示侧的专用请求](display.md#没有后续帧时的高亮退出)也只接受目标 0 撤销，不产生触控或认证事件。原厂的主动点亮仍缺会话和动画配合，尚无证据证明 HyperOS 会使用 `fod_hbm` 和 `fod_ui`。
+[接触通知](../patches/fod-contact.patch)只接受 K9E 设备树匹配的 S3908P 物理报告。真实按下记录接触，配对抬起、禁用和移除只撤销原请求，不影响已重开的会话。重复报告、孤立 MOVE 和诊断缓冲区不会创建新接触。通过 `k9e_fod_contact` 传递边沿，触控中断不等待面板锁。[显示侧的专用请求](display.md#没有后续帧时的高亮退出)接受目标 0 撤销，[系统结束通知](display.md#原厂指纹结束通知)支持状态 2、4、6、8。两者都仅撤销当前会话，不产生触控或认证事件。原厂的主动点亮仍缺会话和动画配合，尚无证据证明 HyperOS 会使用 `fod_hbm` 和 `fod_ui`。
 
 ## S3908P 外接供电感知
 

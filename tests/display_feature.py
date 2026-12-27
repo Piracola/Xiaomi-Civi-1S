@@ -132,9 +132,12 @@ static int copy_to_user(void *p, const void *data, size_t n) {
 }
 static uint64_t *replace_session;
 static bool *close_reader;
+static bool during_payload;
 static int copy_from_user(void *dst, const void *src, size_t len) {
-    if (replace_session) ++*replace_session;
-    if (close_reader) *close_reader=true;
+    if (!during_payload || len==1) {
+        if (replace_session) ++*replace_session;
+        if (close_reader) *close_reader=true;
+    }
     return copy_to_user(dst,src,len);
 }
 enum dsi_doze_mode_type {DSI_DOZE_MODE_NOLP, DSI_DOZE_MODE_LP_LBM, DSI_DOZE_MODE_LP_HBM};
@@ -248,6 +251,13 @@ CHECKS = r"""
 int main(void) {
     _Static_assert(MI_DISP_IOCTL_VERSION == 0x800c4400U, "version");
     _Static_assert(MI_DISP_IOCTL_SET_FEATURE == 0xc0304401U, "feature");
+    _Static_assert(sizeof(struct disp_feature_req)==48 && DISP_FEATURE_FP_STATUS==12 &&
+                   offsetof(struct disp_feature_req,feature_id)==8 &&
+                   offsetof(struct disp_feature_req,feature_val)==12 &&
+                   offsetof(struct disp_feature_req,tx_len)==16 &&
+                   offsetof(struct disp_feature_req,tx_ptr)==24 &&
+                   offsetof(struct disp_feature_req,rx_len)==32 &&
+                   offsetof(struct disp_feature_req,rx_ptr)==40, "K9E SurfaceFlinger payload");
     _Static_assert(K9E_SET_LOCAL_HBM == 0x400c440eU, "local HBM");
     _Static_assert(sizeof(struct k9e_local_hbm_req) == 12 &&
                    offsetof(struct k9e_local_hbm_req,target) == 8, "local HBM payload");
@@ -355,14 +365,51 @@ int main(void) {
     struct disp_doze_brightness_req set={.doze_brightness=1};
     assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EBADF);
     struct k9e_local_hbm_req cancel = {.base={1,0}};
+    u8 permission=1;
+    struct disp_feature_req stop={.feature_id=12,.feature_val=4,
+        .tx_len=1,.tx_ptr=(uintptr_t)&permission};
+#define stop_fp() call(&a,SET_FEATURE,&stop)
 #define cancel_hbm() feature_ioctl(&a,K9E_SET_LOCAL_HBM,(uintptr_t)&cancel)
     assert(cancel_hbm()==-EBADF);
+    assert(stop_fp()==-ENOTTY);
+    assert(call(&a,SET_FEATURE,NULL)==-ENOTTY);
     a.f_mode=FMODE_WRITE;
+    assert(call(&a,SET_FEATURE,NULL)==-EFAULT);
+    assert(call(&a,SET_FEATURE,&ft)==-ENOTTY);
+    assert(feature_ioctl(&a,0xc0204401U,(uintptr_t)&stop)==-ENOTTY);
+    assert(!stop_fp() && !contact_release.queued);
     assert(feature_ioctl(&a,K9E_SET_LOCAL_HBM,0)==-EFAULT);
     assert(feature_ioctl(&a,0x4010440eU,(uintptr_t)&cancel)==-ENOTTY);
     assert(!cancel_hbm() && !contact_release.queued);
     p.k9e_fod_session = (1ULL << 32) + 5;
     p.fod_hbm_requested = true;
+#define bad_stop(field, value, error) do { __typeof__(field) old=(field); \
+    (field)=(value); assert(stop_fp()==-(error)); (field)=old; } while (0)
+    bad_stop(stop.base.disp_id,1,EINVAL);
+    bad_stop(stop.base.disp_id,-1,EINVAL);
+    bad_stop(stop.base.flag,2,EINVAL);
+    bad_stop(stop.feature_id,DISP_FEATURE_LOCAL_HBM,ENOTTY);
+    bad_stop(stop.tx_len,2,EINVAL);
+    bad_stop(stop.tx_len,UINT32_MAX,EINVAL);
+    bad_stop(stop.tx_ptr,0,EFAULT);
+    bad_stop(stop.rx_len,1,EINVAL);
+    bad_stop(permission,2,EINVAL);
+    for (int status=-1;status<=16;++status)
+        if (status!=2 && status!=4 && status!=6 && status!=8)
+            bad_stop(stop.feature_val,status,EOPNOTSUPP);
+#undef bad_stop
+    for (int nested=0;nested<2;nested++) {
+        during_payload=nested;
+        replace_session=&p.k9e_fod_session;
+        assert(stop_fp()==-ECANCELED);
+        replace_session=NULL;
+        close_reader=&a.private_data->dead;
+        assert(stop_fp()==-ENODEV);
+        close_reader=NULL;
+        a.private_data->dead=false;
+    }
+    during_payload=false;
+    assert(!contact_release.queued && !p.k9e_release_session && !transfers);
     cancel.base.flag=2;
     assert(cancel_hbm()==-EINVAL);
     cancel.base.flag=1;
@@ -375,6 +422,7 @@ int main(void) {
     cancel.target=0;
     fod_off_stopped=true;
     assert(cancel_hbm()==-ENODEV);
+    assert(stop_fp()==-ENODEV);
     fod_off_stopped=false;
     replace_session=&p.k9e_fod_session;
     assert(cancel_hbm()==-ECANCELED);
@@ -393,6 +441,21 @@ int main(void) {
     mutex_unlock(&access_lock);
     assert(!events_lock.taken && !transfers && !feature_ready(a.private_data));
     assert(p.fod_hbm_requested && !p.fod_hbm_enabled && !p.fod_ui && !p.k9e_icon_ready);
+    for (stop.feature_val=2;stop.feature_val<=8;stop.feature_val+=2)
+        for (stop.base.flag=0;stop.base.flag<=1;stop.base.flag++)
+            for (int payload=-2;payload<=1;payload++) {
+                ++p.k9e_fod_session;
+                contact_release.queued=0;
+                permission=payload<0 ? 2 : payload;
+                stop.tx_len=payload>=0;
+                stop.tx_ptr=payload==-1 ? 0 : (uintptr_t)&permission;
+                stop.rx_ptr=payload==-2 ? (uintptr_t)&permission : 0;
+                assert(!stop_fp() && k9e_fod_released(&p));
+                if (payload<0) assert(permission==2);
+                assert(!cancel_hbm() && !stop_fp() && contact_release.queued==1);
+                assert(!transfers && !feature_ready(a.private_data));
+            }
+#undef stop_fp
     ++p.k9e_fod_session;
     p.fod_hbm_requested=false;
     assert(!k9e_fod_released(&p));

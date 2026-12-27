@@ -69,7 +69,8 @@ struct k9e_local_hbm_req {
 };
 
 #define K9E_SET_LOCAL_HBM _IOW('D', 0x0e, struct k9e_local_hbm_req)
-static int k9e_cancel_local_hbm(struct k9e_reader *reader, void __user *ptr);
+static int k9e_cancel_local_hbm(struct k9e_reader *reader, void __user *ptr,
+				bool fp_status);
 
 static int read_white_point(char *buf, size_t size)
 {
@@ -461,10 +462,15 @@ static long feature_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	if (READ_ONCE(reader->dead))
 		return -ENODEV;
 	switch (cmd) {
+	case MI_DISP_IOCTL_SET_FEATURE:
+		/* Preserve the original ioctl set for read-only event listeners. */
+		if (!(file->f_mode & FMODE_WRITE))
+			return -ENOTTY;
+		return k9e_cancel_local_hbm(reader, ptr, true);
 	case K9E_SET_LOCAL_HBM:
 		if (!(file->f_mode & FMODE_WRITE))
 			return -EBADF;
-		return k9e_cancel_local_hbm(reader, ptr);
+		return k9e_cancel_local_hbm(reader, ptr, false);
 	case MI_DISP_IOCTL_SET_DOZE_BRIGHTNESS:
 		if (!(file->f_mode & FMODE_WRITE))
 			return -EBADF;
@@ -859,13 +865,14 @@ out:
 }
 EXPORT_SYMBOL_GPL(k9e_fod_contact);
 
-/* Only target zero unambiguously withdraws K9E illumination. Do not
- * interpret other panels' target numbers or change physical touch state.
- * Snapshot before usercopy so a delayed caller cannot cancel a new session.
+/* K9E has two withdrawal paths. The daemon uses target zero, while
+ * SurfaceFlinger sends feature 12 and a one-byte low-light permission.
+ * Snapshot before either user copy. A delayed stop must not cancel a new
+ * session, alter physical touch state or grant permission for a later start.
  */
-static int k9e_cancel_local_hbm(struct k9e_reader *reader, void __user *ptr)
+static int k9e_cancel_local_hbm(struct k9e_reader *reader, void __user *ptr,
+				bool fp_status)
 {
-	struct k9e_local_hbm_req req;
 	unsigned long flags;
 	u64 session;
 	int rc = 0;
@@ -878,13 +885,47 @@ static int k9e_cancel_local_hbm(struct k9e_reader *reader, void __user *ptr)
 	session = READ_ONCE(primary->panel->k9e_fod_session);
 	spin_unlock_irqrestore(&events_lock, flags);
 
-	if (copy_from_user(&req, ptr, sizeof(req)))
-		return -EFAULT;
-	if (req.base.disp_id != MI_DISP_PRIMARY ||
-	    req.base.flag > MI_DISP_FLAG_NONBLOCK)
-		return -EINVAL;
-	if (req.target)
-		return -EOPNOTSUPP;
+	if (fp_status) {
+		enum { K9E_KEYGUARD_DETECT_STOP = 8 };
+		struct disp_feature_req req;
+		u8 low_light;
+
+		if (copy_from_user(&req, ptr, sizeof(req)))
+			return -EFAULT;
+		if (req.feature_id != DISP_FEATURE_FP_STATUS)
+			return -ENOTTY;
+		if (req.base.disp_id != MI_DISP_PRIMARY ||
+		    req.base.flag > MI_DISP_FLAG_NONBLOCK ||
+		    req.rx_len || req.tx_len > 1)
+			return -EINVAL;
+		switch (req.feature_val) {
+		case ENROLL_STOP:
+		case AUTH_STOP:
+		case HEART_RATE_STOP:
+		case K9E_KEYGUARD_DETECT_STOP:
+			break;
+		default:
+			return -EOPNOTSUPP;
+		}
+		/* Zero-length fields have no pointer semantics on the stock ABI. */
+		if (req.tx_len) {
+			if (copy_from_user(&low_light, (void __user *)(uintptr_t)req.tx_ptr,
+					   sizeof(low_light)))
+				return -EFAULT;
+			if (low_light > 1)
+				return -EINVAL;
+		}
+	} else {
+		struct k9e_local_hbm_req req;
+
+		if (copy_from_user(&req, ptr, sizeof(req)))
+			return -EFAULT;
+		if (req.base.disp_id != MI_DISP_PRIMARY ||
+		    req.base.flag > MI_DISP_FLAG_NONBLOCK)
+			return -EINVAL;
+		if (req.target)
+			return -EOPNOTSUPP;
+	}
 
 	/* The panel worker checks fod_hbm_requested under panel_lock.
 	 * A request can still be publishing that flag for this session.

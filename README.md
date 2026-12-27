@@ -6,7 +6,7 @@
 
 [回移清单与未决问题](docs/backports.md)跟踪原厂兼容性、可选优化、暂缓原因和逐项验收。可查[分批构建](docs/backport-builds.csv)和 [ARM64 测试](docs/backport-vm.csv)的输入、结果及反例。
 
-**暂不可刷。** [主线 6bd4be1](https://github.com/Piracola/Xiaomi-Civi-1S/commit/6bd4be13d264279f190e78c252fd2722c987bdc7474ffec9c483be71855e3414)接入了 [Millet 通知](docs/millet.md)、[动态 VIP 唤醒提示](docs/scheduling.md)和 [K9E 局部高亮校准](docs/display.md)，修正 ZRAM、PSI、[手掌上报](docs/touch.md)和 [K8 温控档位](docs/charger.md)。[主线四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52134696932)及本地两种 WCN6750 配置通过，四组覆盖 392 个原厂位置。[同批镜像](docs/assembly.md#6bd4be1-配套复验)已重建，电脑恢复演练通过，SELinux 额外严格编译仍未通过。尚未证实原厂服务实际获权、屏下指纹全链路、启动签名接受与实机恢复。
+**暂不可刷。** 本轮已接入[四种指纹结束通知](docs/display.md#原厂指纹结束通知)，仍缺主动点亮和独立超时关断。下述四组构建和配套镜像对应此前的 [6bd4be1](https://github.com/Piracola/Xiaomi-Civi-1S/commit/6bd4be13d264279f190e78c252fd2722c987bdc7474ffec9c483be71855e3414)，包含 [Millet 通知](docs/millet.md)、[动态 VIP 唤醒提示](docs/scheduling.md)和 [K9E 局部高亮校准](docs/display.md)，修正 ZRAM、PSI、[手掌上报](docs/touch.md)和 [K8 温控档位](docs/charger.md)。[主线四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52134696932)及本地两种 WCN6750 配置通过，四组覆盖 392 个原厂位置。[同批镜像](docs/assembly.md#6bd4be1-配套复验)已重建，电脑恢复演练通过，SELinux 额外严格编译仍未通过。尚未证实原厂服务实际获权、屏下指纹全链路、启动签名接受与实机恢复。
 
 原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。本轮 WCN6750 模块版的 boot、vendor_boot、vendor 和 vbmeta 必须成套使用。离线测试公钥与原厂公钥互换时会被拒绝。只混用 vendor 也可能通过启动元数据检查，完整校验树会检出错配。仓库不分发原厂二进制、手机备份或刷机镜像。
 

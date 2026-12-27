@@ -306,6 +306,9 @@ static int icon_changes, icon_value, events_lock, access_lock, up_in_tx, switch_
 static struct dsi_display *primary;
 struct k9e_reader { bool dead; };
 struct disp_base { u32 flag; int disp_id; };
+typedef uint32_t __u32;
+typedef int32_t __s32;
+typedef uint64_t __u64;
 #define __user
 #define MI_DISP_PRIMARY 0
 #define MI_DISP_FLAG_NONBLOCK 1
@@ -1051,7 +1054,7 @@ int main(void) {
     struct k9e_local_hbm_req cancel = {.base.flag=1};
     k9e_fod_contact(true);
     mutex_lock(&p.panel_lock);
-    assert(!k9e_cancel_local_hbm(&reader,&cancel) && contact_down);
+    assert(!k9e_cancel_local_hbm(&reader,&cancel,false) && contact_down);
     assert(k9e_fod_released(&p) && contact_release.queued);
     p.fod_hbm_requested=p.fod_hbm_enabled=true;
     mutex_unlock(&p.panel_lock);
@@ -1060,11 +1063,38 @@ int main(void) {
     assert(!p.fod_hbm_requested && contact_down && fod_off_work.queued && transfers==prior+3);
     run_off();
     assert(!p.fod_hbm_enabled && !p.fod_ui && transfers==prior+4);
-    assert(!k9e_cancel_local_hbm(&reader,&cancel) && contact_release.queued);
+    assert(!k9e_cancel_local_hbm(&reader,&cancel,false) && contact_release.queued);
     contact_release.queued=0;
     contact_release_worker(&contact_release);
     assert(!fod_off_work.queued && transfers==prior+4 && contact_down);
     k9e_forget_contact(&p,true);
+
+    /* Every SurfaceFlinger stop must reach OFF without another frame.
+     * The daemon can withdraw the same contact before the worker runs.
+     */
+    u8 permission = 1;
+    struct disp_feature_req stop = {.feature_id=DISP_FEATURE_FP_STATUS,
+        .tx_len=1, .tx_ptr=(uintptr_t)&permission};
+    for (int status=2;status<=8;status+=2) {
+        int before=transfers;
+        stop.feature_val=status;
+        dsi_panel_request_fod_hbm(&p,true);
+        p.fod_hbm_enabled=true;
+        k9e_fod_contact(true);
+        mutex_lock(&p.panel_lock);
+        assert(!k9e_cancel_local_hbm(&reader,&stop,true) && contact_down);
+        assert(k9e_fod_released(&p) && contact_release.queued==1);
+        assert(!k9e_cancel_local_hbm(&reader,&cancel,false) && contact_release.queued==1);
+        mutex_unlock(&p.panel_lock);
+        contact_release.queued=0;
+        contact_release_worker(&contact_release);
+        assert(!p.fod_hbm_requested && contact_down && fod_off_work.queued);
+        assert(transfers==before);
+        run_off();
+        assert(!p.fod_hbm_enabled && !p.fod_ui && transfers==before+1);
+        assert(last==DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL);
+        k9e_forget_contact(&p,true);
+    }
 
     /* An explicit cancellation uses the same guard. The fixture starts
      * from a previously enabled panel, never requests illumination here.
@@ -1165,7 +1195,7 @@ int main(void) {
      */
     prior=transfers;
     p.fod_hbm_requested=p.fod_hbm_enabled=true;
-    assert(!k9e_cancel_local_hbm(&reader,&cancel) && contact_release.queued);
+    assert(!k9e_cancel_local_hbm(&reader,&cancel,false) && contact_release.queued);
     dsi_panel_request_fod_hbm(&p,true);
     contact_release.queued=0;
     contact_release_worker(&contact_release);
@@ -1359,6 +1389,9 @@ def check_callbacks(root):
     code += extract(panel_h, r"^static inline bool k9e_fod_released\(.*?^\}")
     code += extract(features, r"^void k9e_update_icon\(.*?^\}")
     code += features[features.index("static bool contact_down;"):features.index("EXPORT_SYMBOL_GPL(k9e_fod_contact)")]
+    uapi = (root / "techpack/display/msm/mi_disp/k9e_uapi.h").read_text()
+    for decl in ("struct disp_feature_req", "enum disp_feature_id", "enum fingerprint_status"):
+        code += extract(uapi, rf"^{decl} \{{.*?^\}};")
     code += extract(features, r"^struct k9e_local_hbm_req \{.*?^\};")
     code += extract(features, r"^static int k9e_cancel_local_hbm\([^;]+?^\{.*?^\}")
     code += extract(panel, r"^static ssize_t sysfs_fod_hbm_write\(.*?^\}")
