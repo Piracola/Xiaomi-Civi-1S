@@ -4,14 +4,15 @@
 
 主线默认验收普通内核，使用模块版与内置版分别搭配 WCN6750、QCA6490。历史提交和补丁文件保留，实际应用范围以[构建工作流](.github/workflows/compat.yml)为准。
 
-**仅完成离线验收，暂不可刷。** [本轮四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52069014729)已通过。[稳定性复核](docs/stability.md)记录了 CPU 定时器和触控自检修复、ARM64 虚拟机测试及实机风险。下述历史镜像未包含这两项修复。
+**暂不可刷。** [普通内核四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52075236269)已通过，两种无线配置合计覆盖 392 个原厂模块位置。[主线复核](docs/runtime.md)记录了强制关机、K8 充电与温度缓存、息屏显示的修复，以及 Binder 和虚拟机启动对照。[此前的稳定性复核](docs/stability.md)覆盖 CPU 定时器与触控自检。下述历史镜像均早于这些修复。
 
-原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。[此前四组构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/51972729431)合计覆盖原厂清单中的 392 个模块位置。本地已用 `aac5cf9557` 重建 boot、vendor_boot、vendor 和测试签名清单，保留原厂 DTBO，修正[温控通知](docs/charger.md#温控通知与设备树顺序)并在电脑上演练四个改动分区的恢复。原厂和候选均通过接口兼容性检查及各自公钥下的 AVB 验证，均未通过额外的 SELinux 严格编译。手机能否接受测试签名、正常启动和独立恢复仍未知。仓库不分发原厂二进制、手机备份或刷机镜像。
+原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。本地已用 `aac5cf9557` 重建 boot、vendor_boot、vendor 和测试签名清单，保留原厂 DTBO，修正[温控通知](docs/charger.md#温控通知与设备树顺序)并在电脑上演练四个改动分区的恢复。原厂和候选均通过接口兼容性检查及各自公钥下的 AVB 验证，均未通过额外的 SELinux 严格编译。手机能否接受测试签名、正常启动和独立恢复仍未知。仓库不分发原厂二进制、手机备份或刷机镜像。
 
 ## 验收记录
 
 | 要核对的内容 | 说明与数据 |
 | --- | --- |
+| 最新修复和验收 | [主线复核](docs/runtime.md) · [三轮构建摘要与校验值](docs/runtime-builds.csv) |
 | 镜像、签名和恢复条件 | [配套验收](docs/assembly.md) · [分批记录](docs/assembly.csv) · [实机准入](docs/assembly.md#恢复与实机准入) |
 | 原厂文件与版本 | [来源和校验方法](docs/stock-sources.md) · [原厂清单](docs/stock-manifest.csv) |
 | 驱动覆盖与风险 | [四组源码验收](docs/compatibility.md) · [逐项进度](docs/driver-progress.csv) · [构建摘要](docs/build-summary.csv) |

@@ -10,6 +10,10 @@
 
 按[清单](stock-manifest.csv)核对[公开的同机型原厂模块](https://github.com/mseoje05-cell/civi1s/tree/dec45d95f5ca563cc1614532ea6d150a5be75807/vendor_modules)的 SHA-256，再读取 ELF 的 `__versions` 和导出表。原厂 `xiaomi_touch`、`synaptics_tcm_core_module`、`goodix_core` 均从 `msm_drm` 导入 `mi_disp_set_fod_queue_work`，CRC 为 `0xb762dd7b`。原厂 `goodix_fod` 无此导入。原厂 Synaptics 还导入 `xiaomitouch_register_modedata`，CRC 为 `0x1d883975`。
 
+另用同版本 OTA 重建 vendor 并校验分区摘要。其 `lib/modules` 直接目录下 111 个 qGKI 模块中，仍是上述三个模块导入显示队列，没有模块直接导入 `update_fod_press_status`。这项检查不涵盖模块内部调用和运行时分支。
+
+`mfp-daemon` 包含 `/dev/mi_display/disp_feature` 和 `/sys/class/touch/touch_dev/fod_press_status`，64 位 Goodix 指纹库包含主屏类的 `disp_param`，64 位显示库还包含 DRM 目录下的 `fod_ui_ready`。后者与现有 `fod_ui` 名称不同。路径字符串只能确定待核对接口。后续优先用正常亮屏和息屏场景确认实际消费者、先后顺序和撤销事件，再决定需要实现哪些路径。
+
 小米公开的 [K9E 驱动](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c#L6273-L6281)注册触控接口 0，[按下和抬起](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_touch.c#L196-L223)同时上报 `BTN_INFO` 并调用显示队列。[显示侧](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/0091b8a2fe6600c7056a0c7f93e1e45af7492c3e/techpack/display/msm/mi_disp/mi_dsi_panel.c#L3379-L3462)还检查动画图层、指纹会话状态并合并重复事件。
 
 [目标基线](https://github.com/Piracola/android_kernel_xiaomi_sm8350/blob/3ef794938be970de06b7d8f80e2cc12df53c57fa/drivers/input/touchscreen/synaptics_s3908p/synaptics_tcm_core.c#L6296-L6306)注释了注册调用。[第二份补丁](../patches/touch-modes.patch)在 K9E 触控初始化完成后注册接口 0，允许触控和小米服务按任意顺序探测。Synaptics 与备用 GT9916 分别在解绑前撤销自己的接口，未注册、冲突或无回调的请求会返回错误。小米服务对已打开的文件及映射保留原分配，拒绝旧文件访问重绑后的设备。THP 命令独立传给用户态，避免用扩展命令号索引触控模式数组。
