@@ -12,6 +12,7 @@
 
 | 要核对的内容 | 说明与数据 |
 | --- | --- |
+| 性能补丁回移 | [选型、zram 对照、停止与回退条件](docs/performance.md) · 仅限离线实验，尚无真机收益结论 |
 | 最新修复和验收 | [主线复核](docs/runtime.md) · [三轮构建摘要与校验值](docs/runtime-builds.csv) |
 | 镜像、签名和恢复条件 | [配套验收](docs/assembly.md) · [分批记录](docs/assembly.csv) · [实机准入](docs/assembly.md#恢复与实机准入) |
 | 原厂文件与版本 | [来源和校验方法](docs/stock-sources.md) · [原厂清单](docs/stock-manifest.csv) |
