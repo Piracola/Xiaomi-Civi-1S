@@ -32,6 +32,7 @@ static unsigned possible_cpus = 4;
 #define CONFIG_FREEZER 1
 #define SWAP_BATCH 64
 #define get_nr_swap_pages() ((long)memory.freeswap)
+#define PAGE_SHIFT 12
 #define PAGE_SIZE 4096
 #define totalram_pages() 2097152UL
 #define scnprintf snprintf
@@ -39,7 +40,7 @@ static unsigned possible_cpus = 4;
 #define total_swapcache_pages() swapcache
 #define si_meminfo(p) (*(p) = memory)
 #define si_swapinfo(p) (*(p) = memory)
-#define ktime_get_boottime_ns() now
+static u64 ktime_get_boottime_ns(void) { return now; }
 #define min(a,b) ((a) < (b) ? (a) : (b))
 #define DEFINE_MUTEX(name) int name
 #define mutex_lock(m) assert(!(*(m))++)
@@ -62,7 +63,6 @@ static bool sysfs_streq(const char *a, const char *b)
     return !strcmp(a, b) || (strlen(a) == strlen(b) + 1 &&
            !strncmp(a, b, strlen(b)) && a[strlen(b)] == '\n');
 }
-unsigned long camera_reclaim_batch(unsigned long pages, bool swap, unsigned long *budget);
 """
 
 VM = r"""
@@ -75,7 +75,7 @@ struct blk_plug { int active; };
 struct mem_cgroup { int protection; };
 struct lruvec { int unused; };
 typedef struct { int node_id; } pg_data_t;
-enum lru_list { ANON, FILES, NR_LRU_LISTS };
+enum lru_list { ANON, ACTIVE_ANON, FILES, NR_LRU_LISTS };
 enum { MEMCG_PROT_NONE, MEMCG_PROT_MIN, MEMCG_PROT_LOW };
 enum { GFP_HIGHUSER_MOVABLE=7, __GFP_FS=4, GFP_KERNEL=1, __GFP_HARDWALL=2,
        DEF_PRIORITY=12, MAX_NR_ZONES=3, PF_MEMALLOC=16, SWAP_CLUSTER_MAX=32 };
@@ -85,7 +85,8 @@ static pg_data_t node;
 static struct { void *reclaim_state; int flags; } task;
 static int vendor_reclaim_lock, fs_depth, refs, batches, chunks, action;
 static bool blocked, laptop_mode, unbalanced;
-static unsigned long file_pages, mixed_pages, mixed_file;
+static unsigned long file_pages, mixed_pages, mixed_file, active_pages;
+static void (*on_shrink)(void);
 #define current (&task)
 #define NODE_DATA(n) (&node)
 #define pgdat_balanced(n,o,z) (!unbalanced)
@@ -100,6 +101,9 @@ static unsigned long file_pages, mixed_pages, mixed_file;
 #define mem_cgroup_protected(root,cg) ((cg)->protection)
 #define mem_cgroup_lruvec(n,cg) ((void)(n),&vec)
 #define for_each_evictable_lru(i) for ((i)=0; (i)<NR_LRU_LISTS; ++(i))
+#define is_file_lru(i) ((i) == FILES)
+#define is_active_lru(i) ((i) == ACTIVE_ANON)
+#define inactive_list_is_low(vec,file,sc,trace) (!(file))
 #define mem_cgroup_iter_break(root,cg) assert(!--refs)
 static struct mem_cgroup *mem_cgroup_iter(void *root, struct mem_cgroup *prev, void *cookie)
 {
@@ -113,20 +117,34 @@ static struct mem_cgroup *mem_cgroup_iter(void *root, struct mem_cgroup *prev, v
     }
     return prev+1;
 }
-enum { FULL, CANCEL, TIMEOUT, STALL, SLOW, DROP_SWAP, BOTH, FREEZE };
+enum { FULL, CANCEL, TIMEOUT, STALL, SLOW, DROP_SWAP, BOTH, FREEZE, FILE_ONLY, ACTIVE_ONLY };
 static void get_scan_count(struct lruvec *v, struct mem_cgroup *cg,
-                           struct scan_control *sc, unsigned long *nr, unsigned long *lru)
+                           struct scan_control *sc, unsigned long *nr, unsigned long *lru,
+                           bool anon_only)
 {
+#ifdef CONFIG_MI_RECLAIM
+    assert(anon_only == mi_busy);
+#else
+    assert(!anon_only);
+#endif
     assert(cg == groups+2 && v == &vec && !cam_lock && vendor_reclaim_lock);
     assert(sc->may_unmap && !(sc->gfp_mask & __GFP_FS));
     assert(sc->may_writepage == (sc->may_swap && !laptop_mode));
     assert(sc->nr_to_reclaim && sc->nr_to_reclaim <= 4096);
     ++batches;
-    nr[ANON] = sc->may_swap ? (action == BOTH ? 16 : 10000) : 0;
+    nr[ANON] = sc->may_swap && action != FILE_ONLY && action != ACTIVE_ONLY
+               ? (action == BOTH ? 16 : 10000) : 0;
+    nr[ACTIVE_ANON] = action == ACTIVE_ONLY ? 10000 : 0;
     nr[FILES] = 10000;
 }
-static unsigned long shrink_list(enum lru_list lru, unsigned long n,
-                                 struct lruvec *v, struct scan_control *sc)
+static void shrink_active_list(unsigned long n, struct lruvec *v,
+                               struct scan_control *sc, enum lru_list lru)
+{
+    assert(sc->may_swap && lru == ACTIVE_ANON && n > 0 && n <= 32);
+    active_pages += n;
+}
+static unsigned long shrink_inactive_list(unsigned long n, struct lruvec *v,
+                                          struct scan_control *sc, enum lru_list lru)
 {
     assert(!cam_lock && fs_depth && task.reclaim_state && task.flags == PF_MEMALLOC);
     assert(n > 0 && n <= 32 && (sc->may_swap || lru == FILES));
@@ -138,6 +156,8 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long n,
         file_pages += n;
     chunks++;
     now++;
+    if (on_shrink)
+        on_shrink();
     if (action == FREEZE)
         pm_freezing = true;
     if (action == CANCEL)
@@ -154,7 +174,7 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long n,
 }
 """
 
-CHECK = r"""
+HELPERS = r"""
 /* V816.0.12.0.ULPCNXM vendor/etc/init/hw/init.target.rc lines 599-607. */
 #define VIDEO "0 1 1 200000 200000 0 0 12000000000"
 #define BOOST "0 1 3 400000 400000 0 0 12000000000"
@@ -172,6 +192,21 @@ static void finish(void)
     assert(!busy && !cam_lock && !refs && !fs_depth && !task.flags);
     assert(!task.reclaim_state);
 }
+static void check_swap_floor(enum vendor_reclaim_lru mode, unsigned long base)
+{
+    memory.freeswap = base + 64UL * possible_cpus - 1;
+    assert(!batch_size(mode, 100));
+    memory.freeswap++;
+    assert(!batch_size(mode, 100));
+    memory.freeswap += 13;
+    assert(batch_size(mode, 100) == 13);
+    assert(camera_reclaim_stopped(mode, 14));
+    assert(!camera_reclaim_stopped(mode, 13));
+    memory.freeswap = 600000;
+}
+"""
+
+CHECK = r"""
 static void boost(int mode)
 {
     batches = chunks = file_pages = mixed_pages = 0;
@@ -189,31 +224,32 @@ static void check_unflushed_counters(void)
         unsigned long anon = 51500 + drift;
 
         state[NR_FILE_PAGES] = file + swapcache + memory.bufferram - 1;
-        assert(!batch_size(false, 100) && !batch_size(true, 100));
+        assert(!batch_size(VENDOR_FILE, 100) && !batch_size(VENDOR_MIXED, 100));
         state[NR_FILE_PAGES]++;
-        assert(!batch_size(false, 100) && !batch_size(true, 100));
+        assert(!batch_size(VENDOR_FILE, 100) && !batch_size(VENDOR_MIXED, 100));
         state[NR_FILE_PAGES]++;
-        assert(batch_size(false, 100) == 1);
+        assert(batch_size(VENDOR_FILE, 100) == 1);
         state[NR_FILE_PAGES] = 1000000;
         state[NR_ACTIVE_FILE] = file - 100;
         state[NR_INACTIVE_FILE] = 99;
-        assert(!batch_size(false, 100) && !batch_size(true, 100));
+        assert(!batch_size(VENDOR_FILE, 100) && !batch_size(VENDOR_MIXED, 100));
         state[NR_INACTIVE_FILE]++;
-        assert(!batch_size(false, 100) && !batch_size(true, 100));
+        assert(!batch_size(VENDOR_FILE, 100) && !batch_size(VENDOR_MIXED, 100));
         state[NR_INACTIVE_FILE] += 9;
-        assert(batch_size(false, 100) == 9 && batch_size(true, 100) == 9);
+        assert(batch_size(VENDOR_FILE, 100) == 9 && batch_size(VENDOR_MIXED, 100) == 9);
         state[NR_ACTIVE_FILE] = state[NR_INACTIVE_FILE] = 400000;
         state[NR_ACTIVE_ANON] = anon - 100;
         state[NR_INACTIVE_ANON] = 99;
-        assert(!batch_size(true, 100) && batch_size(false, 100) == 100);
+        assert(!batch_size(VENDOR_MIXED, 100) && batch_size(VENDOR_FILE, 100) == 100);
         state[NR_INACTIVE_ANON]++;
-        assert(!batch_size(true, 100) && batch_size(false, 100) == 100);
+        assert(!batch_size(VENDOR_MIXED, 100) && batch_size(VENDOR_FILE, 100) == 100);
         state[NR_INACTIVE_ANON]++;
-        assert(batch_size(true, 100) == 1);
+        assert(batch_size(VENDOR_MIXED, 100) == 1);
         state[NR_INACTIVE_ANON] += 8;
-        assert(batch_size(true, 100) == 9 && batch_size(true, 2) == 2);
+        assert(batch_size(VENDOR_MIXED, 100) == 9 && batch_size(VENDOR_MIXED, 2) == 2);
         state[NR_ACTIVE_ANON] = 800000;
         state[NR_INACTIVE_ANON] = 100000;
+        check_swap_floor(VENDOR_MIXED, 51200);
     }
     possible_cpus = 4;
 }
@@ -250,27 +286,27 @@ int main(void)
 
     swapcache = 100;
     state[NR_FILE_PAGES] = 2;
-    assert(!batch_size(false,100) && !batch_size(true,100));
+    assert(!batch_size(VENDOR_FILE,100) && !batch_size(VENDOR_MIXED,100));
     check_unflushed_counters();
     state[NR_ACTIVE_FILE] = 0;
     state[NR_INACTIVE_FILE] = 15360;
-    assert(!batch_size(false,100));
+    assert(!batch_size(VENDOR_FILE,100));
     state[NR_INACTIVE_FILE] = 400000;
     memory.totalswap = 0;
-    assert(!batch_size(true,100) && batch_size(false,100) == 100);
+    assert(!batch_size(VENDOR_MIXED,100) && batch_size(VENDOR_FILE,100) == 100);
     memory.totalswap = 800000;
     memory.freeswap = 51200;
-    assert(!batch_size(true,100));
+    assert(!batch_size(VENDOR_MIXED,100));
     memory.freeswap += 2;
-    assert(!batch_size(true,100));
-    memory.freeswap += SWAP_BATCH;
-    assert(batch_size(true,100) == 2);
+    assert(!batch_size(VENDOR_MIXED,100));
+    memory.freeswap += SWAP_BATCH * possible_cpus;
+    assert(batch_size(VENDOR_MIXED,100) == 2);
     memory.freeswap = 600000;
     state[NR_ACTIVE_ANON] = 51500;
     state[NR_INACTIVE_ANON] = 0;
-    assert(!batch_size(true,100));
+    assert(!batch_size(VENDOR_MIXED,100));
     state[NR_INACTIVE_ANON] = 100000;
-    assert(batch_size(true,400000) == 4096);
+    assert(batch_size(VENDOR_MIXED,400000) == 4096);
 
     queue_failure = true;
     accept(config,BOOST);
@@ -322,10 +358,15 @@ int main(void)
 """
 
 
-def exercise(kernel):
+def exercise(kernel, checks=CHECK, *, mi=False):
     src = (kernel / "mm/camera_reclaim.c").read_text()
     scan = (kernel / "mm/vmscan.c").read_text()
+    header = (kernel / "mm/internal.h").read_text()
+    start = header.index("enum vendor_reclaim_lru {")
+    api = header[start:header.index("#endif", start)]
     body = src[src.index("#define CAM_TIMEOUT_NS"):src.index("static struct kobj_attribute")]
+    start = scan.index("static unsigned long shrink_list(")
+    shrink = scan[start:scan.index("\n}", start) + 2]
     start = scan.index("unsigned long camera_reclaim_batch(")
     batch = scan[start:scan.index("\n}", start) + 2]
     assert '.name = "cam_reclaim"' in src
@@ -336,10 +377,11 @@ def exercise(kernel):
         kernel / "arch/arm64/configs/vendor/zijin_QGKI.config").read_text().splitlines()
     with tempfile.TemporaryDirectory() as tmp:
         c = Path(tmp) / "camera.c"
-        c.write_text("\n".join([MODEL, body, VM, batch, CHECK]))
+        options = ["-DCONFIG_MI_RECLAIM"] if mi else []
+        c.write_text("\n".join([MODEL, api, body, VM, shrink, batch, HELPERS, checks]))
         exe = Path(tmp) / "camera"
         subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                        "-Wno-unused-parameter", str(c), "-o", str(exe)], check=True)
+                        "-Wno-unused-parameter", *options, str(c), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True, timeout=10)
 
 

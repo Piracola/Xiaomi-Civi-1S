@@ -69,7 +69,7 @@ jobs:
           for change in posix-timer-rcu forced-poweroff display-thermal thermal-notify embms-linkage infrared wlan ufs-health \
                         touch-fod touch-modes touch-input gt9916 \
                         panel panel-esd panel-alpha display-feature panel-icon panel-aod fod-session fod-contact \
-                        charger charger-display charger-auth hyperos-io media reclaim-pages camera-reclaim; do
+                        charger charger-display charger-auth hyperos-io media reclaim-pages camera-reclaim mi-reclaim; do
             git -C kernel -c core.whitespace=cr-at-eol apply --whitespace=error "../patches/$change.patch"
           done
           python3 -B tests/posix_timer.py kernel
@@ -77,6 +77,7 @@ jobs:
           python3 -B tests/ufs_lifecycle.py kernel
           python3 -B tests/reclaim_pages.py kernel
           python3 -B tests/camera_reclaim.py kernel
+          python3 -B tests/mi_reclaim.py kernel
           python3 tests/display_thermal.py kernel
           python3 -B tests/touch_lifecycle.py kernel
           python3 -B tests/touch_modes.py kernel
@@ -177,7 +178,7 @@ jobs:
           for opt in ARCH_KEEP_MEMBLOCK QCOM_SMEM MODVERSIONS NETFILTER POWER_RESET_MSM AKSYS_QRD_FF INPUT_FF_MEMLESS \
                      SCSI_UFSHCD_QTI PROC_FS OF TREE_SRCU ZIJIN_K8_CHARGER BQ_FG_1S BQ_FUEL_GAUGE \
                      BQ_CLOUD_AUTHENTICATION BLK_WBT BLK_WBT_MQ ZRAM ZRAM_WRITEBACK TASK_DELAY_ACCT \
-                     NETFILTER_XT_MATCH_CONNBYTES COMPACTION SYSCTL CAM_RECLAIM; do
+                     NETFILTER_XT_MATCH_CONNBYTES COMPACTION SYSCTL CAM_RECLAIM MI_RECLAIM; do
             grep -Fx "CONFIG_$opt=y" out/.config
           done
           cp out/.config report/zijin.config
@@ -202,6 +203,7 @@ jobs:
           for sym in sysctl_reclaim_pages_handler camera_reclaim_batch camera_reclaim_stopped; do
             grep -E " [Tt] ${sym}$" "$RUNNER_TEMP/zijin-defined"
           done
+          grep -E ' [Tt] mi_reclaim_worker([$][[:xdigit:]]+)?$' "$RUNNER_TEMP/zijin-defined"
           test -s out/block/blk-wbt.o
           test -s out/kernel/delayacct.o
           test -s out/net/netfilter/xt_connbytes.o
