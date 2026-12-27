@@ -197,7 +197,10 @@ static int resumes, suspends, early_suspends, releases, charger_resends;
 #define touch_early_suspend(h) (++early_suspends)
 #define touch_free_objects(h) (++releases)
 #define syna_tcm_palm_area_change_setting(v) assert((v) == 1)
-#define syna_tcm_set_charge_status() (++charger_resends)
+/* touch_supply.py runs the real nested pause and resampling paths. */
+#define syna_tcm_pause_supply(h) assert((h) == &panel)
+#define syna_tcm_resume_supply(h) assert((h) == &panel)
+#define syna_tcm_refresh_supply(h, force) do { assert((h) == &panel && (force)); ++charger_resends; } while (0)
 static int syna_tcm_rezero(struct syna_tcm_hcd *h) { return 0; }
 static pthread_mutex_t pm_gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pm_changed = PTHREAD_COND_INITIALIZER;

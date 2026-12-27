@@ -1,0 +1,401 @@
+diff --git a/techpack/display/msm/dsi/dsi_ctrl.c b/techpack/display/msm/dsi/dsi_ctrl.c
+index 988b3e6..76ef668 100644
+--- a/techpack/display/msm/dsi/dsi_ctrl.c
++++ b/techpack/display/msm/dsi/dsi_ctrl.c
+@@ -399,6 +399,10 @@ static void dsi_ctrl_dma_cmd_wait_for_done(struct work_struct *work)
+ 			&dsi_ctrl->irq_info.cmd_dma_done,
+ 			msecs_to_jiffies(DSI_CTRL_TX_TO_MS));
+ 	if (ret == 0 && !atomic_read(&dsi_ctrl->dma_irq_trig)) {
++		/* The wait callback cannot return an error to the submitter.
++		 * Keep missing IRQs visible across subsequent successful batches.
++		 */
++		atomic_inc(&dsi_ctrl->dma_wait_timeouts);
+ 		status = dsi_hw_ops.get_interrupt_status(&dsi_ctrl->hw);
+ 		if (status & mask) {
+ 			status |= (DSI_CMD_MODE_DMA_DONE | DSI_BTA_DONE);
+@@ -414,7 +418,7 @@ static void dsi_ctrl_dma_cmd_wait_for_done(struct work_struct *work)
+ 					DSI_SINT_CMD_MODE_DMA_DONE);
+ 	}
+ 
+-	dsi_ctrl->dma_wait_queued = false;
++	smp_store_release(&dsi_ctrl->dma_wait_queued, false);
+ 	SDE_EVT32(dsi_ctrl->cell_index, SDE_EVTLOG_FUNC_EXIT);
+ }
+ 
+@@ -2178,6 +2182,7 @@ static int dsi_ctrl_dev_probe(struct platform_device *pdev)
+ 
+ 	INIT_WORK(&dsi_ctrl->dma_cmd_wait, dsi_ctrl_dma_cmd_wait_for_done);
+ 	atomic_set(&dsi_ctrl->dma_irq_trig, 0);
++	atomic_set(&dsi_ctrl->dma_wait_timeouts, 0);
+ 
+ 	spin_lock_init(&dsi_ctrl->irq_info.irq_lock);
+ 
+diff --git a/techpack/display/msm/dsi/dsi_ctrl.h b/techpack/display/msm/dsi/dsi_ctrl.h
+index 944deba..4db264d 100644
+--- a/techpack/display/msm/dsi/dsi_ctrl.h
++++ b/techpack/display/msm/dsi/dsi_ctrl.h
+@@ -221,6 +221,7 @@ struct dsi_ctrl_interrupts {
+  *				is queued.
+  * @dma_irq_trig:		 Atomic state to indicate DMA done IRQ
+  *				triggered.
++ * @dma_wait_timeouts:	Command waits missing the DMA completion IRQ.
+  * @debugfs_root:        Root for debugfs entries.
+  * @misr_enable:         Frame MISR enable/disable
+  * @misr_cache:          Cached Frame MISR value
+@@ -288,6 +289,7 @@ struct dsi_ctrl {
+ 	struct workqueue_struct *dma_cmd_workq;
+ 	bool dma_wait_queued;
+ 	atomic_t dma_irq_trig;
++	atomic_t dma_wait_timeouts;
+ 
+ 	/* Debug Information */
+ 	struct dentry *debugfs_root;
+diff --git a/techpack/display/msm/dsi/dsi_display.c b/techpack/display/msm/dsi/dsi_display.c
+index 2515edd..e220575 100644
+--- a/techpack/display/msm/dsi/dsi_display.c
++++ b/techpack/display/msm/dsi/dsi_display.c
+@@ -229,6 +229,9 @@ int dsi_display_set_backlight(struct drm_connector *connector,
+ 	}
+ 
+ 	panel->bl_config.bl_level = bl_lvl;
++	/* The clock vote below can fail before dsi_panel_set_backlight(). */
++	if (panel->k9e_alpha.valid)
++		panel->k9e_aod.valid = false;
+ 
+ 	/* scale backlight */
+ 	bl_scale = panel->bl_config.bl_scale;
+@@ -1302,6 +1305,7 @@ int dsi_display_set_power(struct drm_connector *connector,
+ 		}
+ 		break;
+ 	case SDE_MODE_DPMS_OFF:
++		WRITE_ONCE(display->k9e_power, K9E_POWER_OFF);
+ 		k9e_power_event(display, power_mode);
+ 		return rc;
+ 	default:
+@@ -1314,6 +1318,8 @@ int dsi_display_set_power(struct drm_connector *connector,
+ 			rc ? "failed" : "successful");
+ 	if (!rc) {
+ 		display->panel->power_mode = power_mode;
++		if (READ_ONCE(display->k9e_power) == K9E_POWER_FIRST_ON)
++			WRITE_ONCE(display->k9e_power, K9E_POWER_ACTIVE);
+ 		k9e_power_event(display, power_mode);
+ 	}
+ 
+@@ -5662,6 +5668,7 @@ static int dsi_display_pre_release(void *data)
+ 	display = (struct dsi_display *)data;
+ 	mutex_lock(&display->display_lock);
+ 	display->hw_ownership = false;
++	display->k9e_power = K9E_POWER_OFF;
+ 	mutex_unlock(&display->display_lock);
+ 
+ 	dsi_display_ctrl_irq_update(display, false);
+@@ -7727,6 +7734,8 @@ int dsi_display_set_mode(struct dsi_display *display,
+ 	memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
+ 	k9e_fps_event(display, timing.refresh_rate);
+ error:
++	if (rc)
++		display->k9e_power = K9E_POWER_OFF;
+ 	mutex_unlock(&display->display_lock);
+ 	return rc;
+ }
+@@ -8095,6 +8104,35 @@ static void dsi_display_unregister_error_handler(struct dsi_display *display)
+ 	}
+ }
+ 
++/* Track a real K9E power cycle without changing the shared DPMS cache.
++ * Only an FPS switch on an already powered panel can preserve that cycle.
++ */
++static void dsi_display_k9e_begin(struct dsi_display *display)
++{
++	struct dsi_ctrl *ctrl = display->ctrl[0].ctrl;
++	struct dsi_display_mode *mode = display->panel->cur_mode;
++	bool active = display->k9e_power == K9E_POWER_ACTIVE ||
++		      display->k9e_power == K9E_POWER_FIRST_ON;
++
++	display->k9e_power = K9E_POWER_OFF;
++	if (!display->panel->k9e_alpha.valid || !mode || is_skip_op_required(display) ||
++	    display->config.panel_mode != DSI_OP_CMD_MODE ||
++	    (mode->dsi_mode_flags & DSI_MODE_FLAG_POMS) ||
++	    !mode->priv_info || !mode->priv_info->cmd_sets[DSI_CMD_SET_ON].count ||
++	    display->ctrl_count != 1 || !ctrl || READ_ONCE(ctrl->cmd_len) ||
++	    smp_load_acquire(&ctrl->dma_wait_queued))
++		return;
++	if (mode->dsi_mode_flags & DSI_MODE_FLAG_DMS) {
++		if (active && display->enabled && display->panel->panel_initialized &&
++		    (mode->dsi_mode_flags & DSI_MODE_FLAG_DMS_FPS) &&
++		    mode->priv_info->cmd_sets[DSI_CMD_SET_TIMING_SWITCH].count)
++			display->k9e_power = K9E_POWER_SWITCHING;
++		return;
++	}
++	display->k9e_dma_timeouts = atomic_read(&ctrl->dma_wait_timeouts);
++	display->k9e_power = K9E_POWER_PREPARED;
++}
++
+ int dsi_display_prepare(struct dsi_display *display)
+ {
+ 	int rc = 0;
+@@ -8115,6 +8153,7 @@ int dsi_display_prepare(struct dsi_display *display)
+ 
+ 	display->hw_ownership = true;
+ 	mode = display->panel->cur_mode;
++	dsi_display_k9e_begin(display);
+ 
+ 	dsi_display_set_ctrl_esd_check_flag(display, false);
+ 
+@@ -8259,6 +8298,8 @@ error_ctrl_clk_off:
+ error_panel_post_unprep:
+ 	(void)dsi_panel_post_unprepare(display->panel);
+ error:
++	if (rc)
++		display->k9e_power = K9E_POWER_OFF;
+ 	mutex_unlock(&display->display_lock);
+ 	SDE_EVT32(SDE_EVTLOG_FUNC_EXIT);
+ 	return rc;
+@@ -8557,6 +8598,7 @@ int dsi_display_enable(struct dsi_display *display)
+ 	 */
+ 	if (is_skip_op_required(display)) {
+ 
++		WRITE_ONCE(display->k9e_power, K9E_POWER_OFF);
+ 		dsi_display_config_ctrl_for_cont_splash(display);
+ 
+ 		rc = dsi_display_splash_res_cleanup(display);
+@@ -8611,6 +8653,9 @@ int dsi_display_enable(struct dsi_display *display)
+ 		if (rc)
+ 			DSI_ERR("[%s] failed to switch DSI panel mode, rc=%d\n",
+ 				   display->name, rc);
++		else if (display->k9e_power == K9E_POWER_SWITCHING &&
++			 (mode->dsi_mode_flags & DSI_MODE_FLAG_DMS_FPS))
++			display->k9e_power = K9E_POWER_ENABLED;
+ 
+ 		goto error;
+ 	}
+@@ -8637,11 +8682,17 @@ int dsi_display_enable(struct dsi_display *display)
+ 		goto error_disable_panel;
+ 	}
+ 
++	if (display->k9e_power == K9E_POWER_PREPARED &&
++	    !(mode->dsi_mode_flags & (DSI_MODE_FLAG_DMS | DSI_MODE_FLAG_POMS)) &&
++	    display->config.panel_mode == DSI_OP_CMD_MODE)
++		display->k9e_power = K9E_POWER_ENABLED;
+ 	goto error;
+ 
+ error_disable_panel:
+ 	(void)dsi_panel_disable(display->panel);
+ error:
++	if (rc)
++		display->k9e_power = K9E_POWER_OFF;
+ 	mutex_unlock(&display->display_lock);
+ 	SDE_EVT32(SDE_EVTLOG_FUNC_EXIT);
+ 	return rc;
+@@ -8671,6 +8722,18 @@ int dsi_display_post_enable(struct dsi_display *display)
+ 				display->name, rc);
+ 	}
+ 
++	/* The first ON often has no set_power callback. Only a successful
++	 * prepare -> ON -> post-ON can account for the initial cached OFF.
++	 */
++	if (!rc && display->k9e_power == K9E_POWER_ENABLED &&
++	    !is_skip_op_required(display) && display->panel->panel_initialized &&
++	    !atomic_read(&display->panel->esd_recovery_pending) &&
++	    !(display->panel->cur_mode->dsi_mode_flags & DSI_MODE_FLAG_POMS))
++		display->k9e_power = display->panel->power_mode == SDE_MODE_DPMS_OFF ?
++			K9E_POWER_FIRST_ON : K9E_POWER_ACTIVE;
++	else
++		display->k9e_power = K9E_POWER_OFF;
++
+ 	/* remove the clk vote for CMD mode panels */
+ 	if (display->config.panel_mode == DSI_OP_CMD_MODE)
+ 		dsi_display_clk_ctrl(display->dsi_clk_handle,
+@@ -8690,6 +8753,7 @@ int dsi_display_pre_disable(struct dsi_display *display)
+ 	}
+ 
+ 	mutex_lock(&display->display_lock);
++	display->k9e_power = K9E_POWER_OFF;
+ 
+ 	/* enable the clk vote for CMD mode panels */
+ 	if (display->config.panel_mode == DSI_OP_CMD_MODE)
+@@ -8782,6 +8846,7 @@ int dsi_display_disable(struct dsi_display *display)
+ 
+ 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY);
+ 	mutex_lock(&display->display_lock);
++	display->k9e_power = K9E_POWER_OFF;
+ 
+ 	/* cancel delayed work */
+ 	if (display->poms_pending &&
+@@ -8904,6 +8969,7 @@ int dsi_display_unprepare(struct dsi_display *display)
+ 
+ 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY);
+ 	mutex_lock(&display->display_lock);
++	display->k9e_power = K9E_POWER_OFF;
+ 
+ 	rc = dsi_display_wake_up(display);
+ 	if (rc)
+diff --git a/techpack/display/msm/dsi/dsi_display.h b/techpack/display/msm/dsi/dsi_display.h
+index fb02ded..1624045 100644
+--- a/techpack/display/msm/dsi/dsi_display.h
++++ b/techpack/display/msm/dsi/dsi_display.h
+@@ -304,6 +304,16 @@ struct dsi_display {
+ 	struct dsi_panel_cmd_set cmd_set;
+ 
+ 	bool enabled;
++	/* Local HBM exit requires a completed panel power sequence. */
++	enum {
++		K9E_POWER_OFF,
++		K9E_POWER_PREPARED,
++		K9E_POWER_SWITCHING,
++		K9E_POWER_ENABLED,
++		K9E_POWER_FIRST_ON,
++		K9E_POWER_ACTIVE,
++	} k9e_power;
++	int k9e_dma_timeouts;
+ 	bool component_added;
+ 	struct completion init_done;
+ };
+diff --git a/techpack/display/msm/dsi/dsi_panel.c b/techpack/display/msm/dsi/dsi_panel.c
+index 147158e..755a1ba 100644
+--- a/techpack/display/msm/dsi/dsi_panel.c
++++ b/techpack/display/msm/dsi/dsi_panel.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/ktime.h>
+ #include <linux/slab.h>
+ #include <linux/gpio.h>
+ #include <linux/of_gpio.h>
+@@ -952,12 +953,66 @@ static int dsi_panel_set_fod_hbm(struct dsi_panel *panel, bool status)
+ 	return 0;
+ }
+ 
++/* The idle worker owns only a confirmed ON in a stable power mode.
++ * A failed batch, mode change or uncertain backlight stays with DRM.
++ * The caller holds display_lock and panel_lock across validation and TX.
++ */
++int dsi_panel_fod_off_locked(struct dsi_panel *panel, int power, u64 session, u64 expires)
++{
++	struct dsi_display_mode_priv_info *mode;
++	int rc;
++
++	if (session != panel->k9e_fod_session || panel->fod_hbm_requested ||
++	    !panel->fod_hbm_enabled || panel->fod_hbm_dirty)
++		return -ECANCELED;
++	if (!panel->panel_initialized || !panel->bl_config.allow_bl_update ||
++	    !panel->k9e_alpha.valid || !panel->cur_mode || panel->is_twm_en ||
++	    panel->bl_config.type != DSI_BACKLIGHT_DCS ||
++	    !panel->k9e_aod.valid || panel->k9e_aod.normal > 4095 ||
++	    panel->k9e_aod.normal != panel->bl_config.real_bl_level ||
++	    panel->k9e_aod.mode_uncertain || panel->k9e_aod.uncertain ||
++	    panel->doze_mode_active != panel->doze_mode_requested ||
++	    atomic_read(&panel->esd_recovery_pending))
++		return -ENODEV;
++	mode = panel->cur_mode->priv_info;
++	if (!mode || !mode->dsc_enabled ||
++	    mode->dsc.config.dsc_panel_id != DSI_K9E_PANEL_ID)
++		return -ENODEV;
++
++	switch (panel->doze_mode_active) {
++	case DSI_DOZE_MODE_NOLP:
++		if (power != SDE_MODE_DPMS_ON ||
++		    panel->local_hbm_off_to_normal_51_index != 1)
++			return -ENODEV;
++		break;
++	case DSI_DOZE_MODE_LP_LBM:
++	case DSI_DOZE_MODE_LP_HBM:
++		/* Both LP exits restore a nonzero AOD level. Never substitute
++		 * the bright template when the low one is missing.
++		 */
++		if ((power != SDE_MODE_DPMS_LP1 && power != SDE_MODE_DPMS_LP2) ||
++		    panel->k9e_aod.zero ||
++		    (panel->doze_mode_active == DSI_DOZE_MODE_LP_LBM &&
++		     !mode->cmd_sets[DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_LLPM].count))
++			return -ENODEV;
++		break;
++	default:
++		return -EINVAL;
++	}
++	if (ktime_get_boottime_ns() >= expires)
++		return -ETIMEDOUT;
++	rc = dsi_panel_set_fod_hbm(panel, false);
++	/* No worker retry after a transfer which may have reached the panel. */
++	return rc == -EBUSY || rc == -EAGAIN ? -EIO : rc;
++}
++
+ /* Caller holds panel_lock. A contact release is scoped to one request. */
+ static void dsi_panel_expire_fod(struct dsi_panel *panel)
+ {
+ 	if (panel->fod_hbm_requested && k9e_fod_released(panel)) {
+ 		panel->fod_hbm_requested = false;
+ 		WRITE_ONCE(panel->k9e_fod_session, panel->k9e_fod_session + 1);
++		k9e_queue_fod_off(panel);
+ 	}
+ }
+ 
+@@ -4043,7 +4098,7 @@ void dsi_panel_request_fod_hbm(struct dsi_panel *panel, bool status)
+ 	mutex_lock(&panel->panel_lock);
+ 	dsi_panel_expire_fod(panel);
+ 	/* An ON after release must wait for a fresh frame even when the
+-	 * worker has not run yet. Only the normal kickoff can issue OFF.
++	 * worker has not run yet. A new session also invalidates queued OFF.
+ 	 */
+ 	if (!status || !panel->fod_hbm_requested)
+ 		notify = dsi_panel_withdraw_fod_ui(panel);
+@@ -4052,6 +4107,8 @@ void dsi_panel_request_fod_hbm(struct dsi_panel *panel, bool status)
+ 			k9e_forget_contact(panel, false);
+ 		WRITE_ONCE(panel->k9e_fod_session, panel->k9e_fod_session + 1);
+ 		panel->fod_hbm_requested = status;
++		if (!status)
++			k9e_queue_fod_off(panel);
+ 	}
+ 	mutex_unlock(&panel->panel_lock);
+ 	if (notify)
+diff --git a/techpack/display/msm/dsi/dsi_panel.h b/techpack/display/msm/dsi/dsi_panel.h
+index 82c316f..7e714d1 100644
+--- a/techpack/display/msm/dsi/dsi_panel.h
++++ b/techpack/display/msm/dsi/dsi_panel.h
+@@ -458,6 +458,7 @@ static inline bool k9e_fod_released(struct dsi_panel *panel)
+ }
+ 
+ void dsi_panel_drop_released_fod(struct dsi_panel *panel);
++int dsi_panel_fod_off_locked(struct dsi_panel *panel, int power, u64 session, u64 expires);
+ int dsi_panel_is_fod_hbm_applied(struct dsi_panel *panel);
+ int dsi_panel_apply_requested_fod_hbm(struct dsi_panel *panel, u64 session);
+ void dsi_panel_set_fod_ui(struct dsi_panel *panel, u64 session, bool icon);
+diff --git a/techpack/display/msm/msm_drv.c b/techpack/display/msm/msm_drv.c
+index f091be5..879635f 100644
+--- a/techpack/display/msm/msm_drv.c
++++ b/techpack/display/msm/msm_drv.c
+@@ -45,6 +45,7 @@
+ #include <drm/drm_probe_helper.h>
+ 
+ #include "msm_drv.h"
++#include "k9e_display.h"
+ #include "msm_gem.h"
+ #include "msm_kms.h"
+ #include "msm_mmu.h"
+@@ -397,6 +398,8 @@ static int msm_drm_uninit(struct device *dev)
+ 	struct msm_vm_client_entry *client_entry, *tmp;
+ 	int i;
+ 
++	/* drm_mode_config_cleanup destroys encoders before connectors. */
++	k9e_stop_fod_off(ddev);
+ 	flush_workqueue(priv->wq);
+ 	pm_runtime_get_sync(dev);
+ 
+@@ -894,7 +897,8 @@ static int msm_drm_component_init(struct device *dev)
+ 	ret = drm_dev_register(ddev, 0);
+ 	if (ret)
+ 		goto fail;
+-	priv->registered = true;
++	/* Publish the initialized KMS locks to K9E panel workers. */
++	smp_store_release(&priv->registered, true);
+ 
+ 	if (kms && kms->funcs && kms->funcs->cont_splash_config) {
+ 		ret = kms->funcs->cont_splash_config(kms, NULL);
+@@ -2235,6 +2239,7 @@ static void msm_pdev_shutdown(struct platform_device *pdev)
+ 		return;
+ 	}
+ 
++	k9e_stop_fod_off(ddev);
+ 	msm_lastclose(ddev);
+ 
+ 	/* set this after lastclose to allow kickoff from lastclose */

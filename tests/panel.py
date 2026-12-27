@@ -87,6 +87,10 @@ enum dsi_cmd_set_type {
     DSI_CMD_SET_MI_DOZE_HBM_NOLP,
     DSI_CMD_SET_MI_DOZE_LBM_NOLP,
     DSI_CMD_SET_NOLP,
+    DSI_CMD_SET_ON,
+    DSI_CMD_SET_POST_ON,
+    DSI_CMD_SET_OFF,
+    DSI_CMD_SET_TIMING_SWITCH,
     DSI_CMD_SET_MAX
 };
 enum dsi_doze_mode_type { DSI_DOZE_MODE_NOLP, DSI_DOZE_MODE_LP_LBM, DSI_DOZE_MODE_LP_HBM };
@@ -96,20 +100,28 @@ struct dsi_panel_cmd_set { struct dsi_cmd_desc *cmds; u32 count; };
 struct dsi_display_mode_priv_info {
     struct dsi_panel_cmd_set cmd_sets[DSI_CMD_SET_MAX];
     struct { struct { uint64_t dsc_panel_id; } config; } dsc;
-    bool dsc_enabled;
+    bool dsc_enabled, vdc_enabled;
 };
 struct dsi_display_mode {
     struct dsi_display_mode_priv_info *priv_info;
-    struct { u32 refresh_rate; } timing;
+    int dsi_mode_flags;
+    struct { u32 refresh_rate, h_active, v_active; } timing;
 };
 struct ops { bool transfer; };
 struct host { struct ops *ops; };
-struct dsi_backlight_config { bool allow_bl_update; u32 real_bl_level, bl_max_level, unset_bl_level; };
+struct dsi_backlight_config {
+    bool allow_bl_update;
+    u32 real_bl_level, bl_max_level, unset_bl_level, bl_level, bl_scale, bl_scale_sv;
+    int type;
+};
 struct dsi_panel {
     struct dsi_k9e_alpha k9e_alpha;
     struct { u32 normal, session; bool valid, selected, zero, uncertain, mode_uncertain; } k9e_aod;
     struct dsi_display_mode *cur_mode;
     struct host *host;
+    struct { struct host *host; } mipi_device;
+    bool is_twm_en, ulps_suspend_enabled, poms_align_vsync;
+    int power_mode;
     int local_hbm_on_1000nit_51_index, local_hbm_off_to_normal_51_index;
     int panel_lock;
     enum dsi_doze_mode_type doze_mode_active, doze_mode_requested;
@@ -126,6 +138,20 @@ struct boot_entry { struct dsi_display *disp; void *node; };
 #define MAX_DSI_ACTIVE_DISPLAY 2
 static struct boot_entry boot_displays[MAX_DSI_ACTIVE_DISPLAY];
 static int dsi_boot_lock;
+struct work_struct { int queued; };
+struct dsi_ctrl_hw_ops {
+    u32 (*get_interrupt_status)(void *);
+    void (*clear_interrupt_status)(void *,u32);
+};
+struct dsi_ctrl {
+    struct work_struct dma_cmd_wait;
+    struct { struct dsi_ctrl_hw_ops ops; } hw;
+    int dma_irq_trig, dma_wait_timeouts;
+    bool dma_wait_queued;
+    u32 cmd_len, cmd_buffer_iova;
+    bool secure_mode, esd_check_underway, tx_cmd_buf;
+    void *vaddr;
+};
 struct dsi_display {
     int display_selection_type;
     struct dsi_panel *panel;
@@ -135,6 +161,18 @@ struct dsi_display {
     const char *name;
     bool panel_node, fw;
     struct boot_entry *boot_disp;
+    struct drm_device *drm_dev;
+    struct drm_connector *drm_conn;
+    struct host host;
+    bool enabled, poms_pending, queue_cmd_waits, tx_cmd_buf;
+    bool trusted_vm_env, hw_ownership, is_cont_splash_enabled;
+    int ctrl_count;
+    struct { struct dsi_ctrl *ctrl; } ctrl[1];
+    struct { int panel_mode; } config;
+    int clkrate_change_pending;
+    bool ulps_enabled;
+    struct work_struct poms_te_work;
+    /* K9E power state */
 };
 struct sde_crtc_state {
     u64 k9e_fod_session;
@@ -156,6 +194,8 @@ struct drm_atomic_state { struct drm_crtc *display; struct sde_crtc_state *next;
 struct drm_connector { struct sde_connector_state *state; int connector_type; };
 enum { INTF_MODE_CMD, INTF_MODE_VIDEO, INTR_IDX_PINGPONG = 0, INTR_IDX_RDPTR = 1, SDE_ENC_ENABLED };
 struct sde_encoder_phys {
+    struct drm_connector *connector;
+    bool cont_splash_enabled;
     int pending_kickoff_cnt, vsync_cnt, intf_mode, enable_state;
     struct { int irq_idx; } irq[2];
     struct { bool wait_for_tx_complete; } ops;
@@ -176,9 +216,11 @@ struct sde_connector {
     struct { int property_lock; } property_info;
     struct { int (*set_power)(struct drm_connector *, int, void *); } ops;
     void *display;
+    bool panel_dead;
 };
 enum { DRM_MODE_DPMS_ON, DRM_MODE_DPMS_STANDBY, DRM_MODE_DPMS_SUSPEND, DRM_MODE_DPMS_OFF };
-enum { SDE_MODE_DPMS_ON, SDE_MODE_DPMS_STANDBY, SDE_MODE_DPMS_SUSPEND, SDE_MODE_DPMS_OFF, SDE_MODE_DPMS_LP1 };
+enum { SDE_MODE_DPMS_ON, SDE_MODE_DPMS_STANDBY, SDE_MODE_DPMS_SUSPEND, SDE_MODE_DPMS_OFF,
+       SDE_MODE_DPMS_LP1, SDE_MODE_DPMS_LP2 };
 enum { CONNECTOR_PROP_LP, CONNECTOR_PROP_HDR_METADATA };
 static int pending_prop = -1, next_mode, calls, schedules, monitoring = 1;
 static int pop_prop(void) { int idx = pending_prop; pending_prop = -1; return idx; }
@@ -195,9 +237,17 @@ static int pop_prop(void) { int idx = pending_prop; pending_prop = -1; return id
 static int tx_result, transfers, notifications, wait_error, cancel, esd_on_transfer;
 static enum dsi_cmd_set_type last, prev, fail_type = DSI_CMD_SET_MAX;
 #define DSI_ERR(...) ((void)0)
+#define DSI_DEBUG(...) ((void)0)
+#define DSI_BACKLIGHT_DCS 1
+#define dsi_panel_is_type_oled(p) false
+#define dsi_pwr_panel_regulator_mode_set(...) assert(0)
+#define pr_warn_ratelimited(...) ((void)0)
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v, n) ((v) = (n))
 #define atomic_read(p) (*(p))
+#define atomic_inc(p) (++*(p))
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p,v) (*(p)=(v))
 #define mutex_lock(p) assert(++*(p) == 1)
 #define mutex_unlock(p) assert(--*(p) == 0)
 #define sysfs_notify(...) (++notifications)
@@ -257,9 +307,50 @@ static struct dsi_display *primary;
 #define MI_DISP_EVENT_FOD 2
 #define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
 #define pr_err(...) ((void)0)
-struct work_struct { int queued; };
 #define DECLARE_WORK(name,cb) struct work_struct name
 #define schedule_work(w) do { assert(events_lock); (w)->queued=1; } while (0)
+static bool fod_off_stopped, host_ready=true, vm_owner=true;
+static u64 now, host_delay;
+#define DECLARE_DELAYED_WORK(name,cb) struct work_struct name
+#define system_freezable_wq 1
+#define msecs_to_jiffies(ms) (ms)
+#define NSEC_PER_MSEC 1000000ULL
+#define ktime_get_boottime_ns() now
+static bool queue_delayed_work(int q, struct work_struct *w, int ms) {
+    assert(q==system_freezable_wq && (ms==0 ? events_lock : access_lock));
+    if (w->queued) return false;
+    w->queued=ms+1;
+    return true;
+}
+struct sde_vm { int vm_res_lock; };
+struct sde_kms { bool suspend_state, suspend_block, catalog, secure; struct sde_vm *vm; };
+struct msm_drm_private {
+    bool pending_crtcs, pending_planes, shutdown_in_progress, registered;
+    struct sde_kms *kms;
+    struct { int lock; } pending_crtcs_event;
+};
+struct drm_device {
+    struct msm_drm_private *dev_private;
+    struct { struct { int mutex; } connection_mutex; } mode_config;
+};
+struct sde_vm_ops { bool (*vm_owns_hw)(struct sde_kms *); };
+static bool owns(struct sde_kms *k) { assert(k->vm->vm_res_lock); return vm_owner; }
+static struct sde_vm_ops vm_ops={owns};
+#define to_sde_kms(k) (k)
+#define sde_kms_is_secure_session_inprogress(k) ((k)->secure)
+#define sde_vm_is_enabled(k) ((k)->vm != NULL)
+#define sde_vm_get_ops(k) ((k)->vm ? &vm_ops : NULL)
+#define sde_vm_lock(k) assert(0)
+#define sde_vm_unlock(k) do { if ((k)->vm) mutex_unlock(&(k)->vm->vm_res_lock); } while (0)
+#define spin_lock(m) mutex_lock(m)
+#define spin_unlock(m) mutex_unlock(m)
+#define mutex_trylock(m) (!*(m) && ++*(m)==1)
+#define ww_mutex_trylock(m) mutex_trylock(m)
+#define ww_mutex_unlock(m) mutex_unlock(m)
+#define k9e_aod_lock(m,nb) (assert(nb), mutex_trylock(m))
+#define dsi_ctrl_get_host_engine_init_state(c,b) (now+=host_delay,*(b)=host_ready,0)
+int dsi_panel_fod_off_locked(struct dsi_panel *panel, int power, u64 session, u64 expires);
+static int dma_fail, dma_done;
 static void emit_locked(int event, int value) {
     assert(events_lock && primary && primary->panel->panel_lock);
     assert(event == MI_DISP_EVENT_FOD && (value == 0 || value == 3));
@@ -274,6 +365,18 @@ static void k9e_doze_event(struct dsi_panel *p) {
 }
 static int dsi_panel_tx_cmd_set(struct dsi_panel *p, enum dsi_cmd_set_type type) {
     assert(p->panel_lock);
+    if (access_lock) {
+        assert(!events_lock && primary->display_lock && !p->fod_hbm_requested);
+        assert(primary->drm_dev->mode_config.connection_mutex.mutex);
+        assert(type==DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL ||
+               type==DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_LLPM ||
+               type==DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_HLPM);
+        struct dsi_ctrl *c=primary->ctrl[0].ctrl;
+        if (dma_fail==1) c->dma_irq_trig=0;
+        if (dma_fail==2) c->dma_wait_timeouts++;
+        if (dma_fail==3) c->dma_wait_queued=true;
+        if (dma_fail==4) c->cmd_len=8;
+    }
     ++transfers;
     prev = last;
     last = type;
@@ -281,6 +384,67 @@ static int dsi_panel_tx_cmd_set(struct dsi_panel *p, enum dsi_cmd_set_type type)
     if (esd_on_transfer) p->esd_recovery_pending = 1;
     return type == fail_type ? -ETIMEDOUT : tx_result;
 }
+"""
+
+POWER_MOCK = r"""
+enum { DSI_OP_CMD_MODE, DSI_OP_VIDEO_MODE };
+enum { DSI_MODE_FLAG_DMS=1, DSI_MODE_FLAG_POMS=2, DSI_MODE_FLAG_DMS_FPS=4 };
+enum { DSI_CMD_MODE_DMA_DONE=1, DSI_BTA_DONE=2 };
+static int clock_error, prepare_error, pps_error, engine_error, power_error, switch_error;
+static u32 irq_status;
+static u32 get_irq(void *hw) { return irq_status; }
+static void clear_irq(void *hw,u32 mask) { irq_status &= ~mask; }
+#define wait_for_completion_timeout(c,t) dma_done
+#define DSI_CTRL_ERR(...) ((void)0)
+#define DSI_CTRL_WARN(...) ((void)0)
+#define dsi_ctrl_disable_status_interrupt(...) ((void)0)
+#define DSI_WARN(...) ((void)0)
+#define MAX_BL_SCALE_LEVEL 1024
+#define MAX_SV_BL_SCALE_LEVEL 65535
+#define dsi_panel_initialized(p) ((p)->panel_initialized)
+#define dsi_panel_set_backlight(p,v) (assert(0),-EIO)
+static int clk(void) { return clock_error; }
+#define dsi_display_clk_ctrl(...) clk()
+#define dsi_display_set_ctrl_esd_check_flag(...) ((void)0)
+#define dsi_display_ctrl_isr_configure(...) ((void)0)
+#define dsi_display_ctrl_irq_update(...) ((void)0)
+#define dsi_display_pre_switch(d) 0
+#define dsi_panel_pre_prepare(p) 0
+#define dsi_display_phy_sw_reset(d) 0
+#define dsi_display_phy_enable(d) 0
+#define dsi_display_set_clk_src(d) 0
+#define dsi_display_ctrl_init(d) 0
+#define dsi_display_register_error_handler(d) ((void)0)
+#define dsi_display_ctrl_host_enable(d) 0
+#define dsi_display_soft_reset(d) 0
+#define dsi_panel_prepare(p) prepare_error
+#define dsi_display_ctrl_host_disable(d) 0
+#define dsi_display_ctrl_deinit(d) 0
+#define dsi_display_phy_disable(d) 0
+#define dsi_panel_post_unprepare(p) 0
+#define dsi_display_config_ctrl_for_cont_splash(d) ((void)0)
+#define dsi_display_splash_res_cleanup(d) ((d)->is_cont_splash_enabled=false,0)
+#define dsi_display_panel_id_notification(d) ((void)0)
+#define dsi_panel_post_switch(p) 0
+#define dsi_panel_update_pps(p) pps_error
+#define dsi_panel_switch(p) switch_error
+#define dsi_display_vid_engine_enable(d) 0
+#define dsi_display_cmd_engine_enable(d) engine_error
+#define dsi_panel_mode_switch_to_cmd(p) ((void)0)
+#define dsi_panel_mode_switch_to_vid(p) ((void)0)
+#define cancel_delayed_work_sync(w) assert(0)
+#define INIT_DELAYED_WORK(w,cb) assert(0)
+#define system_wq 0
+#define dsi_display_wake_up(d) 0
+#define dsi_display_vid_engine_disable(d) 0
+#define dsi_display_cmd_engine_disable(d) 0
+struct mi_disp_notifier { int *data; int disp_id; };
+#define mi_disp_notifier_call_chain(ev,n) ((void)(n))
+#define dsi_display_set_ulp_load(d,v) 0
+#define dsi_panel_set_lp1(p) power_error
+#define dsi_panel_set_lp2(p) power_error
+#define dsi_panel_set_nolp(p) power_error
+#define k9e_power_event(d,v) ((void)0)
 """
 
 CASES = r"""
@@ -751,7 +915,45 @@ int main(void) {
     sde_connector_fod_pre_kickoff(&conn);
     assert(!p.fod_hbm_enabled);
 
-    /* An in-flight transfer cannot be recalled. OFF uses the next frame. */
+    /* This last frame has an in-flight transfer at release. No later
+     * commit is issued. OFF can run only after the posted TX has drained.
+     */
+    struct sde_vm vm = {0};
+    struct sde_kms kms = { .catalog=true, .vm=&vm };
+    struct msm_drm_private priv = { .kms=&kms, .pending_crtcs=true, .registered=true };
+    struct drm_device drm = { .dev_private=&priv };
+    struct dsi_ctrl ctrl = { .tx_cmd_buf=true, .vaddr=bytes, .cmd_buffer_iova=1,
+        .dma_irq_trig=1, .hw.ops={get_irq,clear_irq} };
+    display.drm_dev=&drm;
+    display.drm_conn=cmd_phys.base.connector=&conn;
+    display.enabled=display.hw_ownership=display.tx_cmd_buf=true;
+    display.ctrl_count=1;
+    display.ctrl[0].ctrl=&ctrl;
+    display.host=host;
+    p.host=p.mipi_device.host=&display.host;
+    p.bl_config.type=DSI_BACKLIGHT_DCS;
+    p.k9e_aod.valid=true;
+    p.k9e_aod.normal=p.bl_config.real_bl_level=0xabc;
+    p.k9e_alpha.valid=info.dsc_enabled=true;
+    info.dsc.config.dsc_panel_id=DSI_K9E_PANEL_ID;
+    u8 aa[] = {0x87,0x0f,0xff};
+    struct dsi_cmd_desc alpha = { .msg = { aa, sizeof(aa), MIPI_DSI_DCS_LONG_WRITE } };
+    info.cmd_sets[DSI_CMD_SET_MI_LOCAL_HBM_NORMAL_WHITE_1000NIT].cmds=&alpha;
+    /* The baseline initializes the connector to ON, but panel power is
+     * still OFF until the first explicit DPMS switch. Exercise real callbacks.
+     */
+    p.power_mode=SDE_MODE_DPMS_OFF;
+    p.panel_initialized=false;
+    display.enabled=false;
+#define full_enable() do { \
+    assert(!dsi_display_prepare(&display) && display.k9e_power==K9E_POWER_PREPARED); \
+    assert(!dsi_display_enable(&display) && display.k9e_power==K9E_POWER_ENABLED); \
+    assert(!dsi_display_post_enable(&display) && display.k9e_power==K9E_POWER_FIRST_ON); \
+    assert(p.panel_initialized && p.power_mode==SDE_MODE_DPMS_OFF); display.enabled=true; \
+    p.k9e_aod.valid=true; } while (0)
+    full_enable();
+    assert(!fod_off_work.queued);
+    prior=transfers;
     up_in_tx = 1;
     k9e_fod_contact(true);
     dsi_panel_request_fod_hbm(&p, true);
@@ -761,8 +963,297 @@ int main(void) {
     contact_release_worker(&contact_release);
     sde_connector_fod_post_kickoff(&conn, &atomic, true);
     assert(!p.fod_hbm_requested && p.fod_hbm_enabled && !p.fod_ui && !icon_value);
+    assert(fod_off_work.queued==1 && transfers==prior+1);
+    int *locks[]={&drm.mode_config.connection_mutex.mutex,&vm.vm_res_lock,
+                  &display.display_lock,&p.panel_lock};
+#define run_off() do { assert(fod_off_work.queued); fod_off_work.queued=0; \
+    fod_off_worker(&fod_off_work); assert(!events_lock && !access_lock); } while (0)
+    u64 deadline = fod_off.expires;
+    assert(deadline==now+250*NSEC_PER_MSEC);
+    run_off();
+    priv.pending_crtcs=false;
+    cmd_phys.base.pending_kickoff_cnt=1;
+    run_off();
+    cmd_phys.base.pending_kickoff_cnt=0;
+    ctrl.dma_wait_queued=true;
+    run_off();
+    assert(fod_off_work.queued==17 && transfers==prior+1);
+    ctrl.dma_wait_queued=false;
+    for (int i=0;i<4;i++) {
+        mutex_lock(locks[i]);
+        run_off();
+        mutex_unlock(locks[i]);
+        for (int j=0;j<4;j++) assert(!*locks[j]);
+        assert(fod_off_work.queued==17 && fod_off.expires==deadline && transfers==prior+1);
+        now+=16*NSEC_PER_MSEC;
+    }
+    run_off();
+    assert(!fod_off_work.queued && !p.fod_hbm_enabled && !p.fod_hbm_dirty && !p.fod_ui);
+    assert(transfers==prior+2 && last==DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL);
+    assert(restore[1]==0x0a && restore[2]==0xbc);
+
+    /* UP after the final frame. Repeated UP and repeated cancellation
+     * neither send in the input path nor extend the original deadline.
+     */
+    p.fod_hbm_requested=p.fod_hbm_enabled=true;
+    k9e_fod_contact(true);
+    k9e_fod_contact(false);
+    assert(!fod_off_work.queued && contact_release.queued);
+    contact_release.queued=0;
+    contact_release_worker(&contact_release);
+    deadline=fod_off.expires;
+    now+=16*NSEC_PER_MSEC;
+    k9e_fod_contact(false);
+    dsi_panel_request_fod_hbm(&p,false);
+    assert(fod_off.expires==deadline && transfers==prior+2);
+    run_off();
+    assert(!p.fod_hbm_enabled && !p.fod_ui && transfers==prior+3);
+
+    /* An explicit cancellation uses the same guard. The fixture starts
+     * from a previously enabled panel, never requests illumination here.
+     */
+#define withdraw() do { p.fod_hbm_requested=p.fod_hbm_enabled=true; \
+    dsi_panel_request_fod_hbm(&p,false); assert(fod_off_work.queued); } while (0)
+    withdraw();
+    prior=transfers;
+#define reject(field,bad) do { __typeof__(field) saved=(field); (field)=(bad); \
+    mutex_lock(&access_lock); \
+    assert(k9e_fod_off_apply(&display,fod_off.session,fod_off.expires)<0); \
+    mutex_unlock(&access_lock); \
+    assert(transfers==prior && p.fod_hbm_enabled && !p.fod_ui); (field)=saved; \
+    for (int i=0;i<4;i++) assert(!*locks[i]); } while (0)
+    reject(priv.pending_planes,true);
+    reject(priv.registered,false);
+    reject(priv.shutdown_in_progress,true);
+    reject(kms.suspend_block,true);
+    reject(kms.suspend_state,true);
+    reject(kms.secure,true);
+    reject(vm_owner,false);
+    reject(host_ready,false);
+    reject(display.trusted_vm_env,true);
+    reject(display.hw_ownership,false);
+    reject(display.is_cont_splash_enabled,true);
+    reject(cmd_phys.base.cont_splash_enabled,true);
+    reject(display.ctrl_count,2);
+    reject(display.enabled,false);
+    reject(display.poms_pending,true);
+    reject(display.clkrate_change_pending,1);
+    reject(display.queue_cmd_waits,true);
+    reject(display.tx_cmd_buf,false);
+    reject(display.drm_conn,NULL);
+    reject(display.k9e_power,K9E_POWER_OFF);
+    reject(display.k9e_power,K9E_POWER_PREPARED);
+    reject(display.k9e_power,K9E_POWER_SWITCHING);
+    reject(display.k9e_power,K9E_POWER_ENABLED);
+    reject(bridge.panel_dead,true);
+    reject(bridge.dpms_mode,DRM_MODE_DPMS_OFF);
+    reject(bridge.lp_mode,SDE_MODE_DPMS_LP1);
+    reject(bridge.last_panel_power_mode,SDE_MODE_DPMS_OFF);
+    reject(encoder.enc.cur_master,NULL);
+    reject(cmd_phys.base.connector,NULL);
+    reject(cmd_phys.base.intf_mode,INTF_MODE_VIDEO);
+    reject(ctrl.cmd_len,8);
+    reject(ctrl.dma_irq_trig,0);
+    reject(ctrl.dma_wait_timeouts,1);
+    reject(ctrl.secure_mode,true);
+    reject(ctrl.esd_check_underway,true);
+    reject(ctrl.vaddr,NULL);
+    reject(ctrl.cmd_buffer_iova,0);
+    reject(p.is_twm_en,true);
+    reject(p.esd_recovery_pending,true);
+    reject(p.bl_config.allow_bl_update,false);
+    reject(p.panel_initialized,false);
+    reject(p.fod_hbm_dirty,true);
+    reject(p.fod_hbm_requested,true);
+    reject(p.k9e_fod_session,p.k9e_fod_session+1);
+    reject(info.dsc.config.dsc_panel_id,1);
+    reject(p.k9e_aod.mode_uncertain,true);
+    reject(p.k9e_aod.uncertain,true);
+    reject(p.k9e_aod.valid,false);
+    reject(p.bl_config.real_bl_level,0);
+    reject(p.doze_mode_requested,DSI_DOZE_MODE_LP_HBM);
+    reject(p.local_hbm_off_to_normal_51_index,-1);
+    clock_error=-EIO;
+    assert(dsi_display_set_backlight(&conn,&display,0)==-EIO && !p.k9e_aod.valid);
+    assert(p.k9e_aod.normal==0xabc && p.bl_config.real_bl_level==0xabc);
+    clock_error=0;
+    run_off();
+    assert(transfers==prior);
+    p.k9e_aod.valid=true;
+    withdraw();
+    assert(!dsi_display_set_power(&conn,SDE_MODE_DPMS_ON,&display));
+    assert(display.k9e_power==K9E_POWER_ACTIVE && p.power_mode==SDE_MODE_DPMS_ON);
+    reject(p.power_mode,SDE_MODE_DPMS_OFF);
+    bridge.lp_mode=bridge.last_panel_power_mode=p.power_mode=SDE_MODE_DPMS_OFF;
+    run_off();
+    assert(transfers==prior && !fod_off_work.queued);
+    assert(!dsi_display_set_power(&conn,SDE_MODE_DPMS_LP1,&display));
+    bridge.lp_mode=bridge.last_panel_power_mode=SDE_MODE_DPMS_LP1;
+    p.doze_mode_active=p.doze_mode_requested=DSI_DOZE_MODE_LP_LBM;
+    withdraw();
+    reject(p.k9e_aod.zero,true);
+    reject(p.k9e_aod.valid,false);
+    reject(info.cmd_sets[DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_LLPM].count,0);
+    run_off();
+    assert(last==DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_LLPM && transfers==prior+1);
+    assert(!dsi_display_set_power(&conn,SDE_MODE_DPMS_LP2,&display));
+    bridge.lp_mode=bridge.last_panel_power_mode=SDE_MODE_DPMS_LP2;
+    p.doze_mode_active=p.doze_mode_requested=DSI_DOZE_MODE_LP_HBM;
+    withdraw();
+    run_off();
+    assert(last==DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_HLPM && transfers==prior+2);
+
+    /* A fresh session, a frame already handling OFF, a slow host, and
+     * a failed transmission must not lead to another background write.
+     */
+    prior=transfers;
+    withdraw();
+    dsi_panel_request_fod_hbm(&p,true);
+    run_off();
+    assert(p.fod_hbm_enabled && p.fod_hbm_requested && transfers==prior);
+    withdraw();
     sde_connector_fod_pre_kickoff(&conn);
-    assert(!p.fod_hbm_enabled && !p.fod_hbm_dirty);
+    run_off();
+    prior++;
+    assert(!p.fod_hbm_enabled && transfers==prior);
+    withdraw();
+    now=fod_off.expires;
+    run_off();
+    assert(transfers==prior && !fod_off_work.queued);
+    withdraw();
+    host_delay=250*NSEC_PER_MSEC;
+    run_off();
+    host_delay=0;
+    assert(transfers==prior && !fod_off_work.queued);
+    withdraw();
+    tx_result=-EAGAIN;
+    run_off();
+    tx_result=0;
+    prior++;
+    assert(!fod_off_work.queued && p.fod_hbm_dirty && !p.fod_ui && transfers==prior);
+    p.fod_hbm_requested=true;
+    dsi_panel_request_fod_hbm(&p,false);
+    assert(!fod_off_work.queued);
+    p.fod_hbm_dirty=false;
+    withdraw();
+    assert(!dsi_display_disable(&display) && last==DSI_CMD_SET_OFF);
+    run_off();
+    prior++;
+    assert(!p.panel_initialized && !p.fod_hbm_enabled && transfers==prior);
+    assert(display.k9e_power==K9E_POWER_OFF);
+    bridge.lp_mode=bridge.last_panel_power_mode=SDE_MODE_DPMS_ON;
+    full_enable();
+    struct dsi_display_mode old_mode=mode;
+    mode.timing.refresh_rate=60;
+    mode.dsi_mode_flags=DSI_MODE_FLAG_DMS;
+    dsi_display_validate_dms_fps(&old_mode,&mode);
+    assert(mode.dsi_mode_flags & DSI_MODE_FLAG_DMS_FPS);
+    assert(!dsi_display_prepare(&display) && display.k9e_power==K9E_POWER_SWITCHING);
+    assert(!dsi_display_enable(&display) && !dsi_display_post_enable(&display));
+    assert(display.k9e_power==K9E_POWER_FIRST_ON);
+    withdraw();
+    prior=transfers;
+    run_off();
+    assert(last==DSI_CMD_SET_MI_LOCAL_HBM_OFF_TO_NORMAL && transfers==prior+1);
+    assert(!dsi_display_set_power(&conn,SDE_MODE_DPMS_OFF,&display));
+    withdraw();
+    run_off();
+    assert(transfers==prior+1 && display.k9e_power==K9E_POWER_OFF);
+
+    /* An error at any stage or takeover of boot splash cannot qualify
+     * the initial OFF cache, even if bridge_enable runs unconditionally.
+     */
+    for (int scenario=0;scenario<8;scenario++) {
+        assert(!dsi_display_disable(&display));
+        prepare_error = scenario==0 ? -EIO : 0;
+        fail_type = scenario==1 ? DSI_CMD_SET_ON :
+                    scenario==4 ? DSI_CMD_SET_POST_ON : DSI_CMD_SET_MAX;
+        pps_error = scenario==2 ? -EIO : 0;
+        engine_error = scenario==3 ? -EIO : 0;
+        display.is_cont_splash_enabled = scenario==5;
+        mode.dsi_mode_flags = scenario==6 ? DSI_MODE_FLAG_POMS :
+            scenario==7 ? DSI_MODE_FLAG_DMS | DSI_MODE_FLAG_DMS_FPS : 0;
+        int rc=dsi_display_prepare(&display);
+        if (!rc) rc=dsi_display_enable(&display);
+        int post=dsi_display_post_enable(&display);
+        assert(scenario>=5 || rc || post);
+        assert(display.k9e_power==K9E_POWER_OFF && !display.is_cont_splash_enabled);
+        display.enabled=p.k9e_aod.valid=true;
+        withdraw();
+        prior=transfers;
+        run_off();
+        assert(transfers==prior && !fod_off_work.queued);
+    }
+    mode.dsi_mode_flags=0;
+    assert(!dsi_display_disable(&display));
+    full_enable();
+    /* The DMA wait reports no error to its caller. A later IRQ must
+     * not erase the timeout, even if the polled DONE bit was present.
+     */
+    for (int irq=0;irq<=1;irq++) {
+        ctrl.dma_wait_queued=true;
+        ctrl.dma_irq_trig=0;
+        irq_status=irq;
+        int previous=ctrl.dma_wait_timeouts;
+        dsi_ctrl_dma_cmd_wait_for_done(&ctrl.dma_cmd_wait);
+        assert(!ctrl.dma_wait_queued && ctrl.dma_wait_timeouts==previous+1);
+        ctrl.dma_irq_trig=1;
+        withdraw();
+        prior=transfers;
+        run_off();
+        assert(transfers==prior && !fod_off_work.queued);
+    }
+    /* A successful FPS-only switch preserves the old timeout baseline. */
+    mode.dsi_mode_flags=DSI_MODE_FLAG_DMS | DSI_MODE_FLAG_DMS_FPS;
+    assert(!dsi_display_prepare(&display) && !dsi_display_enable(&display));
+    assert(!dsi_display_post_enable(&display));
+    assert(display.k9e_dma_timeouts!=ctrl.dma_wait_timeouts);
+    withdraw();
+    prior=transfers;
+    run_off();
+    assert(transfers==prior && !fod_off_work.queued);
+    switch_error=-EIO;
+    assert(!dsi_display_prepare(&display) && dsi_display_enable(&display)==-EIO);
+    assert(!dsi_display_post_enable(&display) && display.k9e_power==K9E_POWER_OFF);
+    switch_error=0;
+    mode.dsi_mode_flags=0;
+    assert(!dsi_display_disable(&display));
+    full_enable();
+    info.cmd_sets[DSI_CMD_SET_TIMING_SWITCH].count=0;
+    mode.dsi_mode_flags=DSI_MODE_FLAG_DMS | DSI_MODE_FLAG_DMS_FPS;
+    assert(!dsi_display_prepare(&display) && !dsi_display_enable(&display));
+    assert(!dsi_display_post_enable(&display) && display.k9e_power==K9E_POWER_OFF);
+    info.cmd_sets[DSI_CMD_SET_TIMING_SWITCH].count=1;
+    mode.dsi_mode_flags=0;
+    assert(!dsi_display_disable(&display));
+    full_enable();
+    withdraw();
+    prior=transfers;
+    assert(!dsi_display_pre_release(&display) && !display.hw_ownership);
+    assert(!dsi_display_pre_acquire(&display) && display.hw_ownership);
+    run_off();
+    assert(display.k9e_power==K9E_POWER_OFF && transfers==prior);
+    for (dma_fail=1;dma_fail<=4;dma_fail++) {
+        assert(!dsi_display_disable(&display));
+        full_enable();
+        withdraw();
+        prior=transfers;
+        run_off();
+        assert(transfers==prior+1 && p.fod_hbm_dirty && p.fod_hbm_enabled);
+        assert(!fod_off_work.queued);
+        ctrl.dma_irq_trig=1; ctrl.dma_wait_queued=false; ctrl.cmd_len=0;
+    }
+    dma_fail=0;
+    assert(!dsi_display_disable(&display));
+    full_enable();
+    withdraw();
+    prior=transfers;
+    k9e_stop_fod_off(&drm);
+    run_off();
+    assert(fod_off_stopped && transfers==prior);
+    p.fod_hbm_requested=true;
+    dsi_panel_request_fod_hbm(&p,false);
+    assert(!fod_off_work.queued);
     k9e_fod_contact(true);
     k9e_forget_contact(&p, true);
     assert(!contact_down);
@@ -780,8 +1271,27 @@ def check_callbacks(root):
     connector = (root / "techpack/display/msm/sde/sde_connector.c").read_text()
     display = (root / "techpack/display/msm/dsi/dsi_display.c").read_text()
     code = MOCK.replace("struct dsi_panel {", alpha_declarations(root) + "struct dsi_panel {")
+    display_h = (root / "techpack/display/msm/dsi/dsi_display.h").read_text()
+    code = code.replace("/* K9E power state */",
+                        extract(display_h, r"^\tenum \{\s+K9E_POWER_OFF,.*?int k9e_dma_timeouts;"))
+    ctrl = (root / "techpack/display/msm/dsi/dsi_ctrl.c").read_text()
     features = (root / "techpack/display/msm/mi_disp/k9e_display.c").read_text()
     panel_h = (root / "techpack/display/msm/dsi/dsi_panel.h").read_text()
+    drv = (root / "techpack/display/msm/msm_drv.c").read_text()
+    uninit = extract(drv, r"^static int msm_drm_uninit\(.*?^\}")
+    shutdown = extract(drv, r"^static void msm_pdev_shutdown\(.*?^\}")
+    assert uninit.index("k9e_stop_fod_off(ddev)") < uninit.index("drm_mode_config_cleanup(ddev)")
+    assert shutdown.index("k9e_stop_fod_off(ddev)") < shutdown.index("msm_lastclose(ddev)")
+    unbind = extract(features, r"^void k9e_display_unbind\(.*?^\}")
+    assert (unbind.index("primary = NULL") < unbind.index("mutex_unlock(&access_lock)") <
+            unbind.index("cancel_delayed_work_sync(&fod_off_work)") <
+            unbind.index("mutex_lock(&display->display_lock)") <
+            unbind.index("display->k9e_power = K9E_POWER_OFF") <
+            unbind.index("mutex_unlock(&display->display_lock)") < unbind.index("cdev_del"))
+    aod = (root / "techpack/display/msm/mi_disp/k9e_aod.c").read_text()
+    code += extract(aod, r"^struct k9e_panel_write \{.*?^\};")
+    for name in ("panel_apply", "dma_complete", "fod_off_tx", "fod_off_apply"):
+        code += extract(aod, rf"^(?:static )?(?:bool|int) k9e_{name}\(.*?^\}}")
     code += extract(panel_h, r"^static inline bool k9e_fod_released\(.*?^\}")
     code += extract(features, r"^void k9e_update_icon\(.*?^\}")
     code += features[features.index("static bool contact_down;"):features.index("EXPORT_SYMBOL_GPL(k9e_fod_contact)")]
@@ -791,10 +1301,17 @@ def check_callbacks(root):
                  "dsi_display_get_num_of_displays", "dsi_display_get_active_displays"):
         code += extract(display, rf"^(?:static )?(?:int|ssize_t|void) {name}\(.*?^\}}")
     for name in ("update_doze", "set_doze_status", "request_doze_power", "update_cmd_reg51",
-                 "update_k9e_alpha", "set_fod_hbm", "expire_fod", "is_fod_hbm_applied",
+                 "update_k9e_alpha", "set_fod_hbm", "fod_off_locked", "expire_fod",
+                 "enable", "post_enable", "disable", "is_fod_hbm_applied",
                  "withdraw_fod_ui", "drop_released_fod",
                  "request_fod_hbm", "apply_requested_fod_hbm", "set_fod_ui"):
         code += extract(panel, rf"^(?:static )?(?:int|void|bool) dsi_panel_{name}\(.*?^\}}")
+    code += POWER_MOCK
+    code += extract(ctrl, r"^static void dsi_ctrl_dma_cmd_wait_for_done\(.*?^\}")
+    code += extract(display, r"^bool is_skip_op_required\(.*?^\}")
+    for name in ("validate_dms_fps", "k9e_begin", "prepare", "enable", "post_enable", "disable",
+                 "pre_release", "pre_acquire", "set_power", "set_backlight"):
+        code += extract(display, rf"^(?:static )?(?:int|void) dsi_display_{name}\(.*?^\}}")
     encoder = (root / "techpack/display/msm/sde/sde_encoder.c").read_text()
     code += extract(encoder, r"^static bool sde_k9e_sync_active\(.*?^\}")
     code += extract(encoder, r"^bool sde_encoder_wait_for_k9e_frame\(.*?^\}")
@@ -820,4 +1337,4 @@ def check_callbacks(root):
 if __name__ == "__main__":
     check_panel(read_fdt(Path(sys.argv[2]) / "arch/arm64/boot/dts/vendor/qcom/zijin-sm7325-overlay.dtbo"))
     check_callbacks(Path(sys.argv[1]))
-    print("K9E panel: 60/120 Hz, ten local HBM sets, doze replay, FOD request/frame pairing and host callback checks passed")
+    print("K9E panel: 60/120 Hz, ten local HBM sets, doze replay, request/frame pairing and guarded idle OFF passed")

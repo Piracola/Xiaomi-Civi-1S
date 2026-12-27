@@ -652,6 +652,8 @@ static struct thermal_cooling_device_ops clone_ops = {
 	.set_cur_state = clone_set,
 };
 
+static bool fod_off_stopped;
+
 static int register_features(struct dsi_display *display, struct device_node *mdp)
 {
 	struct device *dev;
@@ -703,6 +705,7 @@ static int register_features(struct dsi_display *display, struct device_node *md
 	spin_lock_irq(&events_lock);
 	feature = cdev;
 	primary = display;
+	fod_off_stopped = false;
 	spin_unlock_irq(&events_lock);
 	mutex_unlock(&access_lock);
 	return 0;
@@ -722,6 +725,77 @@ free_number:
  * Never take a sleeping display lock or issue a DSI command from it.
  */
 static bool contact_down;
+
+/* The touch callback never queues a panel write. A withdrawal made under
+ * panel_lock may arm one OFF for the cancelled session. events_lock also
+ * serializes publication against unbind, which drains both workers.
+ */
+static struct {
+	u64 session;
+	u64 expires;
+} fod_off;
+
+static void fod_off_worker(struct work_struct *work);
+static DECLARE_DELAYED_WORK(fod_off_work, fod_off_worker);
+
+void k9e_queue_fod_off(struct dsi_panel *panel)
+{
+	unsigned long flags;
+
+	if (!panel->k9e_alpha.valid || !panel->fod_hbm_enabled || panel->fod_hbm_dirty)
+		return;
+	spin_lock_irqsave(&events_lock, flags);
+	if (primary && primary->panel == panel && !fod_off_stopped) {
+		fod_off.session = panel->k9e_fod_session;
+		fod_off.expires = ktime_get_boottime_ns() + 250 * NSEC_PER_MSEC;
+		queue_delayed_work(system_freezable_wq, &fod_off_work, 0);
+	}
+	spin_unlock_irqrestore(&events_lock, flags);
+}
+
+static void fod_off_worker(struct work_struct *work)
+{
+	unsigned long flags;
+	u64 session, expires;
+	int rc;
+
+	mutex_lock(&access_lock);
+	if (!primary || fod_off_stopped)
+		goto out;
+	spin_lock_irqsave(&events_lock, flags);
+	session = fod_off.session;
+	expires = fod_off.expires;
+	spin_unlock_irqrestore(&events_lock, flags);
+
+	if (ktime_get_boottime_ns() >= expires) {
+		rc = -ETIMEDOUT;
+	} else {
+		rc = k9e_fod_off_apply(primary, session, expires);
+		if ((rc == -EBUSY || rc == -EAGAIN) &&
+		    ktime_get_boottime_ns() < expires) {
+			queue_delayed_work(system_freezable_wq, &fod_off_work,
+					   msecs_to_jiffies(16));
+			goto out;
+		}
+	}
+	if (rc && rc != -ECANCELED)
+		pr_warn_ratelimited("K9E: deferred local HBM exit failed: %d\n", rc);
+out:
+	mutex_unlock(&access_lock);
+}
+
+/* Finish any in-flight OFF before shutdown or encoder teardown starts. */
+void k9e_stop_fod_off(struct drm_device *dev)
+{
+	unsigned long flags;
+
+	mutex_lock(&access_lock);
+	spin_lock_irqsave(&events_lock, flags);
+	if (primary && primary->drm_dev == dev)
+		fod_off_stopped = true;
+	spin_unlock_irqrestore(&events_lock, flags);
+	mutex_unlock(&access_lock);
+}
 
 static void contact_release_worker(struct work_struct *work)
 {
@@ -825,7 +899,11 @@ void k9e_display_unbind(struct dsi_display *display)
 	mutex_unlock(&access_lock);
 
 	cancel_work_sync(&contact_release);
+	cancel_delayed_work_sync(&fod_off_work);
 	cancel_delayed_work_sync(&aod_work);
+	mutex_lock(&display->display_lock);
+	display->k9e_power = K9E_POWER_OFF;
+	mutex_unlock(&display->display_lock);
 	number = feature->dev;
 	sysfs_remove_group(&display->dev->kobj, &k9e_group);
 	device_destroy(display->class, number);
