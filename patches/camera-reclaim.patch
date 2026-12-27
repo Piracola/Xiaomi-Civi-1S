@@ -41,18 +41,20 @@ index 7d852be..941efc3 100644
 +obj-$(CONFIG_CAM_RECLAIM) += camera_reclaim.o
 diff --git a/mm/camera_reclaim.c b/mm/camera_reclaim.c
 new file mode 100644
-index 0000000..4c56ad5
+index 0000000..1aab34f
 --- /dev/null
 +++ b/mm/camera_reclaim.c
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,316 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Xiaomi zijin camera reclaim. The two init.target.rc recipes, phases
 + * and reserve levels follow MiCode 0091b8a2fe66, drivers/staging/cam-reclaim.
 + */
++#include <linux/cpumask.h>
 +#include <linux/freezer.h>
 +#include <linux/init.h>
 +#include <linux/kobject.h>
++#include <linux/limits.h>
 +#include <linux/mutex.h>
 +#include <linux/swap.h>
 +#include <linux/sysfs.h>
@@ -101,6 +103,14 @@ index 0000000..4c56ad5
 +
 +static unsigned long batch_size(bool swap, unsigned long remaining)
 +{
++	/*
++	 * On single-node zijin each CPU can hold unflushed s8 deltas
++	 * for both active and inactive LRUs. Leave room for both.
++	 * This does not reserve pages against concurrent reclaim.
++	 */
++	const unsigned long drift = 2UL * (S8_MAX + 1) * num_possible_cpus();
++	const unsigned long file_floor = CAM_MIN_FILE + drift;
++	const unsigned long anon_floor = CAM_MIN_ANON + drift;
 +	unsigned long limit = min(remaining, CAM_BATCH);
 +	unsigned long file, anon, other;
 +	struct sysinfo info;
@@ -113,9 +123,9 @@ index 0000000..4c56ad5
 +		return 0;
 +	file = min(file - other, global_node_page_state(NR_ACTIVE_FILE) +
 +		   global_node_page_state(NR_INACTIVE_FILE));
-+	if (file <= CAM_MIN_FILE)
++	if (file <= file_floor)
 +		return 0;
-+	limit = min(limit, file - CAM_MIN_FILE);
++	limit = min(limit, file - file_floor);
 +	if (!swap)
 +		return limit;
 +
@@ -123,10 +133,10 @@ index 0000000..4c56ad5
 +	anon = global_node_page_state(NR_ACTIVE_ANON) +
 +	       global_node_page_state(NR_INACTIVE_ANON);
 +	if (!info.totalswap || info.freeswap <= CAM_MIN_SWAP ||
-+	    anon <= CAM_MIN_ANON)
++	    anon <= anon_floor)
 +		return 0;
 +	limit = min(limit, info.freeswap - CAM_MIN_SWAP);
-+	return min(limit, anon - CAM_MIN_ANON);
++	return min(limit, anon - anon_floor);
 +}
 +
 +/* Single worker. Neither field is reset until that worker has finished. */
