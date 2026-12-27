@@ -137,6 +137,13 @@ typedef uint64_t u64;
 static u64 now;
 #define NSEC_PER_MSEC 1000000L
 #define ktime_get_boottime_ns() now
+static struct mutex *delayed_lock;
+static bool mutex_trylock(struct mutex *m) {
+    if (m->taken) return false;
+    m->taken=1;
+    if (m==delayed_lock) now+=250*NSEC_PER_MSEC;
+    return true;
+}
 #define DECLARE_DELAYED_WORK(n,cb) struct work_struct n
 #define msecs_to_jiffies(ms) (ms)
 #define system_freezable_wq 1
@@ -156,7 +163,8 @@ static bool queue_delayed_work(int queue, struct work_struct *w, int ms) {
 struct mock_ops { int transfer; };
 struct mock_host { struct mock_ops *ops; };
 struct mipi_dsi_device { struct mock_host *host; unsigned long mode_flags; };
-struct sde_kms { bool suspend_state, suspend_block, catalog, secure; struct mutex vm; };
+struct sde_vm { struct mutex vm_res_lock; };
+struct sde_kms { bool suspend_state, suspend_block, catalog, secure; struct sde_vm *vm; };
 struct msm_drm_private {
     bool pending_crtcs, pending_planes, shutdown_in_progress;
     struct sde_kms *kms;
@@ -169,13 +177,14 @@ struct drm_device {
 struct sde_vm_ops { bool (*vm_owns_hw)(struct sde_kms *); };
 static bool host_ready=true, vm_owner=true;
 static u64 lock_delay;
-static bool owns(struct sde_kms *kms) { assert(kms->vm.taken); return vm_owner; }
+static bool owns(struct sde_kms *kms) { assert(kms->vm->vm_res_lock.taken); return vm_owner; }
 static struct sde_vm_ops vm_ops={owns};
-#define sde_vm_get_ops(k) (&vm_ops)
+#define sde_vm_is_enabled(k) ((k)->vm != NULL)
+#define sde_vm_get_ops(k) ((k)->vm ? &vm_ops : NULL)
 #define to_sde_kms(k) (k)
 #define sde_kms_is_secure_session_inprogress(k) ((k)->secure)
-#define sde_vm_lock(k) mutex_lock(&(k)->vm)
-#define sde_vm_unlock(k) mutex_unlock(&(k)->vm)
+#define sde_vm_lock(k) do { if ((k)->vm) mutex_lock(&(k)->vm->vm_res_lock); } while (0)
+#define sde_vm_unlock(k) do { if ((k)->vm) mutex_unlock(&(k)->vm->vm_res_lock); } while (0)
 #define spin_lock(m) mutex_lock(m)
 #define spin_unlock(m) mutex_unlock(m)
 #define ww_mutex_trylock(m) (!(m)->taken && (++(m)->taken==1))
@@ -306,7 +315,8 @@ int main(void) {
     p.esd_recovery_pending=false;
 
 
-    struct sde_kms kms = {.catalog=true};
+    struct sde_vm vm = {};
+    struct sde_kms kms = {.catalog=true, .vm=&vm};
     struct msm_drm_private priv = {.kms=&kms};
     struct drm_device drm = {.dev_private=&priv};
     struct mock_ops host_ops = {.transfer=1};
@@ -350,7 +360,7 @@ int main(void) {
     reject(p.esd_recovery_pending,true);
     reject(p.bl_config.real_bl_level,1);
     reject(p.bl_config.allow_bl_update,false);
-    assert(!drm.mode_config.connection_mutex.mutex.taken && !kms.vm.taken &&
+    assert(!drm.mode_config.connection_mutex.mutex.taken && !vm.vm_res_lock.taken &&
            !d.display_lock.taken && !p.panel_lock.taken && !access_lock.taken);
     e.type=MI_DISP_EVENT_DOZE;
     assert(!call(&a,REGISTER_EVENT,&e));
@@ -376,10 +386,49 @@ int main(void) {
     during_tx=NULL; p.esd_recovery_pending=false;
     set.base.flag=MI_DISP_FLAG_NONBLOCK;
     p.power_mode=SDE_MODE_DPMS_LP2;
+    struct mutex *submit_locks[] = {&access_lock, &p.panel_lock};
+    for (int i=0;i<2;i++) {
+        mutex_lock(submit_locks[i]);
+        assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EBUSY);
+        assert(!aod.pending && !aod_work.queued && submit_locks[i]->taken==1);
+        mutex_unlock(submit_locks[i]);
+        assert(!access_lock.taken && !p.panel_lock.taken);
+    }
+    delayed_lock=&p.panel_lock;
+    int initial_transfers=transfers;
+    assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-ETIMEDOUT);
+    assert(!aod.pending && !aod_work.queued && transfers==initial_transfers);
+    assert(!access_lock.taken && !p.panel_lock.taken);
+    delayed_lock=NULL;
     assert(!call(&a,SET_DOZE_BRIGHTNESS,&set) && aod.pending);
     assert(call(&a,SET_DOZE_BRIGHTNESS,&set)==-EBUSY);
     int before=transfers;
 #define run_work() do { assert(aod_work.queued); aod_work.queued=0; aod_worker(&aod_work); } while (0)
+    struct mutex *apply_locks[] = {&drm.mode_config.connection_mutex.mutex,
+                                  &vm.vm_res_lock, &d.display_lock, &p.panel_lock};
+    u64 deadline = aod.expires;
+    assert(deadline==now+250*NSEC_PER_MSEC);
+    for (int i=0;i<4;i++) {
+        mutex_lock(apply_locks[i]);
+        run_work();
+        assert(aod.pending && aod_work.queued==17 && aod.expires==deadline);
+        assert(before==transfers && !access_lock.taken && !feature_ready(a.private_data));
+        mutex_unlock(apply_locks[i]);
+        for (int j=0;j<4;j++) assert(!apply_locks[j]->taken);
+        now+=16*NSEC_PER_MSEC;
+    }
+    p.fod_hbm_requested=true;
+    run_work();
+    assert(aod.pending && before==transfers);
+    p.fod_hbm_requested=false;
+    p.esd_recovery_pending=true;
+    run_work();
+    assert(aod.pending && before==transfers);
+    p.esd_recovery_pending=false;
+    vm_owner=false;
+    run_work();
+    assert(aod.pending && before==transfers && !vm.vm_res_lock.taken);
+    vm_owner=true;
     priv.pending_crtcs=true;
     run_work();
     assert(aod.pending && before==transfers);
@@ -392,14 +441,24 @@ int main(void) {
     run_work();
     assert(!aod.pending && transfers==before+1 && !feature_ready(a.private_data));
     assert(!call(&a,SET_DOZE_BRIGHTNESS,&set));
-    now+=300*NSEC_PER_MSEC;
+    now=aod.expires;
     run_work();
     assert(!aod.pending && transfers==before+1 && !feature_ready(a.private_data));
     assert(!call(&a,SET_DOZE_BRIGHTNESS,&set));
+    kms.vm=NULL;
     lock_delay=251*NSEC_PER_MSEC;
     run_work();
     lock_delay=0;
+    kms.vm=&vm;
     assert(!aod.pending && transfers==before+1 && !feature_ready(a.private_data));
+    assert(!call(&a,SET_DOZE_BRIGHTNESS,&set));
+    host_ready=false;
+    lock_delay=250*NSEC_PER_MSEC;
+    run_work();
+    lock_delay=0;
+    host_ready=true;
+    assert(!aod.pending && !aod_work.queued && transfers==before+1);
+    assert(!feature_ready(a.private_data));
     tx_rc=-EAGAIN;
     assert(!call(&a,SET_DOZE_BRIGHTNESS,&set));
     run_work();
@@ -502,7 +561,9 @@ def check(root):
     header = (header[start:header.index("#if defined(__KERNEL__)", start)] +
               header[macros:header.index("#if defined(__cplusplus)", macros)])
     text = (folder / "k9e_display.c").read_text()
-    code = text[text.index("#define K9E_MAX_CLONE"):text.index("static __poll_t feature_poll")]
+    code = extract((folder / "k9e_display.h").read_text(),
+                   r"^static inline bool k9e_aod_lock\(.*?^\}") + "\n"
+    code += text[text.index("#define K9E_MAX_CLONE"):text.index("static __poll_t feature_poll")]
     aod = (folder / "k9e_aod.c").read_text()
     code += aod[aod.index("static int k9e_aod_tx"):]
     code += text[text.index("static ssize_t feature_read"):text.index("static const struct file_operations")]

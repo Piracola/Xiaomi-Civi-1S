@@ -338,9 +338,13 @@ static void aod_worker(struct work_struct *work)
 		rc = -ETIMEDOUT;
 	} else {
 		rc = k9e_aod_apply(primary, aod.value, aod.session, aod.expires);
-		if ((rc == -EBUSY || rc == -EAGAIN) &&
-		    queue_delayed_work(system_freezable_wq, &aod_work, msecs_to_jiffies(16)))
-			goto out;
+		if (rc == -EBUSY || rc == -EAGAIN) {
+			if (ktime_get_boottime_ns() >= aod.expires)
+				rc = -ETIMEDOUT;
+			else if (queue_delayed_work(system_freezable_wq, &aod_work,
+						    msecs_to_jiffies(16)))
+				goto out;
+		}
 	}
 	aod.pending = false;
 	if (rc)
@@ -353,6 +357,8 @@ static int submit_doze(struct k9e_reader *reader, struct device *dev,
 		       const struct disp_doze_brightness_req *req)
 {
 	struct dsi_panel *panel;
+	bool nonblock = req->base.flag == MI_DISP_FLAG_NONBLOCK;
+	u64 expires = 0;
 	u32 session;
 	int rc = 0;
 
@@ -360,7 +366,10 @@ static int submit_doze(struct k9e_reader *reader, struct device *dev,
 	    req->base.flag > MI_DISP_FLAG_NONBLOCK ||
 	    req->doze_brightness >= DOZE_BRIGHTNESS_MAX)
 		return -EINVAL;
-	mutex_lock(&access_lock);
+	if (nonblock)
+		expires = ktime_get_boottime_ns() + 250 * NSEC_PER_MSEC;
+	if (!k9e_aod_lock(&access_lock, nonblock))
+		return -EBUSY;
 	if (!primary || (reader && reader->dead) || (dev && dev != primary->dev)) {
 		rc = -ENODEV;
 		goto out;
@@ -370,7 +379,10 @@ static int submit_doze(struct k9e_reader *reader, struct device *dev,
 		goto out;
 	}
 	panel = primary->panel;
-	mutex_lock(&panel->panel_lock);
+	if (!k9e_aod_lock(&panel->panel_lock, nonblock)) {
+		rc = -EBUSY;
+		goto out;
+	}
 	session = panel->k9e_aod.session;
 	if (!panel->panel_initialized || atomic_read(&panel->esd_recovery_pending) ||
 	    panel->fod_hbm_requested || panel->fod_hbm_enabled || panel->fod_hbm_dirty ||
@@ -380,10 +392,14 @@ static int submit_doze(struct k9e_reader *reader, struct device *dev,
 	if (rc)
 		goto out;
 
-	if (req->base.flag == MI_DISP_FLAG_NONBLOCK) {
+	if (nonblock) {
+		if (ktime_get_boottime_ns() >= expires) {
+			rc = -ETIMEDOUT;
+			goto out;
+		}
 		aod.value = req->doze_brightness;
 		aod.session = session;
-		aod.expires = ktime_get_boottime_ns() + 250 * NSEC_PER_MSEC;
+		aod.expires = expires;
 		aod.pending = queue_delayed_work(system_freezable_wq, &aod_work, 0);
 		if (!aod.pending)
 			rc = -EBUSY;
