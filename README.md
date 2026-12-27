@@ -2,7 +2,7 @@
 
 本项目将 Xiaomi Civi 1S（K9E，SM7325）的硬件驱动移植到 [Linux 5.4 系列最终版 5.4.302](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux.git/+/refs/tags/v5.4.302) qGKI，内置 [BakaSU v1.0.0](https://github.com/Baka-SU/BakaSU/releases/tag/v1.0.0)，保留原厂 HyperOS V816.0.12.0.ULPCNXM 的用户空间和固件。
 
-**仅供离线验收，暂不可刷。** 本分支把 [BakaSU 构建](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52059885817)和[稳定性分支](docs/stability.md)的 CPU 定时器、触控自检修复放在一起。两批历史构建各自通过，需要为组合后的内核重新验收。
+**仅供离线验收，暂不可刷。** 本分支以 BakaSU 和[两项稳定性修复](docs/stability.md)为对照，单独试验 Linux 5.6 的 zram 等值页判断。查看[性能回移计划与验证记录](docs/performance.md)，了解候选顺序、测试证据和回退条件。尚无本机性能数据。
 
 原厂 5.4.274 模块与新内核的版本校验值不匹配，单换 boot 无法更新整套驱动。此前用 `aac5cf9557` 重建的 boot、vendor_boot、vendor 和测试签名清单不含上述三项改动，不能与本轮产物混用。该批镜像和原厂均通过接口兼容性检查及各自公钥下的 AVB 验证，均未通过额外的 SELinux 严格编译。手机能否接受测试签名、正常启动和独立恢复仍未知。仓库不分发原厂二进制、手机备份或刷机镜像。
 
