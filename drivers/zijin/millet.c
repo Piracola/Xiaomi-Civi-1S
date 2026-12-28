@@ -265,12 +265,10 @@ static void millet_defer(u32 role, int error)
 {
 	if (error != -ENOMEM && error != -EAGAIN) {
 		retry_pending[role] = false;
-		retry_count[role] = 0;
 		return;
 	}
 	if (retry_count[role] >= MILLET_RETRIES) {
 		retry_pending[role] = false;
-		retry_count[role] = 0;
 		return;
 	}
 	retry_pending[role] = true;

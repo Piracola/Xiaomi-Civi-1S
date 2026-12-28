@@ -162,6 +162,7 @@ static void zijin_millet_query(u32, struct sock *);
 
 
 CASES = r"""
+_Static_assert(MILLET_RETRIES == 10, "bounded retry budget");
 struct client { struct sock sk; struct socket socket; struct file file; struct cred opener; u32 pid; };
 static struct client ctl, sig, binder, pkg, replacement;
 static struct sock server;
@@ -519,6 +520,145 @@ static void deferred(void) {
     fault = OK;
     request(&sig, 1, 1, 0, 0);
     assert(sent == 4 && loops == 1 && !handshake_pending && !millet_retry.pending);
+    finish();
+
+    /* A fresh request resets a partially spent retry budget. */
+    start();
+    request(&ctl, 6, 3, 0, 0);
+    request(&binder, 2, 1, 0, 0);
+    request(&pkg, 5, 1, 0, 0);
+    full_attempts = 0;
+    fault = FULL;
+    request(&sig, 1, 1, 0, 0);
+    tick();
+    tick();
+    assert(full_attempts == 3 && millet_retry.pending);
+    request(&sig, 1, 1, 0, 0);
+    assert(full_attempts == 4 && millet_retry.pending);
+    for (unsigned n = 0; n < MILLET_RETRIES; n++) {
+        assert(millet_retry.pending);
+        tick();
+    }
+    assert(full_attempts == 4 + MILLET_RETRIES && !millet_retry.pending &&
+           handshake_pending && sent == 2 && !loops);
+    fault = OK;
+    request(&sig, 1, 1, 0, 0);
+    assert(sent == 4 && loops == 1 && !handshake_pending && !millet_retry.pending);
+    finish();
+
+    /* An exhausted handshake budget is not renewed without a new request. */
+    start();
+    request(&ctl, 6, 3, 0, 0);
+    request(&binder, 2, 1, 0, 0);
+    request(&pkg, 5, 1, 0, 0);
+    request(&sig, 1, 1, 0, 0);
+    assert(sent == 4 && loops == 1 && !handshake_pending);
+    full_attempts = 0;
+    fault = FULL;
+    request(&ctl, 6, 3, 0, 0);
+    for (unsigned n = 0; n < MILLET_RETRIES; n++) {
+        assert(millet_retry.pending);
+        tick();
+    }
+    assert(full_attempts == MILLET_RETRIES + 1 && !millet_retry.pending &&
+           handshake_pending && sent == 4);
+    millet_complete_loop(NULL, MILLET_CONTROL, false);
+    assert(full_attempts == MILLET_RETRIES + 2 && !millet_retry.pending &&
+           handshake_pending && sent == 4);
+    fault = OK;
+    request(&ctl, 6, 3, 0, 0);
+    assert(sent == 5 && loops == 2 && !handshake_pending && !millet_retry.pending);
+    finish();
+
+    /* A new ctl handshake renews an exhausted handshake budget. */
+    start();
+    request(&ctl, 6, 3, 0, 0);
+    request(&binder, 2, 1, 0, 0);
+    request(&pkg, 5, 1, 0, 0);
+    request(&sig, 1, 1, 0, 0);
+    assert(sent == 4 && loops == 1 && !handshake_pending);
+    full_attempts = 0;
+    fault = FULL;
+    request(&ctl, 6, 3, 0, 0);
+    for (unsigned n = 0; n < MILLET_RETRIES; n++) {
+        assert(millet_retry.pending);
+        tick();
+    }
+    assert(full_attempts == MILLET_RETRIES + 1 && !millet_retry.pending &&
+           handshake_pending && sent == 4);
+    request(&ctl, 6, 3, 0, 0);
+    assert(full_attempts == MILLET_RETRIES + 2 && millet_retry.pending);
+    for (unsigned n = 0; n < MILLET_RETRIES; n++) {
+        assert(millet_retry.pending);
+        tick();
+    }
+    assert(full_attempts == 2 * MILLET_RETRIES + 2 && !millet_retry.pending &&
+           handshake_pending && sent == 4);
+    fault = OK;
+    request(&ctl, 6, 3, 0, 0);
+    assert(sent == 5 && loops == 2 && !handshake_pending && !millet_retry.pending);
+    finish();
+
+    /* A new ctl handshake resets an exhausted monitor budget. */
+    start();
+    request(&ctl, 6, 3, 0, 0);
+    full_attempts = 0;
+    fault = FULL;
+    request(&sig, 1, 1, 0, 0);
+    for (unsigned n = 0; n < MILLET_RETRIES; n++) {
+        assert(millet_retry.pending);
+        tick();
+    }
+    assert(full_attempts == MILLET_RETRIES + 1 && !millet_retry.pending &&
+           handshake_pending && !sent && !loops);
+    fault = OK;
+    request(&binder, 2, 1, 0, 0);
+    request(&pkg, 5, 1, 0, 0);
+    assert(sent == 2 && !loops && handshake_pending);
+    fault = FULL;
+    request(&ctl, 6, 3, 0, 0);
+    assert(full_attempts == MILLET_RETRIES + 2 && millet_retry.pending &&
+           sent == 2 && !loops && retry_count[1] == 1);
+    for (unsigned n = 0; n < MILLET_RETRIES; n++) {
+        assert(millet_retry.pending);
+        tick();
+    }
+    assert(full_attempts == 2 * MILLET_RETRIES + 2 && !millet_retry.pending &&
+           handshake_pending && !loops && retry_count[1] == MILLET_RETRIES);
+    fault = OK;
+    request(&ctl, 6, 3, 0, 0);
+    assert(sent == 4 && loops == 1 && !handshake_pending && !millet_retry.pending);
+    finish();
+
+    /* A non-transient failure keeps a partially spent budget. */
+    start();
+    request(&ctl, 6, 3, 0, 0);
+    request(&binder, 2, 1, 0, 0);
+    request(&pkg, 5, 1, 0, 0);
+    request(&sig, 1, 1, 0, 0);
+    assert(sent == 4 && loops == 1 && !handshake_pending);
+    full_attempts = 0;
+    fault = FULL;
+    request(&ctl, 6, 3, 0, 0);
+    tick();
+    assert(full_attempts == 2 && millet_retry.pending &&
+           retry_count[MILLET_CONTROL] == 2);
+    fault = FILTER;
+    tick();
+    assert(!millet_retry.pending && handshake_pending &&
+           retry_count[MILLET_CONTROL] == 2);
+    fault = FULL;
+    millet_complete_loop(NULL, MILLET_CONTROL, false);
+    assert(millet_retry.pending && retry_count[MILLET_CONTROL] == 3);
+    for (unsigned n = 0; n < MILLET_RETRIES - 2; n++) {
+        assert(millet_retry.pending);
+        tick();
+    }
+    assert(full_attempts == MILLET_RETRIES + 1 && !millet_retry.pending &&
+           handshake_pending && retry_count[MILLET_CONTROL] == MILLET_RETRIES);
+    fault = OK;
+    request(&ctl, 6, 3, 0, 0);
+    assert(sent == 5 && loops == 2 && !handshake_pending && !millet_retry.pending);
     finish();
 
     start();
