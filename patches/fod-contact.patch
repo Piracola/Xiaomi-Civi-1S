@@ -17,8 +17,8 @@
 + */
 +static inline bool k9e_fod_released(struct dsi_panel *panel)
 +{
-+	return panel->k9e_fod_session &&
-+	       READ_ONCE(panel->k9e_release_session) == panel->k9e_fod_session;
++	u64 session = READ_ONCE(panel->k9e_fod_session);
++	return session && READ_ONCE(panel->k9e_release_session) == session;
 +}
 +
 +void dsi_panel_drop_released_fod(struct dsi_panel *panel);

@@ -17,6 +17,7 @@ MODEL = r"""
 #include <stdio.h>
 #include <string.h>
 
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
@@ -475,16 +476,51 @@ static void deferred(void) {
         on_full = actions[i];
         tick();
         assert(full_attempts == 2 && !loops && !on_full && sent == 2);
+        assert(millet_retry.pending);
         fault = OK;
-        if (!actions[i]) {
-            assert(!millet_retry.pending);
-            request(&ctl, 6, 3, 0, 0);
-        } else {
-            tick();
-        }
+        tick();
         assert(!millet_retry.pending && sent == 4 && loops == 1 && !handshake_pending);
         finish();
     }
+
+    /* A retry that fails again stays armed instead of leaving the monitor
+     * blocked forever; draining the queue lets a later retry finish. */
+    start();
+    request(&ctl, 6, 3, 0, 0);
+    request(&binder, 2, 1, 0, 0);
+    request(&pkg, 5, 1, 0, 0);
+    full_attempts = 0;
+    fault = FULL;
+    request(&sig, 1, 1, 0, 0);
+    for (unsigned n = 0; n < 2; n++) {
+        assert(millet_retry.pending);
+        tick();
+    }
+    assert(full_attempts == 3 && sent == 2 && !loops && handshake_pending);
+    fault = OK;
+    tick();
+    assert(sent == 4 && loops == 1 && !handshake_pending && !millet_retry.pending);
+    finish();
+
+    /* The bounded budget stops retrying and a fresh registration restarts it. */
+    start();
+    request(&ctl, 6, 3, 0, 0);
+    request(&binder, 2, 1, 0, 0);
+    request(&pkg, 5, 1, 0, 0);
+    full_attempts = 0;
+    fault = FULL;
+    request(&sig, 1, 1, 0, 0);
+    for (unsigned n = 0; n < MILLET_RETRIES; n++) {
+        assert(millet_retry.pending);
+        tick();
+    }
+    assert(full_attempts == MILLET_RETRIES + 1 && sent == 2 && !loops &&
+           handshake_pending && !millet_retry.pending);
+    fault = OK;
+    request(&sig, 1, 1, 0, 0);
+    assert(sent == 4 && loops == 1 && !handshake_pending && !millet_retry.pending);
+    finish();
+
     start();
     request(&ctl, 6, 3, 0, 0);
     request(&binder, 2, 1, 0, 0);
@@ -523,7 +559,7 @@ static void deferred(void) {
     fault = FULL;
     request(&ctl, 6, 3, 0, 0);
     tick();
-    assert(full_attempts == 2 && !millet_retry.pending && handshake_pending && sent == 4);
+    assert(full_attempts == 2 && millet_retry.pending && handshake_pending && sent == 4);
     fault = NOMEM;
     request(&ctl, 6, 3, 0, 0);
     retire(&ctl);
