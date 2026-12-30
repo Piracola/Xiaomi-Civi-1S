@@ -386,9 +386,8 @@ jobs:
           cp "$dt/zijin-sm7325-overlay.dtbo" "$inputs/compiled/zijin-sm7325-overlay.dtbo"
           test -d "$RUNNER_TEMP/zijin-checked-layout"
           mv "$RUNNER_TEMP/zijin-checked-layout" "$inputs/checked"
-          cp report/kernel.release report/Module.symvers report/zijin.config "$inputs/"
-          cp report/kernel-commit.txt report/overlay-commit.txt report/inventory.json report/kmod.json "$inputs/"
-          (cd "$inputs" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | xargs sha256sum) > "$inputs/build.sha256"
+          cp -a report "$inputs/report"
+          (cd "$inputs" && find compiled checked report -type f | LC_ALL=C sort | xargs sha256sum) > "$inputs/build.sha256"
           test -s "$inputs/build.sha256"
           du -sh "$inputs"
 
