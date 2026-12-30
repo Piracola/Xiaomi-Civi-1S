@@ -375,7 +375,8 @@ jobs:
 
       # 手动触发时才上传装配输入，避免每次推送都占用产物存储。
       - name: Stage assembly inputs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        id: stage
+        if: ${{ success() && github.event_name == 'workflow_dispatch' }}
         run: |
           set -euo pipefail
           inputs="$RUNNER_TEMP/zijin-inputs"
@@ -392,7 +393,7 @@ jobs:
           du -sh "$inputs"
 
       - name: Retain assembly inputs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        if: ${{ success() && steps.stage.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: zijin-compat-inputs-${{ matrix.profile }}-${{ matrix.radio }}
