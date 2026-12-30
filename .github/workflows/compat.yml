@@ -372,3 +372,31 @@ jobs:
           path: report/
           retention-days: 14
           if-no-files-found: warn
+
+      # 手动触发时才上传装配输入，避免每次推送都占用产物存储。
+      - name: Stage assembly inputs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          inputs="$RUNNER_TEMP/zijin-inputs"
+          dt=out/arch/arm64/boot/dts/vendor/qcom
+          mkdir -p "$inputs/compiled"
+          cp out/arch/arm64/boot/Image "$inputs/compiled/Image"
+          cp "$dt/yupik.dtb" "$inputs/compiled/yupik.dtb"
+          cp "$dt/zijin-sm7325-overlay.dtbo" "$inputs/compiled/zijin-sm7325-overlay.dtbo"
+          test -d "$RUNNER_TEMP/zijin-checked-layout"
+          mv "$RUNNER_TEMP/zijin-checked-layout" "$inputs/checked"
+          cp report/kernel.release report/Module.symvers report/zijin.config "$inputs/"
+          cp report/kernel-commit.txt report/overlay-commit.txt report/inventory.json report/kmod.json "$inputs/"
+          (cd "$inputs" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | xargs sha256sum) > "$inputs/build.sha256"
+          test -s "$inputs/build.sha256"
+          du -sh "$inputs"
+
+      - name: Retain assembly inputs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: zijin-compat-inputs-${{ matrix.profile }}-${{ matrix.radio }}
+          path: ${{ runner.temp }}/zijin-inputs/
+          retention-days: 14
+          if-no-files-found: error
