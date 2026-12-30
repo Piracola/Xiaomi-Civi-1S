@@ -30,9 +30,9 @@
 | 启动 | 沿用原厂 v3 头，只改内核长度与 ramdisk 长度；ramdisk 替换 5 个恢复模块、新增 `mmhardware_sysfs_dlkm.ko`，并把 `init.recovery.qcom.rc` 里的 `mmhardware_dlkm.ko` 改成 `mmhardware_sysfs_dlkm.ko`，其余项逐字节不变。用上一批（257a036）的输入重建时，载荷与旧候选的前 58,720,256 字节逐字节一致（旧候选的 AVB footer 未复现） |
 | vendor_boot | 头部只改偏移 24（压缩 ramdisk 长度）与偏移 2100（10 棵设备树总字节数）；删除 `lib/modules/5.4-gki` 全部内容；`lib/modules/` 下换入候选的 5 个早期文件，其中只有 `msm_drm.ko` 与原厂不同，4 份索引与原厂和候选输入都逐字节相同；索引 7 的基础树换成候选 `yupik.dtb` 并恢复原厂 `bootargs`。用上一批输入重建时，载荷与旧候选的前 5,308,416 字节逐字节一致 |
 | vendor | 从原厂目录树按规则删除 244 个路径、把 `lib/modules/` 换成候选的 106 个模块与 4 份索引、改 3 份脚本，对普通文件和目录重设 uid、gid、mode、mtime 和 xattrs 后用 erofs-utils 1.8.10（`lz4hc,12`、块 4096）重建；erofs 为 1,647,112,192 字节，与 `aac5cf9557` 的候选同大（比 257a036 的候选小 126,976 字节）。挂载后的镜像与 `aac5cf9557` 的期望布局逐路径比对（113 个替换文件用本批摘要）：5,370 个路径，缺失 0、多余 0、逐字段差异 0（符号链接权限位除外） |
-| 签名与完整性 | 顶层 vbmeta 用一次性 RSA2048 测试密钥签署（头 256、认证 320、辅助 4224 字节，23 个描述符），链描述符的公钥是 520 字节的 AVB 公钥 blob（SHA-1 `b2a02f1e…`，与原厂一致）；测试私钥已删除。`avbtool verify_image`（验证对象是 4,800 字节的有效内容，表中的 8,192 字节文件尾部为零填充）顶层用测试公钥、链用原厂公钥验证：vbmeta 签名、`vbmeta_system` 链、boot、dtbo、vendor_boot 的哈希，以及 mi_ext、odm、vendor 的校验树全部通过。反例：候选 vbmeta 配原厂 boot、原厂 vbmeta 配候选镜像都被拒绝；原厂 vbmeta 配测试公钥在验签阶段即失败 |
+| 签名与完整性 | 顶层 vbmeta 用一次性 RSA2048 测试密钥签署（头 256、认证 320、辅助 4224 字节，23 个描述符），链描述符的公钥是 520 字节的 AVB 公钥 blob（SHA-1 `b2a02f1e…`，与原厂一致）；测试私钥已删除。`avbtool verify_image`（验证对象是 4,800 字节的有效内容，表中的 8,192 字节文件尾部为零填充）顶层用测试公钥、链用原厂公钥验证：vbmeta 签名、`vbmeta_system` 链、boot、dtbo、vendor_boot 的哈希，以及 mi_ext、odm、vendor 的校验树全部通过。vendor 另用 veritysetup 2.4.3 独立复核（`--no-superblock`、数据块数 409,978、根摘要 `1d30eb92…`）通过；在副本里把数据区偏移 1,679,265,792（最后一个数据块）的一个字节翻转后，同一位置被拒绝。这一项只覆盖候选 vendor 的正例和末块翻转反例。反例：候选 vbmeta 配原厂 boot、原厂 vbmeta 配候选镜像都被拒绝；原厂 vbmeta 配测试公钥在验签阶段即失败 |
 | 已知偏差 | vendor 校验树没有 FEC（原厂 2 个根、13,385,728 字节），因为本机没有 AOSP 的 `fec` 工具，因此也没有 FEC 复算；272 个符号链接的权限位是 0777（原厂为 0644 或 0755），内核忽略该位 |
-| 尚未重跑 | libavb 槽位场景、veritysetup 回读、checkvintf、严格策略编译、电脑恢复演练 |
+| 尚未重跑 | libavb 槽位场景、checkvintf、严格策略编译、电脑恢复演练 |
 
 这四个文件是离线测试产物，暂不可刷；写入仍需机主单独授权。尚无手机接受本批测试签名或启动本批镜像的证据；设备当前运行原厂 `boot_a`，见[刷入原厂 boot_a](#刷入原厂-boot_a2026-12-31)。
 
