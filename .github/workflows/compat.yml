@@ -226,7 +226,9 @@ jobs:
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.ccache"
-          ccache --set-config=max_size=800M
+          # compiler_check 默认按 mtime 校验，Clang 每次解压/恢复缓存后时间戳变化会导致全部 miss。
+          ccache --set-config=compiler_check=content
+          ccache --set-config=max_size=2G
           ccache --set-config=compression=true
           ccache --set-config=sloppiness=time_macros,locale,include_file_mtime,include_file_ctime
           ccache -z
@@ -236,7 +238,7 @@ jobs:
             drivers/scsi/ufs/ drivers/power/supply/ drivers/soc/qcom/ \
             techpack/display/ 2>&1 | tee report/candidates.log
           make -C kernel O="$PWD/out" "CC=ccache clang" -j"$(nproc)" Image modules 2>&1 | tee report/build.log
-          make -C kernel O="$PWD/out" -j"$(nproc)" dtbs 2>&1 | tee report/dtbs.log
+          make -C kernel O="$PWD/out" "CC=ccache clang" -j"$(nproc)" dtbs 2>&1 | tee report/dtbs.log
           ccache -s
           test -s out/kernel/time/posix-cpu-timers.o
           test -s out/kernel/reboot.o
