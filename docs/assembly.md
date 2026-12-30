@@ -1,6 +1,6 @@
 # Civi 1S 原厂 HyperOS 配套镜像离线验收
 
-**暂不可刷。** 只在电脑上验证了文件间的匹配关系。原厂包和两套签名链已核对，SELinux 严格编译未通过。2026-12-27 已在 bootloader、fastbootd 和 Android 三种模式下核对过手机；2026-12-31 做了[现场复核](#现场只读复核2026-12-31)（其中两次更新引擎合并请求被 SELinux 拒绝）、[除 `userdata` 外 109 个分区的备份与 root 状态复测](#实机备份与状态复测2026-12-31)。硬件回滚下限、设备是否接受测试顶层公钥与清单、启动链损坏后的恢复与写回、备份的写回与恢复流程和 5.4.302 的实机行为仍未确认；本次的 bootloader 与 fastbootd 复测未完成：重启命令已发出，随后主机未枚举到手机 USB 设备。主线保留原厂 OS1.0.12.0.ULPCNXM 的用户空间和固件。
+**暂不可刷。** 只在电脑上验证了文件间的匹配关系。原厂包和两套签名链已核对，SELinux 严格编译未通过。2026-12-27 已在 bootloader、fastbootd 和 Android 三种模式下核对过手机；2026-12-31 做了[现场复核](#现场只读复核2026-12-31)（其中两次更新引擎合并请求被 SELinux 拒绝）、[除 `userdata` 外 109 个分区的备份与 root 状态复测](#实机备份与状态复测2026-12-31)，并在手机卡第一屏后按机主授权[刷入原厂 `boot_a`](#刷入原厂-boot_a2026-12-31)：设备现在运行原厂内核，当前启动没有 root。硬件回滚下限、设备是否接受测试顶层公钥与清单、启动链损坏后的恢复与写回、备份的写回与恢复流程和 5.4.302 的实机行为仍未确认；fastbootd 的读数在 12-31 没有重新取得。主线保留原厂 OS1.0.12.0.ULPCNXM 的用户空间和固件。
 
 ## 257a036 配套复验
 
@@ -127,7 +127,7 @@
 
 **仅查启动签名会漏项。** 刻意留下候选 vendor、恢复另外三项时，libavb 对两层清单和请求的三个启动分区仍返回成功，独立的 vendor 内容摘要立即报错。另用 veritysetup 对 7 份镜像逐块验证，均与各自的校验树相符。新旧 vendor 交叉使用校验树两次均失败，改动补零区最后一个字节也被定位到最后一个数据块。恢复后必须复核动态分区内容。
 
-**先决条件**　2026-12-27 的往返核对确认：fastboot 与 fastbootd 可以进入并返回；更新状态在三处读数均为 none；B 槽被 bootloader 报为 unbootable；fastbootd 打不开 `vendor_b`；fastbootd 单次传输上限 256 MiB，bootloader 为 768 MiB，而 `vendor_a` 分区为 1,723,322,368 字节，分段写回未验证。2026-12-31 的[只读复核](#现场只读复核2026-12-31)确认实时版本、活动槽、验证启动状态和分区映射；随后的[root 复测与备份](#实机备份与状态复测2026-12-31)确认更新状态仍为 none，并保存了除 `userdata` 外的 109 个分区（13.33 GiB）。设备没有独立 recovery 分区，不能依赖切槽回退。仍未核对的是硬件回滚下限、设备是否接受测试顶层公钥与清单、启动链损坏后的恢复与写回、备份的写回与恢复流程和 5.4.302 的实机行为；本次的 bootloader 与 fastbootd 复测未完成：重启命令已发出，随后主机未枚举到手机 USB 设备。机主已把恢复目标定为原厂：同版原厂材料都在本地，`backup/civi boot.img`、`backup/vendor_boot_a.img` 与已核验的原厂镜像摘要相同；原厂包不含用户数据；本次备份不含 `userdata`（照片、聊天记录、应用等用户内容），但包含设备标识与密钥类分区（`persist`、`modemst1`、`modemst2`、`frp`、`keystore` 等），应按敏感数据处理。试验前应备份需要保留的内容。尚未确认能在不写入分区的条件下试跑整套候选。机主在 2026-12-31 授权了现场复核、root 只读备份和进入 fastboot 复测，并已据此执行一次重启到 bootloader；写入、切槽和刷写仍需单独授权。
+**先决条件**　2026-12-27 的往返核对确认：fastboot 与 fastbootd 可以进入并返回；更新状态在三处读数均为 none；B 槽被 bootloader 报为 unbootable；fastbootd 打不开 `vendor_b`；fastbootd 单次传输上限 256 MiB，bootloader 为 768 MiB，而 `vendor_a` 分区为 1,723,322,368 字节，分段写回未验证。2026-12-31 的[只读复核](#现场只读复核2026-12-31)确认实时版本、活动槽、验证启动状态和分区映射；随后的[root 复测与备份](#实机备份与状态复测2026-12-31)确认更新状态仍为 none，并保存了除 `userdata` 外的 109 个分区（13.33 GiB）。设备没有独立 recovery 分区，不能依赖切槽回退。仍未核对的是硬件回滚下限、设备是否接受测试顶层公钥与清单、启动链损坏后的恢复与写回、备份的写回与恢复流程和 5.4.302 的实机行为；fastbootd 的读数在 12-31 没有重新取得（12-27 已有读数）；本机 fastboot 拒绝 `reboot fastbootd`，12-27 的响应 `Rebooting into fastboot` 与 `fastboot reboot fastboot` 相符。机主已把恢复目标定为原厂，并在 2026-12-31 授权刷入已核验的原厂 `boot_a`：设备现在运行原厂内核，当前启动没有 root，详见[刷入原厂 boot_a](#刷入原厂-boot_a2026-12-31)。同版原厂材料都在本地，`backup/civi boot.img`、`backup/vendor_boot_a.img` 与已核验的原厂镜像摘要相同；原厂包不含用户数据；本次备份不含 `userdata`（照片、聊天记录、应用等用户内容），但包含设备标识与密钥类分区（`persist`、`modemst1`、`modemst2`、`frp`、`keystore` 等），应按敏感数据处理。试验前应备份需要保留的内容。尚未确认能在不写入分区的条件下试跑整套候选。写入、切槽和再次刷写仍需单独授权。
 
 **首次验证**　获准且具备回退条件后，先凭实际内核版本和日志确认运行批次，再核对存储和挂载、主屏选型、触控、充电温控、无线及休眠，之后按[硬件验收表](compatibility.md#按硬件复核)逐项检查，记录提交、配置、触发动作和原始错误。遇到存储错误、黑屏、高亮不退出、保护状态不可读、温度或电量异常、重启循环，应停止试验，按已验证的恢复路径恢复成套匹配的版本，再复查启动、存储和基本功能。
 
@@ -143,7 +143,7 @@
 | 验证清单链 | `ro.boot.vbmeta.size=7808`，摘要 `8933fe14…7f66`。用本地原厂 `vbmeta.img` 的 4800 字节（头 256、认证 320、辅助 4224）接 `vbmeta_system.img` 的 3008 字节（头 256、认证 320、辅助 2432）重算，摘要与设备值相同 | 与旧记录的 7,808 字节链式长度一致；这组验证清单的有效内容与官方包一致，分区尾部为零填充 |
 | 槽位与分区 | `ro.boot.slot_suffix=_a`；`/dev/block/bootdevice/by-name` 110 项，`/dev/block/by-name` 116 项（多出 `sda`–`sdf` 六项），两者都是 26 个 `_a`、26 个 `_b`，都没有 recovery 分区；`/dev/block/mapper` 有 `odm_a-cow`（dm-6）、`product_a-cow`（dm-7） | 旧记录里两块 COW 区在两张逻辑分区表中，6 个逻辑分区为线性映射，更新状态为 none；B 槽同时报告 successful 与 unbootable，未实际启动。本次普通 shell 无法复测（`snapshotctl` 不可访问，`update_engine_client` 的 binder 调用被 SELinux 拒绝）；root 复测见[下一小节](#实机备份与状态复测2026-12-31) |
 | 模块与无线 | `/proc/modules` 109 条；`/vendor/lib/modules` 116 项（111 个 `.ko`、4 份索引和 `5.4-gki` 目录），含 `qca_cld3_qca6750.ko`、`qca_cld3_wlan.ko`（WCN6750）；模块文件、`/proc/kallsyms`、`/proc/cmdline`、`/metadata` 对 shell 不可读 | 旧记录已用 root 回读核对 111 个 vendor 模块摘要和 109 个已加载名称，本次未复测 |
-| root 相关 | 已安装 `me.bmax.apatch`（最近更新 2026-12-26 23:57）和 `org.lsposed.manager`（2026-05-19）；`/system/bin/su` 存在，324,472 字节 | 旧记录里回到 Android 后 root 可用；boot_a 与 boot_b 都不同于同版原厂包，boot_a 与 12-24 的 APatch 备份只在 0x3113000–0x316D000 范围内不同（135,596 个字节，9,029 段），原因未定 |
+| root 相关（刷写前） | 已安装 `me.bmax.apatch`（最近更新 2026-12-26 23:57）和 `org.lsposed.manager`（2026-05-19）；`/system/bin/su` 存在，324,472 字节 | 旧记录里回到 Android 后 root 可用；刷写前 boot_a 与 boot_b 都不同于同版原厂包，boot_a 与 12-24 的 APatch 备份只在 0x3113000–0x316D000 范围内不同（135,596 个字节，9,029 段），原因未定；03:27 刷入原厂 `boot_a` 后当前启动没有 root（`su` 不存在），两个应用仍在已安装列表里，见[刷入原厂 boot_a](#刷入原厂-boot_a2026-12-31) |
 | 运行时间 | `/proc/uptime` 约 2.3 天，`ro.boot.bootreason=reboot` | 12-27 的首轮观察已记录同一对 COW 映射；本次启动仍存在 COW 映射，root 复测的合并状态为 none |
 
 本小节之后，root 备份与状态复测再次确认了更新状态、分区布局和 super 布局未覆盖的扇区合计，并首次保存了 `boot_a` 等分区的完整原始镜像。仍未核对的是：
@@ -152,13 +152,14 @@
 - 启动链损坏后能否再次进入 fastboot 或 fastbootd，能否写回 boot、vendor_boot、vendor、vbmeta 四项。
 - 5.4.302 在设备上的启动与驱动行为。12-24 的 `fastboot boot` 返回 OKAY，但恢复连接后仍是 5.4.274，无法判断它是否短暂运行过。
 - 备份的写回与恢复流程：本次只读取，没有验证把备份写回设备。
-- 12-31 的 bootloader 与 fastbootd 环节未能重测：重启命令返回 0 后 240 秒内 `fastboot devices` 无输出，随后（02:59）主机侧快照显示 adb 与 fastboot 无设备、Windows 侧未发现 `VID_18D1`/`VID_2717` 设备。12-27 的 bootloader 与 fastbootd 专项读数（B 槽标志与重试计数、`vendor_b` 不可打开、解锁与安全变量、传输上限）仍是最近一次记录；当前槽、逻辑分区布局、分区大小以及解锁与验证启动状态已在 12-31 用 root 和系统属性再次确认。手机当前模式未确认（可能在 bootloader，也可能关机或未被枚举）。
+- 12-31 的 bootloader 环节读到 38 个变量（`current-slot=a`、A 槽 successful 且可启动、B 槽 successful 且 unbootable、两边重试计数 6、`snapshot-update-status=none`、已解锁、`max-download-size=805306368`），03:19–03:22 手机手动进入 fastboot 后又用 `getvar all` 读到全部变量（`fastboot/getvar-all-0319.txt`）；fastbootd 环节没有进入。fastbootd 的逻辑分区大小、`vendor_b` 是否可打开和传输上限在 12-31 没有重新取得，最近一次读数来自 12-27。
+- 刷写后只读到 `slot-successful:a=no`；重启进入系统后没有再读 bootloader 变量，A 槽是否恢复 successful、B 槽状态都未复测。
 
 本节规则不变：更新未完成时禁止试验。12-27 的三处读数都是 none，2026-12-31 用 root 的 `snapshotctl dump` 重新读到 none；bootloader 与 fastbootd 的读数仍需在试验前重新确认。读取分区内容或导出当前 boot 需要 root，设备不支持 `fastboot fetch`；机主已授权一次 root 只读备份，后续再次读取或导出仍需单独授权。
 
 ### 实机备份与状态复测（2026-12-31）
 
-机主授权后，用手机现有 root（APatch）只读读取，没有写入手机。原始输出、清单和摘要保存在本地 `artifacts/zijin-integration/device-backup-20261231`。
+机主授权后，用手机当时的 root（APatch）只读读取，没有写入手机。原始输出、清单和摘要保存在本地 `artifacts/zijin-integration/device-backup-20261231`。
 
 **备份方法**　`adb exec-out su -c "stty raw -echo 2>/dev/null; dd if=/dev/block/bootdevice/by-name/<分区> bs=4M status=none"` 流式写入 `partitions/<分区>.img`，每个分区再用手机端 `cat <分区> | sha256sum` 独立计算摘要并与传输摘要比较。第一次试读发现伪终端把换行改成回车换行并混入 dd 的统计输出；改用 `stty raw` 与 `status=none` 后，`vbmeta_a` 的摘要与按官方镜像补零算出的值一致，此后全部按此方式读取。
 
@@ -166,7 +167,7 @@
 
 | 分区 | 备份摘要 | 与原厂或旧备份的关系 |
 | --- | --- | --- |
-| `boot_a` | `b3a61ca7…` | 不同于原厂 boot，也不同于 12-24 的 APatch 备份；与后者只在 0x3113000–0x316D000 范围内不同（135,596 个字节，9,029 段） |
+| `boot_a`（刷写前） | `b3a61ca7…` | 不同于原厂 boot，也不同于 12-24 的 APatch 备份；与后者只在 0x3113000–0x316D000 范围内不同（135,596 个字节，9,029 段） |
 | `boot_b` | `73afb212…` | 不同于原厂 boot |
 | `vendor_boot_a`、`vendor_boot_b` | `d827e55d…` | 与已核验的原厂 `vendor_boot.img` 相同 |
 | `dtbo_a`、`dtbo_b` | `bb755198…` | 内容等于原厂 `dtbo.img` 加零填充 |
@@ -181,6 +182,19 @@
 - `/proc/cmdline`：`androidboot.slot_suffix=_a`、`androidboot.dtbo_idx=8`、`androidboot.dtb_idx=7`、`msm_drm.dsi_display0=qcom,mdss_dsi_k9e_42_02_0a_dsc_cmd`（启动参数里的面板名，不是本次探测结果）、`androidboot.vbmeta.digest=8933fe14…7f66`。
 - `dmctl` 只能查到 `odm_a` 的线性表，其余映射查询被拒绝；结论以 `snapshotctl` 为准。
 
-**未完成**　按授权执行一次重启到 bootloader 后，240 秒内 `fastboot devices` 无输出；随后（02:59）主机侧快照显示 adb 与 fastboot 无设备、Windows 侧未发现 `VID_18D1`/`VID_2717` 设备（`fastboot/device-visibility.txt`）。本次的 bootloader 与 fastbootd 只读复测没有完成，原因未确认（手机可能停在 bootloader、已关机或未被枚举），需要机主查看屏幕并换线或换口后再试。
+**bootloader 与 fastbootd 复测**　03:08 在 bootloader 模式读到 38 个变量（`fastboot/README.md`）；进入 fastbootd 失败，本机 fastboot 拒绝 `reboot fastbootd`，第二批变量实际是在 bootloader 下读的，已改名为 `bootloader-second-pass.json`。随后 `fastboot reboot` 让手机进入 recovery（adb 显示 `unauthorized`），原因未确认；机主从 recovery 重启后手机卡在第一屏，原因同样未确认。机主手动进入 fastboot 后，03:19–03:22 用 `getvar all` 读到全部变量。fastbootd 的读数在 12-31 没有重新取得。
 
-**限制**　这是原始分区转储，写回流程没有验证；不含 `userdata`，不能恢复用户内容；包含设备标识与密钥类分区，只保存在本地未跟踪目录，按敏感数据处理，不要外传。
+**限制**　这是原始分区转储，写回流程没有验证；不含 `userdata`，不能恢复用户内容；包含设备标识与密钥类分区，只保存在本地未跟踪目录，按敏感数据处理，不要外传。备份中的 `boot_a` 是刷写前的状态。
+
+### 刷入原厂 boot_a（2026-12-31）
+
+机主在手机卡第一屏后授权刷入原厂 `boot_a`。执行的命令只指向这一个分区，没有切槽；刷写后没有逐分区比对。
+
+- 镜像：`backup/civi boot.img`，201,326,592 字节，SHA-256 `f255135d…73c2`。刷前复核：按设备 vbmeta 的 boot 描述符（盐 `09f3c775…`、长度 70,254,592 字节）计算的摘要与描述符里的 `43b4563e…` 相同。
+- 命令：`fastboot flash boot_a`，返回 `Sending 'boot_a' (196608 KB) OKAY` 与 `Writing 'boot_a' OKAY`。
+- 刷后 `slot-successful:a` 的读数为 `no`（原因未单独确认），`fastboot reboot` 后约 60 秒轮询到设备已进入系统；重启后没有再读 bootloader 变量。
+- 开机后：V816.0.12.0.ULPCNXM、`5.4.274-qgki-g07a0d7446d58`、槽 `_a`、`sys.boot_completed=1`；当前启动没有 root（`su` 不存在），`me.bmax.apatch` 与 `org.lsposed.manager` 仍在已安装列表里（`post-flash-state.txt`）。
+- 刷写前的 `boot_a` 逐字节备份（`b3a61ca7…`）仍在备份目录；12-24 的 APatch 镜像已按机主要求删除（移入回收站）。机主把 `apatch_patched_11313_0.14.0_abkw.img`（已从 `I:\下载` 移到项目根目录，SHA-256 `b3a61ca7…`）指定为以后恢复 root 时要刷的镜像，具体刷写仍需单独授权：它与刷写前设备上的 `boot_a` 备份和 12-26 的 `apatch_patched_11313_0.14.0_vual.img` 逐字节相同；按记录（02:23 备份后到 03:27 刷写前没有对 `boot_a` 的写入记录）它应为卡第一屏时手机里的那一版。
+- 卡第一屏的原因没有确认；刷入原厂 boot 后能正常开机，只能说明原厂 boot 可用，不能证明 APatch 镜像本身损坏。
+
+日志在 `artifacts/zijin-integration/device-backup-20261231/flash-stock-boot-a.log`；刷前摘要复核在 `avb-boot-descriptor-check.txt`，开机后的状态在 `post-flash-state.txt`，镜像文件的删除与移动记录在 `image-file-actions.txt`，03:19 的第二次读取在 `fastboot/getvar-all-0319.txt`。recovery、`unauthorized` 与卡第一屏这几步只有文字记录，没有原始 `adb devices` 输出；`fastboot_recheck2.py` 备而未用。
