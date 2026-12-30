@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   compat:
     runs-on: ubuntu-22.04
@@ -140,17 +144,35 @@ jobs:
           608a058a4e92ddbef8268a71beda3830fb43368a5c8d29da0c0b3835278d18bb  sla_stats.h
           SUMS
 
+      - name: Restore Clang toolchain cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zijin-clang
+          key: clang-r416183b-54220fd601050b350b2af7adc913089ebf0e7aed
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.profile }}-${{ matrix.radio }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.profile }}-${{ matrix.radio }}-
+
       - name: Prepare Clang and build dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev \
-            lz4 device-tree-compiler libfdt-dev dwarves cpio rsync binutils kmod erofs-utils python3-pyelftools
-          mkdir "$RUNNER_TEMP/clang"
-          curl -fsSL --retry 3 \
-            https://codeload.github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b/tar.gz/54220fd601050b350b2af7adc913089ebf0e7aed \
-            | tar -xz -C "$RUNNER_TEMP/clang" --strip-components=1
-          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+            lz4 device-tree-compiler libfdt-dev dwarves cpio rsync binutils kmod erofs-utils python3-pyelftools ccache
+          clang_dir="$HOME/.cache/zijin-clang"
+          if [ ! -x "$clang_dir/bin/clang" ]; then
+            rm -rf "$clang_dir"
+            mkdir -p "$clang_dir"
+            curl -fsSL --retry 3 \
+              https://codeload.github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b/tar.gz/54220fd601050b350b2af7adc913089ebf0e7aed \
+              | tar -xz -C "$clang_dir" --strip-components=1
+          fi
+          echo "$clang_dir/bin" >> "$GITHUB_PATH"
           echo "LOCALVERSION=-$PROFILE-${GITHUB_SHA:0:10}-$RADIO" >> "$GITHUB_ENV"
           df -h .
 
@@ -203,12 +225,19 @@ jobs:
         id: build
         run: |
           set -euo pipefail
-          make -C kernel O="$PWD/out" -k -j"$(nproc)" drivers/zijin/ \
+          export CCACHE_DIR="$HOME/.ccache"
+          ccache --set-config=max_size=800M
+          ccache --set-config=compression=true
+          ccache --set-config=sloppiness=time_macros,locale,include_file_mtime,include_file_ctime
+          ccache -z
+          echo "=== building with ccache clang ==="
+          make -C kernel O="$PWD/out" "CC=ccache clang" -k -j"$(nproc)" drivers/zijin/ \
             drivers/input/touchscreen/ drivers/input/fingerprint/ drivers/leds/ \
             drivers/scsi/ufs/ drivers/power/supply/ drivers/soc/qcom/ \
             techpack/display/ 2>&1 | tee report/candidates.log
-          make -C kernel O="$PWD/out" -j"$(nproc)" Image modules 2>&1 | tee report/build.log
+          make -C kernel O="$PWD/out" "CC=ccache clang" -j"$(nproc)" Image modules 2>&1 | tee report/build.log
           make -C kernel O="$PWD/out" -j"$(nproc)" dtbs 2>&1 | tee report/dtbs.log
+          ccache -s
           test -s out/kernel/time/posix-cpu-timers.o
           test -s out/kernel/reboot.o
           test -s out/mm/camera_reclaim.o
