@@ -1,6 +1,6 @@
 # Civi 1S 原厂 HyperOS 配套镜像离线验收
 
-**暂不可刷。** 只在电脑上验证了文件间的匹配关系。原厂包和两套签名链已核对，SELinux 严格编译未通过。手机的当前状态、启动策略、选屏和独立恢复能力仍需确认。主线保留原厂 OS1.0.12.0.ULPCNXM 的用户空间和固件。
+**暂不可刷。** 只在电脑上验证了文件间的匹配关系。原厂包和两套签名链已核对，SELinux 严格编译未通过。2026-12-27 已在 bootloader、fastbootd 和 Android 三种模式下核对过手机，2026-12-31 又做了一次[只读复核](#现场只读复核2026-12-31)。硬件回滚下限、设备是否接受测试顶层公钥与清单、启动链损坏后的恢复与写回、当前 boot_a 的逐字节内容、super 的剩余空间和 5.4.302 的实机行为仍未确认。主线保留原厂 OS1.0.12.0.ULPCNXM 的用户空间和固件。
 
 ## 257a036 配套复验
 
@@ -127,6 +127,31 @@
 
 **仅查启动签名会漏项。** 刻意留下候选 vendor、恢复另外三项时，libavb 对两层清单和请求的三个启动分区仍返回成功，独立的 vendor 内容摘要立即报错。另用 veritysetup 对 7 份镜像逐块验证，均与各自的校验树相符。新旧 vendor 交叉使用校验树两次均失败，改动补零区最后一个字节也被定位到最后一个数据块。恢复后必须复核动态分区内容。
 
-**先决条件**　当前无法证明设备的实时版本、活动槽和两个槽的可用性、更新合并状态、分区映射、回滚下限和接受清单的策略。要先明确回退目标。恢复原厂需要同版材料和独立于 Android 正常启动的恢复路径。若需回到试验前的改动状态，还要有相应分区副本。原厂包无法恢复个人数据，试验前应备份需要保留的内容。尚未确认能在不写入分区的条件下试跑整套候选。未获单独授权前不连接或操作手机。
+**先决条件**　2026-12-27 的往返核对确认：fastboot 与 fastbootd 可以进入并返回；更新状态在三处读数均为 none；B 槽被 bootloader 报为 unbootable；fastbootd 打不开 `vendor_b`；fastbootd 单次传输上限 256 MiB，bootloader 为 768 MiB，而 `vendor_a` 分区为 1,723,322,368 字节，分段写回未验证。2026-12-31 的[只读复核](#现场只读复核2026-12-31)确认实时版本、活动槽、验证启动状态和分区映射；12-27 之后设备又启动过，本次未能复测更新状态。设备没有独立 recovery 分区，不能依赖切槽回退。仍未核对的是硬件回滚下限、设备是否接受测试顶层公钥与清单、启动链损坏后的恢复与写回、当前 boot_a 的逐字节内容、super 的剩余空间和 5.4.302 的实机行为。要先明确回退目标：同版原厂材料都在本地，`backup/civi boot.img`、`backup/vendor_boot_a.img` 与已核验的原厂镜像摘要相同；材料和摘要已备齐的恢复目标是原厂；`backup/boot_a_apatch.img` 是 12-24 的备份，与现状不同，写回与启动未验证。原厂包无法恢复个人数据，试验前应备份需要保留的内容。尚未确认能在不写入分区的条件下试跑整套候选。只读 ADB 复核已由机主在 2026-12-31 同意；写入、重启、切槽和导出分区仍需单独授权。
+
+### 现场只读复核（2026-12-31）
+
+机主连接设备后用 `adb shell` 只读命令复核，未写入、未重启、未切槽，也未读取任何分区内容。期间曾两次尝试 `update_engine_client --merge`（证据目录保存了后一次的输出），它不是只读查询，两次 binder 调用都被 SELinux 拒绝（avc 记录已保存），没有生效，也不能据此判断合并状态。原始输出和摘要保存在本地 `artifacts/zijin-integration/device-20261231`。2026-12-27 的记录已包含 bootloader、fastbootd 和 root 回读，下表只写本次能复测的项及其与旧记录的关系。
+
+| 项目 | 本次结果 | 与 2026-12-27 记录的关系 |
+| --- | --- | --- |
+| 系统 | `ro.build.version.incremental=V816.0.12.0.ULPCNXM`，Android 14，构建日期 2025-02-12 | 一致 |
+| 运行内核 | `uname -r` 与 `/proc/version` 均为 `5.4.274-qgki-g07a0d7446d58` | 一致；仍不是候选的 5.4.302 |
+| 验证启动 | `ro.boot.vbmeta.device_state=unlocked`、`ro.boot.flash.locked=0`、`ro.boot.verifiedbootstate=orange`、`ro.boot.veritymode=enforcing`、`ro.boot.avb_version=1.1`、`ro.boot.vbmeta.avb_version=1.0` | 一致 |
+| 验证清单链 | `ro.boot.vbmeta.size=7808`，摘要 `8933fe14…7f66`。用本地原厂 `vbmeta.img` 的 4800 字节（头 256、认证 320、辅助 4224）接 `vbmeta_system.img` 的 3008 字节（头 256、认证 320、辅助 2432）重算，摘要与设备值相同 | 与旧记录的 7,808 字节链式长度一致；这组验证清单的有效内容与官方包一致，分区尾部为零填充 |
+| 槽位与分区 | `ro.boot.slot_suffix=_a`；`/dev/block/bootdevice/by-name` 110 项，`/dev/block/by-name` 116 项（多出 `sda`–`sdf` 六项），两者都是 26 个 `_a`、26 个 `_b`，都没有 recovery 分区；`/dev/block/mapper` 有 `odm_a-cow`（dm-6）、`product_a-cow`（dm-7） | 旧记录里两块 COW 区在两张逻辑分区表中，6 个逻辑分区为线性映射，更新状态为 none；B 槽同时报告 successful 与 unbootable，未实际启动。本次 shell 无法复测：`snapshotctl` 不可访问，`update_engine_client` 的 binder 调用被 SELinux 拒绝 |
+| 模块与无线 | `/proc/modules` 109 条；`/vendor/lib/modules` 116 项（111 个 `.ko`、4 份索引和 `5.4-gki` 目录），含 `qca_cld3_qca6750.ko`、`qca_cld3_wlan.ko`（WCN6750）；模块文件、`/proc/kallsyms`、`/proc/cmdline`、`/metadata` 对 shell 不可读 | 旧记录已用 root 回读核对 111 个 vendor 模块摘要和 109 个已加载名称，本次未复测 |
+| root 相关 | 已安装 `me.bmax.apatch`（最近更新 2026-12-26 23:57）和 `org.lsposed.manager`（2026-05-19）；`/system/bin/su` 存在，324,472 字节 | 旧记录里回到 Android 后 root 可用；boot_a 与 boot_b 都不同于同版原厂包，boot_a 与 12-24 的 APatch 备份只在 `kernel_padded` 区段不同，原因未定 |
+| 运行时间 | `/proc/uptime` 约 2.3 天，`ro.boot.bootreason=reboot` | 12-27 的首轮观察已记录同一对 COW 映射；本次启动仍存在 COW 映射，合并状态未复测 |
+
+本次没有复核、旧记录也没有覆盖的项：
+
+- 硬件中 AVB 各位置的回滚下限，以及设备是否接受测试顶层公钥与清单。
+- 启动链损坏后能否再次进入 fastboot 或 fastbootd，能否写回 boot、vendor_boot、vendor、vbmeta 四项。
+- 当前 boot_a 的逐字节内容。12-24 的备份与现状不同，12-27 没有导出分区，因此无法恢复 12-27 的现状；可恢复到原厂，或刷回 12-24 的 APatch 备份（写回与启动未验证）。
+- super 的剩余空间。
+- 5.4.302 在设备上的启动与驱动行为。12-24 的 `fastboot boot` 返回 OKAY，但恢复连接后仍是 5.4.274，无法判断它是否短暂运行过。
+
+本节规则不变：更新未完成时禁止试验。12-27 的三处读数都是 none，本次未能复测，试验前应在 bootloader 或 fastbootd 下重新确认。读取分区内容或导出当前 boot 需要 root，设备不支持 `fastboot fetch`；这些都属于对手机的操作，须单独授权。
 
 **首次验证**　获准且具备回退条件后，先凭实际内核版本和日志确认运行批次，再核对存储和挂载、主屏选型、触控、充电温控、无线及休眠，之后按[硬件验收表](compatibility.md#按硬件复核)逐项检查，记录提交、配置、触发动作和原始错误。遇到存储错误、黑屏、高亮不退出、保护状态不可读、温度或电量异常、重启循环，应停止试验，按已验证的恢复路径恢复成套匹配的版本，再复查启动、存储和基本功能。
