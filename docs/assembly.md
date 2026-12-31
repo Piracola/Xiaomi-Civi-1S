@@ -35,7 +35,7 @@
 | 电脑恢复演练 | 用自写的稀疏与 LP 元数据解析器（`recovery-rehearsal/`，演练容器内没有 `simg2img`、`lpunpack`、`lpdump`、`lpmake`，本地 AOSP 副本也缺 `libsparse` 与 `liblp` 的实现源码）在线刷包的 super 副本上完成：展开后 super 为 9,126,805,504 字节、摘要 `e567c3bb…`；6 个 A 槽逻辑分区与记录一致（`vendor_a` 另与原厂 vendor 文件的摘要相同）；按包内 LP 区段写入候选 `vendor.img` 后，vendor 区段摘要等于候选、其余 5 个分区与 vendor 之外的两段区段未变；只写前 1,677,197,312 字节（约 97.3%，按设备前两个区段的长度模拟）时，整盘摘要既不同于基线也不同于完整写入候选后的状态，`vendor_a` 摘要既不同于候选也不同于原厂，可检出；写回原厂数据后整盘摘要回到 `e567c3bb…`，6 个分区全部回到原值。boot、vendor_boot、vbmeta 是物理分区，只记录摘要、未写入。演练后复算候选四件摘要，与演练前清单一致。演练按包内 LP 元数据进行（`vendor_a` 为单个连续区段，起扇区 10620928）；设备上 `vendor_a` 是 3 个区段（起扇区 9281536），未在设备布局上实测。本次只在电脑上改写包内 super 副本的 vendor 数据区段：未验证 tgz 签名，未测试重写 LP 元数据或分区表。演练不涉及真机，也不证明设备接受候选 vendor |
 | 已知偏差 | vendor 校验树没有 FEC（原厂 2 个根、13,385,728 字节），因为本机没有 AOSP 的 `fec` 工具，因此也没有 FEC 复算；272 个符号链接的权限位是 0777（原厂为 0644 或 0755），内核忽略该位 |
 | 严格策略编译 | 用容器里 Ubuntu 的 `secilc 3.3-1`（与 2026-12-27 同一二进制，摘要 `035915cb…`）重跑：系统侧 CIL 从线刷包 super 的 `system_a`、`system_ext_a`、`product_a` 提取（该 tgz 未验签；三个分区摘要与记录一致，记录显示它们与签名 OTA 的对应分区逐字节相同），vendor 侧分别取原厂与候选 `vendor.img`。两套输入的 10 份 CIL 摘要都与 12-27 的清单一致，候选 vendor 的 `plat_pub_versioned.cil` 和 `vendor_sepolicy.cil` 与原厂逐字节相同。保留 neverallow 检查时（不加 `-N`/`--disable-neverallow`，该选项在 secilc 3.3 里是禁用 neverallow），两套输入都是退出码 255、202 条诊断、未生成输出，日志 144,892 字节、摘要 `58614ac9…`，彼此逐字节相同，也与 12-27 的 `secilc-30.log` 逐字节相同；带 `-N` 关闭检查时两套输入都退出 0，各生成一份内容相同的 1,351,189 字节策略（摘要 `449a375c…`），但这不算严格检查。结论取自保留 neverallow 的那次：相对原厂没有新增冲突，原厂与本批都因同样的 202 条 neverallow 未通过；它不是实机验证。脚本、输入摘要和日志在本地 `policy-recheck/` |
-| 尚未重跑 | checkvintf。本地缺这个工具：上一批用的是 Android 14 GSI（aosp_arm64-userdebug 17174556）里的 `checkvintf`（摘要 `edc141d1…`），需要重新取回；它的输入与上一批（257a036）已重跑的候选相同：本批替换的 113 个文件不涉及 `etc/vintf/`，内核版本仍是 5.4.302（完整版本串的本地后缀不同），内嵌配置摘要与上一批相同（`6c01c1b0…`） |
+| 系统接口兼容性 | 用上一批同一个 `checkvintf`（ci.android.com 构建 17174556 的单个产物，17,730,416 字节，摘要 `edc141d1…`，与上一批审计包记录相同）沿用上一批的调用选项重跑，并补两组对照：系统侧取自线刷包 super 的 `system_a`、`system_ext_a`、`product_a`、`odm_a`（该 tgz 未验签，记录显示与签名 OTA 的对应分区逐字节相同），vendor 侧取候选与原厂 `vendor.img`，内核版本与内嵌配置从候选 `boot.img` 取出（release `5.4.302-qgki-modular-f523b2c801-6750-g3ef794938be9-dirty`，配置摘要 `6c01c1b0…`）。候选 vendor 配完整 release 串与只写 `5.4.302` 两种写法都是退出 0、COMPATIBLE；边界对照 `5.4.61` 退出 0，`5.4.60` 退出 65（INCOMPATIBLE，工具报告矩阵等级 5 的最低 LTS 是 5.4.61）；原厂 vendor 配原厂内核退出 0、COMPATIBLE。候选 vendor 的 56 个 VINTF 文件与原厂逐字节相同，上一批记录的 99 个 VINTF 输入条目全部匹配。这只检查清单与内核版本、配置的兼容性，没有模拟框架 APEX 激活、CTS、硬件探测或服务启动，也不是实机验证。日志、脚本与摘要在本地 `vintf-recheck/` |
 
 这四个文件是离线测试产物，暂不可刷；写入仍需机主单独授权。尚无手机接受本批测试签名或启动本批镜像的证据；设备当前运行原厂 `boot_a`，见[刷入原厂 boot_a](#刷入原厂-boot_a2026-12-31)。
 
@@ -115,7 +115,7 @@
 
 ## 原厂系统与候选内核的对照
 
-从签名更新包还原系统分区，只读挂载，分别搭配原厂和重建的 vendor。使用 [Android 14 GSI 主机工具](https://ci.android.com/builds/submitted/17174556/aosp_arm64-userdebug/latest)中的 checkvintf 和 secilc。没有执行手机里的程序。
+从签名更新包还原系统分区，只读挂载，分别搭配原厂和重建的 vendor。使用 [Android 14 GSI 主机工具](https://ci.android.com/builds/submitted/17174556/aosp_arm64-userdebug/latest)中的 checkvintf 和 secilc。没有执行手机里的程序。本节是早期轮次的记录，f523b2c 这一批用同一工具重跑的结果见上表。
 
 | 检查项 | 原厂 5.4.274 | 候选 5.4.302 |
 | --- | --- | --- |
