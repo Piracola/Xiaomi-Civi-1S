@@ -18,6 +18,8 @@
 
 本批按机主“之后的构建都走 GitHub Actions”的要求，用[手动触发的运行 52820900311](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52820900311)上传的 modular-6750 装配输入重建，没有做本地内核构建；该运行在分支 `ci/upload-assembly-inputs`（`f523b2c`）上，尚未合入 main。输入的内核版本串是 `5.4.302-qgki-modular-f523b2c801-6750-g3ef794938be9-dirty`。输入的 `build.sha256`（149 行）逐项校验通过；`compiled/Image` 的摘要与同次报告产物的 `kernel.sha256`、`kmod.json` 一致，`report/` 下的 `kmod.json`、`inventory.json` 与报告产物逐字节相同。四个产物与装配脚本在本地未跟踪目录 `artifacts/zijin-integration/assembly-20261231/`，规格在同级的 `assembly-spec-20261231.md`。只有 boot、vendor_boot、vendor、vbmeta 重建；`dtbo`、`mi_ext`、`odm` 沿用原厂，其余分区未重建。
 
+本批只取用 modular-6750 一组的装配输入，没有装配另外三组。当前 main 的代码状态另由[手动触发的运行 52825480037](https://github.com/Piracola/Xiaomi-Civi-1S/actions/runs/52825480037)（提交 `5ea4696`）完整构建并检查四组内核与模块：内置与模块 × QCA6490 与 WCN6750 四个作业全部成功，没有生成分区镜像，内核基线同为 `3ef794938be9`。四份报告的 `inventory.json` 摘要与各自 `kmod.json` 的记录一致；各组检查 392 个原厂位置、覆盖其中 390 个（另 2 个属于另一种无线配置），每种链接方式下两种无线配置合计覆盖 392 个；modular-6750 的内核配置摘要与本批输入相同（`6c01c1b0…`）。这次运行在 main 上只上传诊断文件，没有上传装配输入；四组构建出的 Image 和模块没有用于本批四个镜像，本批镜像仍来自运行 52820900311 的输入。`5ea4696` 之后的 main 提交只改动本文档。这些是 CI 构建与静态校验，不是实机验证。四份报告与摘要在本地 `ci-verify/52825480037/`。
+
 | 文件 | 字节 | SHA-256 |
 | --- | ---: | --- |
 | `boot.img` | 201,326,592 | `1fd2b2de7fc4c22f2ed834e3a8bfa35518177828e1b0c441fa4796c218ee9a16` |
